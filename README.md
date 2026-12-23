@@ -11,7 +11,7 @@ session resume/branching, history compaction, theming, best-of-N search,
 local Mathlib retrieval, autoformalization, synthetic data tooling.
 Current best: **Qwen3.8-27B on Mathlib v4.33.0 scores 68/100**
 (trivial 20/20, easy 23/30, medium 21/30, hard 4/20), $0 cost (free HF endpoint).
-Live leaderboard + org site: **http://100.96.13.61:8899** (self-hosted on Tailscale, repo `lean-prover-web`).
+Live leaderboard + org site: **https://lean-prover.org/** (repo `lean-prover-web`).
 
 ## Setup
 
@@ -122,7 +122,7 @@ prover prove "..." --output transcript   # colored step transcript
 # Local leaderboard: run a subset and record the score
 prover leaderboard --run --problems benchmark/trivial.json --name my-model
 prover leaderboard --show
-# Live board: http://100.96.13.61:8899 (self-hosted; leaderboard.json is
+# Live board: https://lean-prover.org/#board (leaderboard.json is
 # served by that site — keep it updated via `prover leaderboard --run`)
 
 # Use lean-prover from any MCP client (Claude, opencode, Cursor, …)
@@ -288,7 +288,7 @@ leaderboard.json    local score history (prover leaderboard; served by lean-prov
 - [x] Proof trace logging + cost tracking
 - [x] Goal-state feedback via Lean LSP (`getInteractiveGoals`)
 - [x] MCP server wrapper (`prover mcp`)
-- [x] Leaderboard (local: `prover leaderboard`; live board at http://100.96.13.61:8899)
+- [x] Leaderboard (local: `prover leaderboard`; live board at https://lean-prover.org/#board)
 - [x] TUI: custom prove, session replay, parallel workers, Errors panel
 - [x] Clipboard (tau port: pyperclip + OSC-52 fallback, selection-aware)
 - [x] Slash commands + completions (tau pattern, 36 built-ins) + ctrl+k palette
