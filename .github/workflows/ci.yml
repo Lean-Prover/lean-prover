@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -17,6 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
       - name: Install ruff
         run: pip install ruff==0.17.8
       - name: Lint
@@ -35,7 +37,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e '.[tui]' pytest pytest-xdist
+        run: pip install -e '.[tui,test]'
       - name: Test
         run: pytest tests/ -q -n auto
       - name: CLI smoke check

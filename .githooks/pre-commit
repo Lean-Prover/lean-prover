@@ -1,0 +1,10 @@
+#!/bin/sh
+# pre-commit hook: lint the staged Python code.
+set -e
+if command -v ruff >/dev/null 2>&1; then
+    exec ruff check agent/ tests/ benchmark/
+elif [ -x .venv/bin/ruff ]; then
+    exec .venv/bin/ruff check agent/ tests/ benchmark/
+fi
+echo "pre-commit: ruff not found (try: uv tool install ruff, or .venv/bin/ruff)" >&2
+exit 1
