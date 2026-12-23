@@ -58,15 +58,15 @@ def extract(binary: Path, modules: list[str], out_dir: Path,
             timeout: int = 3600) -> list[Path]:
     """Run lean_extract; returns the JSONL files it produced under out_dir."""
     version = toolchain_version(lean_dir)
-    lib = library_path_for(version)
-    if not lib.exists():
-        raise SystemExit(
-            f"toolchain {version} not installed (`elan toolchain install {version}`)")
     marker = re.search(r"v(\d+\.\d+\.\d+)", binary.name)
     if marker and f"v{marker.group(1)}" != version:
         raise SystemExit(
             f"binary targets Lean {marker.group(1)} but project pins {version}; "
             "download a matching release asset")
+    lib = library_path_for(version)
+    if not lib.exists():
+        raise SystemExit(
+            f"toolchain {version} not installed (`elan toolchain install {version}`)")
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(binary), "--output", str(out_dir), "--jobs", str(jobs),
