@@ -35,9 +35,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e '.[tui]' pytest
+        run: pip install -e '.[tui]' pytest pytest-xdist
       - name: Test
-        run: pytest tests/ -q
+        run: pytest tests/ -q -n auto
       - name: CLI smoke check
         run: |
           prover --help > /dev/null
