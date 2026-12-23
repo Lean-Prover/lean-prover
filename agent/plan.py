@@ -11,12 +11,15 @@ genuinely proven helpers.
 from __future__ import annotations
 
 import re
+import textwrap
+from collections.abc import Callable
 
 from . import lean, llm
+from .validate import runs_code
 
 MAX_LEMMAS = 3
 
-SYSTEM = """You are a Lean 4 / Mathlib proof planner.
+SYSTEM = f"""You are a Lean 4 / Mathlib proof planner.
 Given a theorem signature, propose up to {MAX_LEMMAS} small HELPER LEMMAS that,
 if proven, would make the main theorem almost immediate (e.g. via rw/exact).
 Output ONLY the helper lemmas, each as a separate theorem ending in `:= by
@@ -27,7 +30,7 @@ sorry`, inside ONE ```lean code block. Rules:
 - If no helpers are useful, output nothing (an empty reply)."""
 
 _NAME_RE = re.compile(r"^(theorem|lemma|example)\s+([A-Za-z0-9_'.]+)")
-_PROOF_RE = re.compile(r":=\s*by\b")
+_PROOF_RE = re.compile(r"\s*(?::=\s*(?:by|sorry)\b|^```)", re.MULTILINE)
 
 
 def _normalize_lemma(text: str, idx: int) -> str:
@@ -37,27 +40,32 @@ def _normalize_lemma(text: str, idx: int) -> str:
     if not m:
         return code
     code = code.replace(m.group(0), f"theorem prover_plan_{idx}", 1)
-    if _PROOF_RE.search(code):
-        code = code[:_PROOF_RE.search(code).start()].rstrip()
-    return code.rstrip() + " := by\n  sorry"
+    return _PROOF_RE.split(code, maxsplit=1)[0].rstrip() + " := by\n  sorry"
 
 
 def propose_lemmas(
     statement: str,
     model_name: str | None = None,
     lean_dir=None,
+    spent: Callable[..., object] = lambda *_: None,
 ) -> list[str]:
     """Propose + statement-verify up to MAX_LEMMAS helpers. Never raises.
+
+    ``spent`` hears about the tokens used (prompt, completion, total) and their cost.
 
     Returns a list of normalized lemma declarations that type-check as
     statements against Mathlib. Proofs are left as ``sorry`` here — callers
     prove them (or drop them).
     """
-    from .loop import HEADER, LEAN_DIR
+    import tempfile
+    from pathlib import Path
 
-    lean_dir = lean_dir or LEAN_DIR
+    from .prover_loop import HEADER, _resolve_lean_dir
+
+    lean_dir = lean_dir or _resolve_lean_dir()
     resp = llm.chat(SYSTEM, [{"role": "user", "content": statement}],
                     temperature=0.2, model_name=model_name)
+    spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, resp.cost_usd)
     if resp.content.startswith("[LLM error"):
         return []
     chunks = re.split(r"(?=^(?:theorem|lemma)\b)", resp.content, flags=re.MULTILINE)
@@ -70,14 +78,24 @@ def propose_lemmas(
         if counter > MAX_LEMMAS:
             break
         decl = _normalize_lemma(chunk, counter)
-        if not decl.startswith("theorem prover_plan_"):
+        if not decl.startswith("theorem prover_plan_") or runs_code(decl):
             continue
         tmp_dir = lean_dir / "tmp"
-        tmp_dir.mkdir(exist_ok=True)
-        tmp = tmp_dir / f"Prover_plan_{counter}.lean"
-        tmp.write_text(HEADER + decl + "\n", encoding="utf-8")
-        rc, _out = lean.compile_only(tmp, lean_dir, timeout=90)
-        tmp.unlink(missing_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix=f"Prover_plan_{counter}_",
+            suffix=".lean",
+            mode="w",
+            encoding="utf-8",
+            dir=str(tmp_dir),
+            delete=False,
+        ) as fh:
+            fh.write(HEADER + decl + "\n")
+            tmp = Path(fh.name)
+        try:
+            rc, _out = lean.compile_only(tmp, lean_dir, timeout=90)
+        finally:
+            tmp.unlink(missing_ok=True)
         if rc == 0:
             out.append(decl)
     return out
@@ -88,6 +106,7 @@ def prove_lemmas(
     problem_id: str | None,
     max_steps: int = 8,
     model_name: str | None = None,
+    spent: Callable[..., object] = lambda *_: None,
 ) -> list[str]:
     """Prove each lemma with a bounded sub-loop; return proven declarations.
 
@@ -102,12 +121,12 @@ def prove_lemmas(
                   problem_id=f"{problem_id}__lemma_{idx}" if problem_id else None,
                   goal_feedback=False, record_session=False,
                   model_name=model_name, lemma_plan=False)
+        spent(r.total_prompt_tokens, r.total_completion_tokens, r.total_tokens, r.estimated_cost_usd)
         if r.proved:
-            proven.append(decl[: decl.index(":=")].rstrip() + " := by\n" + _indent_body(r.proof))
+            # prove() returns the full compiled file (HEADER + declaration + body),
+            # whereas unit tests may return just the tactic body; handle both.
+            proof_text = r.proof or ""
+            sig = lean.split_signature(decl)
+            body_text = proof_text.split(sig, 1)[1] if sig in proof_text else proof_text
+            proven.append(sig + "\n" + textwrap.indent(textwrap.dedent(body_text.strip("\n")), "  "))
     return proven
-
-
-def _indent_body(proof: str) -> str:
-    return "\n".join(
-        ("  " + ln.strip()) if ln.strip() else ln for ln in proof.splitlines()
-    )

@@ -34,9 +34,15 @@ _EVENT_COLORS = {
 }
 
 
-def default_session_export_path(session_path: Path) -> Path:
-    """Return the default HTML export path for a JSONL session file."""
-    return session_path.with_suffix(".html")
+def default_session_export_path(
+    session_path: Path, format: str | None = None
+) -> Path:
+    """Return the default export path for a JSONL session file."""
+    fmt = normalize_export_format(format)
+    suffix = ".jsonl" if fmt == "jsonl" else (".md" if fmt == "md" else ".html")
+    if suffix == session_path.suffix:
+        return session_path.with_name(f"{session_path.stem}.export{suffix}")
+    return session_path.with_suffix(suffix)
 
 
 def normalize_export_format(format: str | None) -> str:
@@ -84,7 +90,7 @@ def export_session(
 
 def _session_jsonl_text(entries: Sequence[dict]) -> str:
     """Serialize session records to JSONL text (one JSON object per line)."""
-    lines = [json.dumps(entry, ensure_ascii=False) for entry in entries]
+    lines = [json.dumps(entry, ensure_ascii=False, default=str) for entry in entries]
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -111,10 +117,12 @@ def render_session_html(
 <style>
 body {{ background: #1a1b26; color: #c0caf5; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }}
 h1 {{ color: #e0af68; font-size: 1.2rem; }}
+h2 {{ font-size: 1rem; margin: 1.2rem 0 0.3rem; }}
 .source {{ color: #565f89; margin-bottom: 1.5rem; }}
 .source code {{ color: #7aa2f7; }}
 .line {{ white-space: pre-wrap; word-break: break-word; margin: 0.15rem 0; }}
 .empty {{ color: #565f89; }}
+.detail {{ white-space: pre-wrap; word-break: break-word; margin: 0.15rem 0 0.6rem 1.5rem; padding: 0.4rem 0.6rem; background: #16161e; border-radius: 4px; }}
 </style>
 </head>
 <body>
@@ -126,11 +134,23 @@ h1 {{ color: #e0af68; font-size: 1.2rem; }}
 """
 
 
+def _md_fence(text: str) -> str:
+    """Return a backtick fence longer than any backtick run in text."""
+    import re
+
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def _render_record(rec: dict[str, Any]) -> str:
     """Render one event record as a colored HTML line."""
-    ev = rec.get("event", "?")
+    raw_ev = rec.get("event", "?")
+    ev = raw_ev if isinstance(raw_ev, str) else str(raw_ev)
     color = _EVENT_COLORS.get(ev, "#c0caf5")
-    line = events.format(rec)
+    try:
+        line = events.format(rec)
+    except (KeyError, TypeError, ValueError):
+        line = None
     if line is None:
         summary = f"{ev} step={rec.get('step', '?')}"
         if ev == "llm_request":
@@ -138,7 +158,13 @@ def _render_record(rec: dict[str, Any]) -> str:
         if ev == "llm_response":
             summary += f" tokens={rec.get('tokens', '?')}"
         line = summary
-    return f"<div class='line' style='color:{color}'>{html.escape(line)}</div>"
+    out = f"<div class='line' style='color:{color}'>{html.escape(line)}</div>"
+    if ev == "result":
+        return out + "".join(f"\n<h2>{title}</h2>\n<pre class='detail'>{html.escape(text)}</pre>"
+                             for title, text in events.findings(rec))
+    detail = str(rec.get({"start": "statement", "build": "report", "goals": "goals",
+                          "llm_response": "body"}.get(ev, "")) or "").strip("\n")
+    return out + (f"\n<pre class='detail'>{html.escape(detail)}</pre>" if detail.strip() else "")
 
 
 def render_session_markdown(
@@ -156,16 +182,25 @@ def render_session_markdown(
     if source:
         out += [f"*source: `{source}`*", ""]
     for rec in entries:
-        line = events.format(rec)
+        try:
+            line = events.format(rec)
+        except (KeyError, TypeError, ValueError):
+            line = None
         if line is None:
             continue
         ev = rec.get("event", "?")
         if ev == "result":
-            out.append(f"\n## Result\n\n```\n{line}\n```\n")
+            fence = _md_fence(line)
+            out.append(f"\n## Result\n\n{fence}\n{line}\n{fence}\n")
+            for name, text in events.findings(rec):
+                fence = _md_fence(text)
+                out.append(f"### {name}\n\n{fence}lean\n{text}\n{fence}\n")
         elif ev == "llm_response":
             body = str(rec.get("body") or "").strip()
             if body:
-                out.append(f"\n### Response\n\n```\n{body[:2000]}\n```\n")
+                snippet = body[:2000] + ("\n... (truncated)" if len(body) > 2000 else "")
+                fence = _md_fence(snippet)
+                out.append(f"\n### Response\n\n{fence}\n{snippet}\n{fence}\n")
         else:
             out.append(f"- {line}")
     if cost_rows:
@@ -181,7 +216,11 @@ def _cost_table_rows(records: list[dict[str, Any]]) -> list[tuple[str, str, str,
     """(number, prompt_tokens, output_tokens, cost) rows from llm_response records."""
     rows: list[tuple[str, str, str, str]] = []
     number = 0
+    session_model: str | None = None
     for rec in records:
+        if rec.get("event") == "start" and rec.get("model"):
+            session_model = str(rec["model"])
+            continue
         if rec.get("event") != "llm_response":
             continue
         number += 1
@@ -190,7 +229,7 @@ def _cost_table_rows(records: list[dict[str, Any]]) -> list[tuple[str, str, str,
         try:
             from . import llm
 
-            cost = llm.estimate_cost(prompt, output, rec.get("model"))
+            cost = llm.estimate_cost(prompt, output, rec.get("model") or session_model)
             cost_text = "N/A" if cost is None else f"${cost:.4f}"
         except Exception:  # noqa: BLE001
             cost_text = "N/A"

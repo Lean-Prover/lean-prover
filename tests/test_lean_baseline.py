@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from agent import lean_baseline as lb
+from agent.main import _build_parser
+from agent.prover_loop import HEADER, Result
 
 
 def test_build_lean_file_strips_sorry():
@@ -70,6 +76,7 @@ def test_run_baseline_aggregates_and_tiers(tmp_path: Path, monkeypatch):
         return ok, ("" if ok else "unsolved goals")
 
     monkeypatch.setattr(lb, "check_file", fake_check)
+    monkeypatch.setattr(lb, "audit_file", lambda *a, **k: SimpleNamespace(ok=True))
     report = lb.run_baseline(probs, tmp_path, tmp_path, timeout=5)
     assert report["total"] == 3
     assert report["solved"] == 2
@@ -145,8 +152,6 @@ def test_report_only_mode(tmp_path: Path, capsys, monkeypatch):
 
 def test_main_resume_merges_prior_report(tmp_path: Path, monkeypatch, capsys) -> None:
     """`--start N` with an existing --out must merge, not overwrite (resume)."""
-    import json
-
     probs = tmp_path / "problems.json"
     probs.write_text(json.dumps([
         {"id": "p1", "difficulty": "trivial",
@@ -160,16 +165,18 @@ def test_main_resume_merges_prior_report(tmp_path: Path, monkeypatch, capsys) ->
         return ok, ("" if ok else "unsolved goals")
 
     monkeypatch.setattr(lb, "check_file", fake_check)
+    monkeypatch.setattr(lb, "audit_file", lambda *a, **k: SimpleNamespace(ok=True))
     # Route the `from .loop import LEAN_DIR` inside main() to the temp dir so
     # temp .lean files stay out of the repo.
     monkeypatch.setattr("agent.loop.LEAN_DIR", tmp_path)
     out = tmp_path / "report.json"
 
     # First a resume-style run that only covers p2 (p2 fails).
-    assert lb.main(["--problems", str(probs), "--out", str(out),
+    native = ["--tactic", "prover_finish"]
+    assert lb.main(["--problems", str(probs), "--out", str(out), *native,
                     "--start", "2"]) == 0
     # Then run the whole set; p1 solves. p1 must survive the merge.
-    assert lb.main(["--problems", str(probs), "--out", str(out),
+    assert lb.main(["--problems", str(probs), "--out", str(out), *native,
                     "--start", "1"]) == 0
 
     report = json.loads(out.read_text())
@@ -180,3 +187,76 @@ def test_main_resume_merges_prior_report(tmp_path: Path, monkeypatch, capsys) ->
     # tiers recomputed across ALL problems, not the latest slice
     assert report["tiers"]["trivial"] == {"solved": 1, "total": 1}
     assert report["tiers"]["easy"] == {"solved": 0, "total": 1}
+
+
+@pytest.fixture
+def two_problems(tmp_path: Path) -> Path:
+    path = tmp_path / "problems.json"
+    path.write_text(json.dumps([
+        {"id": "p1", "difficulty": "easy", "statement": "theorem p1 : True := by sorry"},
+        {"id": "p2", "difficulty": "easy", "statement": "theorem p2 : 1 = 2 := by sorry"}]), encoding="utf-8")
+    return path
+
+
+def test_automation_is_what_prove_does_without_a_model(tmp_path, monkeypatch, two_problems) -> None:
+    asked = []
+
+    def prove(statement, **options):
+        asked.append(options["max_steps"])
+        proof = f"{HEADER}theorem p1 : True := by\n  trivial\n" if "p1" in statement else ""
+        return Result(statement=statement, proved=bool(proof), steps=0, seconds=0, proof=proof,
+                      refutation=None if proof else {"values": [], "proof": "by decide"})
+
+    monkeypatch.setattr(lb, "prove", prove)
+    out = tmp_path / "report.json"
+    assert lb.main(["--problems", str(two_problems), "--out", str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert asked == [0, 0]
+    assert (report["tactic"], report["solved"]) == ("automation", 1)
+    assert report["solved_ids"][0]["tactic"] == "  trivial"          # the proof itself, for the training corpus
+    assert report["unsolved_ids"][0]["output"].startswith("false:")
+
+
+def test_results_that_fail_the_audit_do_not_count(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(lb, "check_file", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(lb, "audit_file", lambda *a, **k: SimpleNamespace(ok=False, reason="uses Lean.ofReduceBool"))
+    report = lb.run_baseline([lb.Problem("b", "easy", "theorem b : True := by sorry")], tmp_path, tmp_path)
+    assert report["solved"] == 0
+    assert "ofReduceBool" in report["unsolved_ids"][0]["output"]
+
+
+@pytest.mark.parametrize(("prior", "word"), [
+    ({"tactic": "automation", "solved_ids": [{"id": "elsewhere", "proved": True}], "unsolved_ids": []}, "other problems"),
+    ({"tactic": "prover_finish", "solved_ids": [], "unsolved_ids": []}, "results of prover_finish"),
+])
+def test_other_results_are_not_mixed_in(tmp_path, capsys, two_problems, prior, word) -> None:
+    out = tmp_path / "report.json"
+    out.write_text(json.dumps(prior))
+    assert lb.main(["--problems", str(two_problems), "--out", str(out)]) == 1
+    assert word in capsys.readouterr().err
+    assert json.loads(out.read_text()) == prior
+
+
+def test_an_interrupted_run_is_kept_and_continued(tmp_path, monkeypatch, two_problems) -> None:
+    asked = []
+
+    def prove(statement, **_):
+        asked.append(statement.split()[1])
+        if asked == ["p1", "p2"]:
+            raise KeyboardInterrupt
+        return Result(statement=statement, proved=True, steps=0, seconds=0, proof=f"{HEADER}theorem {asked[-1]} : True := by\n  trivial\n")
+
+    monkeypatch.setattr(lb, "prove", prove)
+    out, short = tmp_path / "report.json", tmp_path / "short.json"
+    with pytest.raises(KeyboardInterrupt):
+        lb.main(["--problems", str(two_problems), "--out", str(out)])
+    assert [e["id"] for e in json.loads(out.read_text())["solved_ids"]] == ["p1"]
+    args = _build_parser().parse_args(["lean-baseline", "--problems", str(two_problems), "--out", str(out), "--resume", "--results", str(short)])
+    assert args.fn(args) == 0
+    assert asked == ["p1", "p2", "p2"] and json.loads(out.read_text())["solved"] == 2
+    # What the website reads: `prover bench --results` writes the same.
+    shown = json.loads(short.read_text())
+    assert (shown["model"], shown["solver"], shown["max_steps"]) == ("Lean automation, no model", "automation", 0)
+    assert [set(r) for r in shown["results"]] == [
+        {"id", "difficulty", "statement", "proved", "steps", "seconds", "tokens", "proof"}] * 2
+    assert shown["results"][0]["proof"].endswith("theorem p1 : True := by\n  trivial\n")

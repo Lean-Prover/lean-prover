@@ -110,5 +110,5 @@ problems = [
 { id = "pow_two_le_factorial", revision = 1 },
 { id = "sum_squares_mul", revision = 1 },
 { id = "euler_phi_mul", revision = 1 },
-{ id = "cauchy_schwarz_sum", revision = 1 },
+{ id = "cauchy_schwarz_sum", revision = 2 },
 ]

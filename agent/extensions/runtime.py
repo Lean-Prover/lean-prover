@@ -12,6 +12,7 @@ Lean adaptation: ``compose_tools`` wraps the loop's dict-form tool list
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,12 @@ from .api import (
     NullUiBridge,
     UiBridge,
 )
-from .loader import LoadedExtension, load_extensions, unload_extension_modules
+from .loader import (
+    LoadedExtension,
+    _call_setup,
+    load_extensions,
+    unload_extension_modules,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,25 +63,36 @@ class ExtensionRuntime:
         session: Any = None,
     ) -> ExtensionRuntime:
         rt = cls(ui=ui, session=session)
-        rt.reload(paths, extra_paths)
+        _, failures = rt.reload(paths, extra_paths)
+        for path, error in failures:
+            print(f"[extensions warn] {path} was not loaded: {error.strip().splitlines()[-1]}",
+                  file=sys.stderr)
         return rt
 
     def reload(self, paths: list[Path] | None = None, extra_paths: list[Path] | None = None) -> tuple[list[LoadedExtension], list[tuple[Path, str]]]:
-        """Unload old modules, import fresh, and wire contexts (tau reset_for_reload)."""
+        """Unload old modules, import fresh, and wire contexts (tau reset_for_reload).
+
+        An extension whose ``setup`` fails is dropped with everything it had
+        registered, and returned among the failures.
+        """
         self._retire_layers()
-        self.extensions, failures = load_extensions(paths, extra_paths)
+        imported, failures = load_extensions(paths, extra_paths)
+        self.extensions = []
         self.generation += 1
-        for ext in self.extensions:
+        for ext in imported:
             context = ExtensionContext(
                 session=self.session,
                 runtime=self,
                 ui=self.ui,
                 generation=self.generation,
             )
-            self.contexts[ext.name] = context
-            from .loader import _call_setup
-
             _call_setup(ext, context.api)
+            if ext.setup_error is not None:
+                context.retire()
+                failures.append((ext.path, ext.setup_error))
+                continue
+            self.extensions.append(ext)
+            self.contexts[ext.name] = context
         return self.extensions, failures
 
     def _retire_layers(self) -> None:
@@ -85,9 +102,9 @@ class ExtensionRuntime:
         self.contexts = {}
 
     def reset_for_reload(self) -> None:
-        """Invalidate all generations + unload modules (tau reset_for_reload)."""
-        self.generation = 0
+        """Invalidate all active contexts and unload modules (tau reset_for_reload)."""
         self._retire_layers()
+        self.generation += 1
         self.extensions = []
 
     @property
@@ -106,7 +123,7 @@ class ExtensionRuntime:
         for name, spec in self.tools.items():
             if any(t.get("name") == name for t in merged):
                 continue
-            merged.append({"name": name, **spec})
+            merged.append({**spec, "name": name})
         return merged
 
     def command_specs(self) -> dict[str, dict]:
@@ -179,6 +196,8 @@ class ExtensionRuntime:
                     return outcome
                 if outcome.transform is not None:
                     current = outcome.transform
+                elif outcome.text is not None:
+                    current = outcome.text
                 continue
             if outcome is False:
                 return InputHookOutcome(handled=True)

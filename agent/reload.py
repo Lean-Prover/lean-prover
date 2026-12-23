@@ -43,8 +43,8 @@ class ReloadSummary:
     def render(self) -> str:
         parts = [f"{c.name} {c.before}→{c.after}" for c in self.categories]
         if not any(c.changed for c in self.categories):
-            return "· ".join(parts) + " — no changes"
-        return "· ".join(parts)
+            return " · ".join(parts) + " — no changes"
+        return " · ".join(parts)
 
 
 @dataclass(slots=True)
@@ -59,13 +59,13 @@ class ReloadSnapshot:
 
 def take_reload_snapshot() -> ReloadSnapshot:
     """Capture counts for the reloadable resources at one point in time."""
-    from .prompt_templates import load_prompt_templates
+    from .prompt_templates import ResourceError, load_prompt_templates
     from .themes import available_tui_theme_names
 
     snap = ReloadSnapshot()
     try:
         snap.prompt_templates = len(load_prompt_templates())
-    except OSError:
+    except (OSError, ResourceError):
         snap.prompt_templates = 0
     try:
         snap.themes = len(available_tui_theme_names())

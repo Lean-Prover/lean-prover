@@ -7,6 +7,9 @@ the user-code prompt, and polls via ``poll_oauth_device_code``.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import sys
 import time
 from collections.abc import Callable
 
@@ -21,9 +24,9 @@ ANTHROPIC_CLIENT_ID = "claude.desktop"
 ANTHROPIC_SCOPE = "user:inference user:profile"
 
 
-def _post_json(url: str, fields: dict[str, str]) -> dict | None:
+def _post_json(url: str, fields: dict[str, str], *, allow_error_json: bool = False) -> dict | None:
     try:
-        return post_form(url, fields)
+        return post_form(url, fields, allow_error_json=allow_error_json)
     except OAuthHTTPError:
         return None
 
@@ -50,30 +53,36 @@ async def login_anthropic(
     should_stop: Callable[[], bool] | None = None,
 ) -> OAuthCredential | None:
     """Run the Anthropic device-code login; persist on success."""
-    auth = _post_json(
+    auth = await asyncio.to_thread(
+        _post_json,
         ANTHROPIC_DEVICE_CODE_URL,
         {"client_id": client_id, "scope": ANTHROPIC_SCOPE},
     )
     if auth is None or not auth.get("device_code"):
         return None
     device = parse_device_code_response(auth)
+    prompt = OAuthPrompt(
+        kind="url",
+        text=f"Visit {device.verification_uri} and enter code {device.user_code}",
+        url=device.verification_uri,
+    )
     if prompt_callback is not None:
-        prompt_callback(
-            OAuthPrompt(
-                kind="url",
-                text=f"Visit {device.verification_uri} and enter code {device.user_code}",
-                url=device.verification_uri,
-            )
-        )
+        res = prompt_callback(prompt)
+        if inspect.isawaitable(res):
+            await res
+    else:
+        print(prompt.text, file=sys.stderr, flush=True)
 
     async def fetch_token(device_code: str) -> dict | None:
-        return _post_json(
+        return await asyncio.to_thread(
+            _post_json,
             ANTHROPIC_TOKEN_URL,
             {
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                 "device_code": device_code,
                 "client_id": client_id,
             },
+            allow_error_json=True,
         )
 
     try:

@@ -6,8 +6,11 @@ pinned Mathlib with ``lean.compile_only``. On failure the diagnostics are fed
 back and the model retries (bounded). The proof is left as ``sorry`` — proving
 it is the agent loop's job.
 
-This is deliberately honest about scope: we check the *statement* type-checks;
-we do not claim the statement captures the intended math.
+A statement can type-check and still not say what was meant. A name the model
+made up is an error here, not a new variable. Lean's automation finds the other
+clear cases, false statements and contradictory assumptions, and the model gets a
+chance to correct them. Nothing here proves that a translation
+is faithful: that takes a reader.
 """
 
 from __future__ import annotations
@@ -18,7 +21,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import lean, llm
-from .prover_loop import HEADER
+from .automation import Automation
+from .prover_loop import strict
+from .validate import runs_code
 
 SORRY = " := by\n  sorry"
 
@@ -44,6 +49,7 @@ class FormalizeResult:
     seconds: float
     diagnostics: str = ""
     history: list[dict] = field(default_factory=list)
+    warning: str = ""  # it compiles, but is false or has contradictory assumptions
 
 
 def _normalize(text: str, name: str) -> str:
@@ -66,19 +72,27 @@ def formalize(
     model_name: str | None = None,
     on_event: object | None = None,
 ) -> FormalizeResult:
-    from .loop import LEAN_DIR
+    import tempfile
 
-    lean_dir = lean_dir or LEAN_DIR
+    from .prover_loop import _resolve_lean_dir
+
+    lean_dir = lean_dir or _resolve_lean_dir()
     t0 = time.time()
     history: list[dict] = []
     diagnostics = ""
     statement = ""
+    automation = Automation(lean_dir)
+    doubted = ""
+
+    def statement_of(theorem: str) -> str:
+        """The text without its name, which changes with every attempt."""
+        return " ".join(theorem.split()[2:])
 
     for attempt in range(1, max_attempts + 1):
         user_msg = (
             f"Formalize this statement into a single Lean 4 theorem:\n"
             f"{nl_statement}\n"
-            + (f"\nThe previous attempt failed to compile:\n{diagnostics}\n" if attempt > 1 else "")
+            + (f"\nThe previous attempt was not good enough:\n{diagnostics}\n" if attempt > 1 else "")
         )
         history.append({"role": "user", "content": user_msg})
         resp = llm.chat(SYSTEM, history, temperature=0.2, model_name=model_name)
@@ -91,17 +105,38 @@ def formalize(
         if not statement or not statement.startswith("theorem"):
             diagnostics = "model did not produce a theorem declaration"
             continue
+        if program := runs_code(statement):
+            diagnostics = f"`{program}` is not allowed: write only a theorem"
+            continue
 
         tmp_dir = lean_dir / "tmp"
-        tmp_dir.mkdir(exist_ok=True)
-        tmp = tmp_dir / f"Prover_formal_{attempt}.lean"
-        tmp.write_text(HEADER + statement + "\n", encoding="utf-8")
-        rc, out = lean.compile_only(tmp, lean_dir, timeout=90)
-        tmp.unlink(missing_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix=f"Prover_formal_{attempt}_",
+            suffix=".lean",
+            mode="w",
+            encoding="utf-8",
+            dir=str(tmp_dir),
+            delete=False,
+        ) as fh:
+            fh.write(strict(statement))
+            tmp = Path(fh.name)
+        try:
+            rc, out = lean.compile_only(tmp, lean_dir, timeout=90)
+        finally:
+            tmp.unlink(missing_ok=True)
         if rc == 0:
-            return FormalizeResult(statement=statement, ok=True, attempts=attempt,
-                                   seconds=time.time() - t0, diagnostics="",
-                                   history=history)
+            # A translation can compile and still be wrong. Lean can often tell.
+            look = automation.look(strict(statement), vacuous=True)
+            doubt = look.doubt if look else ""
+            if not doubt or statement_of(statement) == doubted or attempt == max_attempts:
+                return FormalizeResult(statement=statement, ok=True, attempts=attempt,
+                                       seconds=time.time() - t0, diagnostics="",
+                                       history=history, warning=doubt)
+            doubted = statement_of(statement)
+            diagnostics = (f"{statement}\n\nIt compiles, but {doubt}. If the translation lost or added something, "
+                           "correct it. If the original statement itself is like this, repeat your theorem unchanged.")
+            continue
         diagnostics = lean.error_report(lean_dir, out, max_diags=3)
 
     return FormalizeResult(statement=statement, ok=False, attempts=max_attempts,
@@ -120,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     if r.ok:
         print(r.statement)
         print(f"\nok: compiles against Mathlib ({r.attempts} attempt(s))")
+        if r.warning:
+            print(f"warning: {r.warning}")
         return 0
     print(r.statement or "(no statement produced)")
     print(f"\nfailed after {r.attempts} attempt(s): {r.diagnostics[:500]}")

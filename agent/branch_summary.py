@@ -89,7 +89,7 @@ def summarize_branch_with_model(
     return _add_branch_summary_context(
         summary,
         problem_id=str(start.get("problem_id") or "?"),
-        statement=str(start.get("statement", "")).strip(),
+        statement=str(start.get("statement") or "").strip(),
     )
 
 

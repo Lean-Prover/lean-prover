@@ -11,11 +11,14 @@ def search_loogle(query: str, limit: int = 5, timeout: int = 10) -> list[dict]:
     if not query:
         return []
     url = os.getenv("LOOGLE_API_URL", "https://loogle.lean-lang.org/json")
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme not in ("http", "https"):
+        return _fallback_keyword(query, limit)
     params = urllib.parse.urlencode({"q": query})
     full = f"{url}?{params}"
     try:
         with urllib.request.urlopen(full, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode())
+            data = json.loads(resp.read(2_000_000).decode(errors="replace"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
         # Only network/parse failures degrade to the local fallback — never a
         # broad catch that hides a real bug behind a full index build.
@@ -44,6 +47,12 @@ def _fallback_keyword(query: str, limit: int) -> list[dict]:
         if not enabled():
             return []
         lemmas = search_lemmas(query, k=limit)
-        return [{"name": name, "type": sig, "doc": ""} for name, sig in lemmas]
+        out: list[dict] = []
+        for item in lemmas:
+            if isinstance(item, dict):
+                out.append({"name": item.get("name", ""), "type": item.get("signature", ""), "doc": ""})
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                out.append({"name": item[0], "type": item[1], "doc": ""})
+        return out
     except Exception:  # noqa: BLE001
         return []

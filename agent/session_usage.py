@@ -93,6 +93,15 @@ def estimated_request_cost(
     return cost
 
 
+def _format_ts(rec: dict) -> str:
+    raw = rec.get("t") if rec.get("t") is not None else rec.get("timestamp", 0)
+    try:
+        val = float(raw or 0)
+    except (TypeError, ValueError):
+        val = 0.0
+    return datetime.fromtimestamp(val, tz=UTC).strftime("%H:%M:%S")
+
+
 def collect_session_usage(records: list[dict], model: str | None = None) -> SessionUsage:
     """Collect per-request token usage, tool-call counts, and notable events."""
     requests: list[RequestUsage] = []
@@ -101,11 +110,14 @@ def collect_session_usage(records: list[dict], model: str | None = None) -> Sess
     pending_events: list[tuple[str, str, str]] = []
     events: list[UsageEvent] = []
     request_number = 0
+    session_model = model
     for rec in records:
         ev = rec.get("event")
-        ts = datetime.fromtimestamp(
-            float(rec.get("timestamp", 0) or 0), tz=UTC
-        ).strftime("%H:%M:%S")
+        ts = _format_ts(rec)
+        if ev == "start":
+            if model is None and rec.get("model"):
+                session_model = str(rec["model"])
+            continue
         if ev == "compaction":
             compactions += 1
             pending_events.append((ts, "compaction", "Compaction"))
@@ -118,12 +130,16 @@ def collect_session_usage(records: list[dict], model: str | None = None) -> Sess
             prompt = int(rec.get("prompt_tokens") or 0)
             output = int(rec.get("completion_tokens") or 0)
             total = int(rec.get("tokens") or prompt + output)
-            cost = estimated_request_cost(prompt, output, model)
+            req_model = model or rec.get("model") or session_model
+            # Without a recorded model the price is not known: today's model may cost something else.
+            cost = rec.get("cost_usd")
+            if cost is None and req_model:
+                cost = estimated_request_cost(prompt, output, req_model)
             requests.append(
                 RequestUsage(
                     number=request_number,
                     timestamp=ts,
-                    model=model or rec.get("model") or "unknown",
+                    model=str(req_model or "unknown"),
                     prompt_tokens=prompt,
                     output_tokens=output,
                     total_tokens=total,
@@ -149,7 +165,7 @@ def collect_session_usage(records: list[dict], model: str | None = None) -> Sess
     if pending_events:
         events.extend(
             UsageEvent(
-                request_number=max(request_number, len(events)) if events else request_number,
+                request_number=request_number,
                 timestamp=timestamp,
                 kind=kind,
                 label=label,

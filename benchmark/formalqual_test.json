@@ -23,8 +23,8 @@
     "statement": "namespace BurnsidePrimeDegreeTheorem\n\nopen MulAction\n\n/--\n**Burnside's theorem on transitive permutation groups of prime degree (statement)**.\n\nA transitive permutation group of prime degree is either 2-transitive or has a normal regular\nsubgroup.\n-/\n\ntheorem prover_MainTheorem\n    {α : Type*} [Fintype α]\n    {G : Subgroup (Equiv.Perm α)}\n    (htrans : IsPretransitive G α)\n    (hp : (Fintype.card α).Prime) :\n    IsMultiplyPretransitive G α 2 ∨\n      ∃ N : Subgroup G, N.Normal ∧ IsPretransitive N α ∧\n        ∀ a : α, MulAction.stabilizer N a = ⊥ := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "BurnsidePrimeDegreeTheorem",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_CollatzMapAlmostBoundedValues",
@@ -32,8 +32,8 @@
     "statement": "namespace CollatzMapAlmostBoundedValues\n\nopen Filter\nopen scoped BigOperators\n\n/-- Collatz map on `ℕ`: `n ↦ n/2` if `n` is even, and `n ↦ 3n+1` if `n` is odd. -/\ndef collatz (n : ℕ) : ℕ :=\n  if Even n then n / 2 else 3 * n + 1\n\n/-- An orbit of `collatz` starting from `n` attains a value strictly below `f n`. -/\ndef AttainsBelow (f : ℕ → ℕ) (n : ℕ) : Prop :=\n  ∃ k : ℕ, (collatz^[k]) n < f n\n\nnoncomputable def logWeightSum (S : Set ℕ) (N : ℕ) : ℝ := by\n  classical\n  exact ∑ n ∈ Finset.Icc (1 : ℕ) N, (if n ∈ S then (1 / (n : ℝ)) else 0)\n\n/-- A set `S` has logarithmic density zero if `(1/log N) * ∑_{n≤N, n∈S} (1/n) → 0`. -/\nnoncomputable def LogDensityZero (S : Set ℕ) : Prop :=\n  Tendsto (fun N : ℕ => (1 / Real.log (N : ℝ)) * logWeightSum S N) atTop (nhds 0)\n\n/-- **Almost all Collatz orbits attain almost bounded values** (Tao): for any function `f(n) → ∞`,\nlogarithmically almost every starting value has some iterate below `f n`. -/\n\ntheorem prover_MainTheorem :\n    ∀ f : ℕ → ℕ, Tendsto f atTop atTop →\n      LogDensityZero {n : ℕ | ¬ AttainsBelow f n} := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "CollatzMapAlmostBoundedValues",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_ColorfulCaratheodoryTheorem",
@@ -41,17 +41,17 @@
     "statement": "namespace ColorfulCaratheodoryTheorem\n\nnoncomputable section\n\n/-- The colorful Carathéodory theorem (statement): if each of `d+1` sets of points in `ℝ^d`\ncontains the origin in its convex hull, then one can pick one point from each set so that the\norigin lies in the convex hull of the chosen points. -/\n\ntheorem prover_MainTheorem (d : ℕ)\n    (C : Fin (d + 1) → Set (EuclideanSpace ℝ (Fin d)))\n    (hC : ∀ i, (0 : EuclideanSpace ℝ (Fin d)) ∈ convexHull ℝ (C i)) :\n    ∃ p : Fin (d + 1) → EuclideanSpace ℝ (Fin d),\n      (∀ i, p i ∈ C i) ∧ (0 : EuclideanSpace ℝ (Fin d)) ∈ convexHull ℝ (Set.range p) := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "ColorfulCaratheodoryTheorem",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_DLOQuantifierElimination",
     "difficulty": "formalqual",
-    "statement": "namespace DLOQuantifierElimination\n\nopen FirstOrder Language\n\n/-- A theory T eliminates quantifiers if every formula is semantically equivalent\nto a quantifier-free formula in all models of T. -/\ndef EliminatesQuantifiers {L : Language} (T : L.Theory) : Prop :=\n  ∀ {α : Type*} {n : ℕ} (φ : L.BoundedFormula α n),\n    ∃ ψ : L.BoundedFormula α n,\n      ψ.IsQF ∧\n      ∀ (M : Type*) [L.Structure M] [M ⊨ T],\n        ∀ (v : α → M) (xs : Fin n → M),\n          φ.Realize v xs ↔ ψ.Realize v xs\n\n/-- **Quantifier Elimination for Dense Linear Orders**:\nThe theory of dense linear orders without endpoints (DLO)\nadmits quantifier elimination. -/\n\ntheorem prover_MainTheorem :\n    EliminatesQuantifiers (Language.order.dlo ∪ Language.order.nonemptyTheory) := by\n  sorry",
+    "statement": "namespace DLOQuantifierElimination\n\nopen FirstOrder Language\n\n/-- A theory T eliminates quantifiers if every formula is semantically equivalent\nto a quantifier-free formula in all models of T. -/\ndef EliminatesQuantifiers {L : Language} (T : L.Theory) : Prop :=\n  ∀ {α : Type*} {n : ℕ} («φ» : L.BoundedFormula α n),\n    ∃ ψ : L.BoundedFormula α n,\n      ψ.IsQF ∧\n      ∀ (M : Type*) [L.Structure M] [M ⊨ T],\n        ∀ (v : α → M) (xs : Fin n → M),\n          «φ».Realize v xs ↔ ψ.Realize v xs\n\n/-- **Quantifier Elimination for Dense Linear Orders**:\nThe theory of dense linear orders without endpoints (DLO)\nadmits quantifier elimination. -/\n\ntheorem prover_MainTheorem :\n    EliminatesQuantifiers (Language.order.dlo ∪ Language.order.nonemptyTheory) := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "DLOQuantifierElimination",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_DeBruijnErdos",
@@ -74,11 +74,11 @@
   {
     "id": "formalqual_GleasonKahaneZelazkoTheorem",
     "difficulty": "formalqual",
-    "statement": "namespace GleasonKahaneZelazkoTheorem\n\n/-- Gleason-Kahane-Zelazko theorem for complex Banach algebras: a normalized complex-linear\nfunctional on a complex Banach algebra that does not vanish on invertible elements is an algebra\nhomomorphism. -/\n\ntheorem prover_MainTheorem (A : Type*) [NormedRing A] [NormedAlgebra ℂ A]\n    [CompleteSpace A] :\n    ∀ φ : A →ₗ[ℂ] ℂ, φ 1 = 1 →\n      (∀ a : A, IsUnit a → φ a ≠ 0) →\n      ∃ ψ : A →ₐ[ℂ] ℂ, ψ.toLinearMap = φ := by\n  sorry",
+    "statement": "namespace GleasonKahaneZelazkoTheorem\n\n/-- Gleason-Kahane-Zelazko theorem for complex Banach algebras: a normalized complex-linear\nfunctional on a complex Banach algebra that does not vanish on invertible elements is an algebra\nhomomorphism. -/\n\ntheorem prover_MainTheorem (A : Type*) [NormedRing A] [NormedAlgebra ℂ A]\n    [CompleteSpace A] :\n    ∀ «φ» : A →ₗ[ℂ] ℂ, «φ» 1 = 1 →\n      (∀ a : A, IsUnit a → «φ» a ≠ 0) →\n      ∃ ψ : A →ₐ[ℂ] ℂ, ψ.toLinearMap = «φ» := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "GleasonKahaneZelazkoTheorem",
-    "compiles": false,
-    "error": "/home/lpatel/Code/lean-prover/lean/tmp/minif2f_import_8.lean:14:5: error: unexpected token 'φ'; expected '(', '[', '_', '{', '⦃' or identifier\n"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_GreenTaoTheorem",
@@ -140,8 +140,8 @@
     "statement": "namespace ParisHarringtonPrinciple\n\nopen Finset\n\n/-- A subset `H` of `[1, N]` is relatively large for the Paris-Harrington principle if it has at\nleast `m` elements and its cardinality is at least its minimum element. -/\ndef RelativelyLarge (m N : ℕ) (H : Finset ℕ) : Prop :=\n  H ⊆ Finset.Ico 1 (N + 1) ∧\n  m ≤ H.card ∧\n  ∃ hne : H.Nonempty, H.min' hne ≤ H.card\n\n/-- A set `H` is homogeneous for a coloring if all `k`-subsets of `H` have the same color. -/\ndef IsHomogeneous {α β : Type*} [DecidableEq α] (k : ℕ) (H : Finset α)\n    (c : Finset α → β) : Prop :=\n  ∀ s ∈ H.powersetCard k, ∀ t ∈ H.powersetCard k, c s = c t\n\n/-- Paris-Harrington principle (strengthened finite Ramsey theorem): assuming `0 < r` and `k ≤ m`,\nthere exists `N` such that every `r`-coloring of the `k`-subsets of `[1, N]` has a relatively\nlarge homogeneous set. This is the finite combinatorial statement whose unprovability over Peano\narithmetic is usually called the Paris-Harrington theorem. -/\n\ntheorem prover_MainTheorem (k r m : ℕ) (hr : 0 < r) (hm : k ≤ m) :\n    ∃ N : ℕ, ∀ (c : Finset ℕ → Fin r),\n      ∃ H : Finset ℕ, RelativelyLarge m N H ∧ IsHomogeneous k H c := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "ParisHarringtonPrinciple",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_PontryaginDuality",
@@ -149,8 +149,8 @@
     "statement": "namespace PontryaginDuality\n\nopen scoped Topology\n\n/-- A topological-group isomorphism `e : A ≃ₜ* PontryaginDual (PontryaginDual A)` realizes\nPontryagin biduality if it agrees pointwise with the canonical evaluation map\n`a ↦ (fun χ ↦ χ a)`. -/\ndef IsEvaluationIso (A : Type*) [CommGroup A] [TopologicalSpace A] [IsTopologicalGroup A]\n    (e : A ≃ₜ* PontryaginDual (PontryaginDual A)) : Prop :=\n  ∀ a (χ : PontryaginDual A), e a χ = χ a\n\n/-- **Pontryagin duality (canonical formulation)**: every locally compact Hausdorff abelian\ntopological group is canonically topologically isomorphic to its double Pontryagin dual, via the\nevaluation map `a ↦ (χ ↦ χ a)`. -/\n\ntheorem prover_MainTheorem (A : Type*) [CommGroup A] [TopologicalSpace A]\n    [IsTopologicalGroup A]\n    [LocallyCompactSpace A] [T2Space A] :\n    ∃ e : A ≃ₜ* PontryaginDual (PontryaginDual A), IsEvaluationIso A e := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "PontryaginDuality",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_QuillenSuslinTheorem",
@@ -158,8 +158,8 @@
     "statement": "namespace QuillenSuslinTheorem\n\n/-- Quillen–Suslin theorem (Serre's conjecture): finitely generated projective modules over a\nmultivariate polynomial ring over a field are free. -/\n\ntheorem prover_MainTheorem (k : Type*) [Field k] (n : ℕ) (P : Type*) [AddCommGroup P]\n    [Module (MvPolynomial (Fin n) k) P]\n    [Module.Finite (MvPolynomial (Fin n) k) P]\n    [Module.Projective (MvPolynomial (Fin n) k) P] :\n    Module.Free (MvPolynomial (Fin n) k) P := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "QuillenSuslinTheorem",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_RungeTheorem",
@@ -167,8 +167,8 @@
     "statement": "namespace RungeTheorem\n\nopen scoped Topology\n\n/-- **Runge's theorem (statement)**: a holomorphic function on an open set can be approximated\nuniformly on a compact subset (with connected complement) by polynomials. -/\n\ntheorem prover_MainTheorem {U K : Set ℂ} {f : ℂ → ℂ} (hU : IsOpen U) (hK : IsCompact K) (hKU : K ⊆ U)\n    (hKc : IsConnected (Kᶜ)) (hf : DifferentiableOn ℂ f U) :\n    ∀ ε > 0, ∃ p : Polynomial ℂ, ∀ z ∈ K, ‖p.eval z - f z‖ < ε := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "RungeTheorem",
-    "compiles": false,
-    "error": "(process group killed: timeout after 180s)"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_SchauderFixedPointTheorem",
@@ -204,6 +204,6 @@
     "source": "formalqualbench",
     "source_name": "VonNeumannDoubleCommutantTheorem",
     "compiles": false,
-    "error": "/home/lpatel/Code/lean-prover/lean/tmp/minif2f_import_22.lean:17:15: error(lean.unknownIdentifier): Unknown constant `ContinuousLinearMap.toWOT`"
+    "error": "Problem.lean:17: error: Unknown constant `ContinuousLinearMap.toWOT`"
   }
 ]

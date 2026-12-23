@@ -48,6 +48,9 @@ class StreamBridge:
         ``("end", None)`` so the consumer stops cleanly.
         """
         while True:
+            if signal and signal.is_cancelled():
+                self.cancel_flag.set()
+                return ("aborted", None)
             try:
                 return await asyncio.to_thread(self.chunks.get, True, self.poll)
             except queue.Empty:
@@ -55,5 +58,6 @@ class StreamBridge:
                     self.cancel_flag.set()
                     return ("aborted", None)
                 continue
-            except Exception:  # noqa: BLE001 — executor shutdown mid-stream
+            except RuntimeError:  # executor shutdown mid-stream
+                self.cancel_flag.set()
                 return ("end", None)

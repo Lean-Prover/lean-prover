@@ -1,11 +1,27 @@
-"""Pin the anyio backend for Textual's app.run_test() to asyncio."""
+"""Fixtures every test runs with."""
+
+import socket
 
 import pytest
 
 
 @pytest.fixture
 def anyio_backend():
+    """Textual's app.run_test() needs asyncio."""
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _stay_on_this_machine(monkeypatch):
+    """A test that reaches for the network fails instead."""
+    look_up = socket.getaddrinfo
+
+    def local_only(host, *args, **kwargs):
+        if host not in (None, "", "localhost", "127.0.0.1", "::1", "0.0.0.0"):
+            raise socket.gaierror(f"tests may not use the network: {host}")
+        return look_up(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)
 
 
 @pytest.fixture(autouse=True)

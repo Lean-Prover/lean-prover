@@ -91,6 +91,30 @@ def test_prove_lemmas_keeps_only_proven(monkeypatch) -> None:
     assert "prover_plan_2" not in "\n".join(proven)
 
 
+def test_a_proof_keeps_its_shape(monkeypatch) -> None:
+    lemma = "theorem prover_plan_1 (n : ℕ) (h : n = 0 := by rfl) : n = n := by"
+    body = "\n  induction n with\n  | zero => rfl\n  | succ k ih =>\n    have : k = k := by\n      rfl\n    rfl"
+
+    def fake_prove(statement, **kwargs):
+        return loop.Result(statement=statement, proved=True, steps=0, seconds=0.1, total_tokens=0,
+                           estimated_cost_usd=0.0, proof=f"import Mathlib\n\n{lemma}{body}\n")
+
+    monkeypatch.setattr(loop, "prove", fake_prove)
+    assert plan.prove_lemmas([f"{lemma}\n  sorry"], problem_id=None) == [lemma + body]
+
+
+def test_lemmas_may_end_in_several_ways(tmp_path: Path, monkeypatch) -> None:
+    _install_check(monkeypatch, ok=True)
+    _install_chat(monkeypatch, """Two helpers:
+```lean
+theorem a (n : ℕ) : n = n := sorry
+theorem b (n : ℕ) : n ≤ n
+```
+They say it all.""")
+    assert plan.propose_lemmas("theorem t : True", lean_dir=tmp_path) == [
+        "theorem prover_plan_1 (n : ℕ) : n = n := by\n  sorry", "theorem prover_plan_2 (n : ℕ) : n ≤ n := by\n  sorry"]
+
+
 def test_normalize_lemma_renames_and_strips_proof(tmp_path: Path, monkeypatch) -> None:
     _install_check(monkeypatch, ok=True)
     _install_chat(monkeypatch, "```lean\nlemma my_helper (a : ℕ) : a = a := by\n  rfl\n```")

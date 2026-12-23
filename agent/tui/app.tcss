@@ -1,19 +1,43 @@
-/* lean-prover TUI app chrome (Textual .tcss).
-   Loaded via ProverApp.CSS_PATH. Modal-screen layout lives in screens.tcss
-   (loaded via each screen's CSS_PATH). Themes inject their palette through
-   Textual's $variables at runtime. */
+/* Main screen and shared controls. Dialog layout lives in screens.tcss, which
+   each dialog loads through its CSS_PATH. The active theme supplies every color. */
 
+/* ---- main screen, top to bottom ---- */
+#top-bar { height: 1; padding: 0 1; background: $panel; text-wrap: nowrap; text-overflow: ellipsis; }
 #main { height: 1fr; }
 #problems { width: 46; }
+#problems-list { height: 1fr; background: transparent; scrollbar-size-vertical: 1; }
+#problems-hint { height: auto; padding: 0 1; }
 #pane-divider {
     width: 2; height: 100%; min-height: 3;
-    background: $primary 20%; content-align: center middle;
+    color: $text-muted; border-left: solid $secondary; content-align: center middle;
 }
-#pane-divider:hover, #pane-divider.-dragging { background: $primary; }
-#prompt-box { dock: bottom; height: auto; padding: 0 1; }
-#prompt { height: 1; }
-#prompt-completions { height: auto; max-height: 9; display: none; background: $panel; }
-#status-bar { dock: bottom; height: 1; background: $panel; padding: 0 1; }
-#board-table { width: 100%; height: 100%; }
+#pane-divider:hover, #pane-divider.-dragging { color: $primary; border-left: solid $primary; }
 #side { width: 1fr; }
-#search-bar { height: 1; margin-bottom: 1; }
+#prompt-box { height: auto; }
+#prompt-completions {
+    display: none; height: auto; padding: 0 2;
+    background: $panel; text-wrap: nowrap; text-overflow: ellipsis;
+}
+#status-bar {
+    height: 1; padding: 0 1;
+    background: $panel; color: $foreground; text-wrap: nowrap; text-overflow: ellipsis;
+}
+
+Footer { padding: 0 1; }
+
+/* ---- shared controls ---- */
+Input, TextArea { border: round $secondary; background: transparent; }
+Input { height: 3; padding: 0 1; border-title-color: $text-muted; }
+Input:focus, TextArea:focus { border: round $primary; border-title-color: $primary; }
+Input.-invalid, Input.-invalid:focus { border: round $error; }
+ProblemRow { height: 1; padding: 0 1; }
+SelectableRichLog {
+    padding: 0 1; background: transparent;
+    overflow-y: auto; scrollbar-gutter: stable; scrollbar-size-vertical: 1;
+}
+SelectableRichLog:focus { background-tint: transparent; }
+TabbedContent, TabPane { height: 1fr; padding: 0; }
+
+/* Messages appear at the top right, clear of the prompt and the status bar. */
+ToastRack { dock: top; align: right top; margin: 1 1 0 0; }
+Toast { width: 54; max-width: 80%; }

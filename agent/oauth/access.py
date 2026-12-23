@@ -14,13 +14,18 @@ Model → OAuth-provider resolution follows the same family hints as
 
 Precedence everywhere: an explicitly configured API key (profile or env)
 always wins over an OAuth token — OAuth is a fallback, never a hijack.
+
+A model name says nothing about who serves it, so a token is only released
+for an endpoint on its own provider's hosts (:data:`_TOKEN_HOSTS`).
 """
 
 from __future__ import annotations
 
+import threading
 import time
 
 from ..credentials import FileCredentialStore, OAuthCredential
+from ..provider_config import host_is_under
 from .anthropic import ANTHROPIC_CLIENT_ID, refresh_anthropic
 from .codex import OPENAI_CODEX_CLIENT_ID, refresh_codex
 from .github_copilot import (
@@ -43,6 +48,17 @@ _MODEL_OAUTH_HINTS: tuple[tuple[str, str], ...] = (
     ("o4", "openai-codex"),
 )
 
+_TOKEN_HOSTS = {
+    "anthropic": ("anthropic.com",),
+    "github-copilot": ("githubcopilot.com",),
+    "openai-codex": ("openai.com", "chatgpt.com"),
+}
+
+# Held while a token is renewed, so parallel workers wait for one renewal.
+_renew_lock = threading.Lock()
+# GitHub token -> (Copilot key, its expiry): each key is good for ~25 minutes.
+_copilot_keys: dict[str, tuple[str, float]] = {}
+
 _REFRESHERS = {
     "anthropic": (refresh_anthropic, ANTHROPIC_CLIENT_ID),
     "github-copilot": (refresh_github_copilot, GITHUB_CLIENT_ID),
@@ -53,8 +69,12 @@ _REFRESHERS = {
 def oauth_provider_for_model(model_name: str) -> str | None:
     """The OAuth provider whose token family matches this model, or None."""
     lowered = (model_name or "").lower()
+    if "copilot" in lowered:
+        return "github-copilot"
+    # Strip optional provider prefix (e.g. "anthropic/claude-..." -> "claude-...")
+    bare = lowered.split("/", 1)[-1]
     for prefix, provider in _MODEL_OAUTH_HINTS:
-        if lowered.startswith(prefix):
+        if lowered.startswith(prefix) or bare.startswith(prefix):
             return provider
     return None
 
@@ -111,7 +131,12 @@ def get_valid_credential(provider: str,
     if cred is None or not cred.access_token:
         return None
     if _is_expired(cred, time.time()):
-        cred = refresh_credential(cred, st) or cred
+        with _renew_lock:
+            # Another worker may have renewed it while this one waited. Refresh
+            # tokens are single-use, so spending the old one again would fail.
+            cred = st.get(provider) or cred
+            if _is_expired(cred, time.time()):
+                cred = refresh_credential(cred, st) or cred
     return cred
 
 
@@ -133,15 +158,18 @@ def token_for_model(model_name: str,
     return cred.access_token if cred else None
 
 
-def api_key_for_model(model_name: str,
+def api_key_for_model(model_name: str, base_url: str,
                       store: FileCredentialStore | None = None,
                       ) -> str | None:
-    """Inference key for `model_name`, exchanging where the API requires it.
+    """Inference key for `model_name` at `base_url`, or None.
 
+    None as well when `base_url` is not one of the provider's own hosts.
     GitHub Copilot needs its short-lived ``copilot_internal/v2`` API key
     rather than the GitHub OAuth token; other providers use the token as-is.
     """
     provider = oauth_provider_for_model(model_name)
+    if provider is None or not host_is_under(base_url, *_TOKEN_HOSTS[provider]):
+        return None
     if provider != "github-copilot":
         return token_for_model(model_name, store)
     try:
@@ -149,13 +177,24 @@ def api_key_for_model(model_name: str,
         cred = get_valid_credential(provider, st)
         if cred is None:
             return None
-        payload = _copilot_exchange(cred.access_token)
-        if payload is None and cred.refresh_token:
-            fresh = refresh_credential(cred, st)
-            if fresh is not None:
-                payload = _copilot_exchange(fresh.access_token)
-        if payload and payload.get("token"):
-            return str(payload["token"])
+        with _renew_lock:
+            key = _copilot_key(cred.access_token)
+            if key is None and cred.refresh_token:
+                fresh = refresh_credential(cred, st)
+                if fresh is not None:
+                    key = _copilot_key(fresh.access_token)
+        return key
     except Exception:  # noqa: BLE001
         return None
-    return None
+
+
+def _copilot_key(github_token: str) -> str | None:
+    """Copilot API key for a GitHub token, reused until it nears its expiry."""
+    key, expires_at = _copilot_keys.get(github_token, ("", 0.0))
+    if key and expires_at - _EXPIRY_MARGIN_S > time.time():
+        return key
+    payload = _copilot_exchange(github_token) or {}
+    key = str(payload.get("token") or "")
+    if key:
+        _copilot_keys[github_token] = (key, float(payload.get("expires_at") or 0.0))
+    return key or None

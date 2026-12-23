@@ -20,6 +20,7 @@ _ARGUMENT_TEMPLATE_VARIABLES = {"arguments", "args"}
 _RESERVED_TEMPLATE_NAMES = frozenset({"prompts", "skills", "tools", "reload"})
 
 _DESCRIPTION_RE = re.compile(r"^description\s*:\s*(.+)$", re.MULTILINE)
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 
 class ResourceError(ValueError):
@@ -76,10 +77,9 @@ def load_prompt_templates(
 ) -> list[PromptTemplate]:
     """Load markdown prompt templates, project namespace winning."""
     templates, diagnostics = load_prompt_templates_with_diagnostics(prompts_dirs)
-    if diagnostics:
-        first = diagnostics[0]
-        if first.severity == "error":
-            raise ResourceError(first.message)
+    for diag in diagnostics:
+        if diag.severity == "error":
+            raise ResourceError(diag.message)
     return templates
 
 
@@ -103,7 +103,7 @@ def load_prompt_templates_with_diagnostics(
             )
             continue
         for path in entries:
-            if not is_prompt_template_candidate(path):
+            if not path.is_file() or not is_prompt_template_candidate(path):
                 continue
             try:
                 template = _load_prompt_template(path)
@@ -132,14 +132,30 @@ def load_prompt_templates_with_diagnostics(
 
 
 def _load_prompt_template(path: Path) -> PromptTemplate:
-    """Load a single markdown template with an optional `description:` line."""
+    """Load a single markdown template with an optional `description:` header."""
     content = path.read_text(encoding="utf-8")
-    description_match = _DESCRIPTION_RE.search(content)
+    description: str | None = None
+    fm = _FRONTMATTER_RE.match(content)
+    if fm:
+        m = _DESCRIPTION_RE.search(fm.group(1))
+        if m:
+            description = m.group(1).strip().strip("\"'")
+        content = content[fm.end():]  # metadata, not part of the prompt
+    else:
+        for line in content.splitlines():
+            if not line.strip():
+                break
+            m = _DESCRIPTION_RE.match(line)
+            if m:
+                description = m.group(1).strip()
+                break
+            if ":" not in line:
+                break
     return PromptTemplate(
         name=path.stem,
         path=path,
         content=content,
-        description=description_match.group(1).strip() if description_match else None,
+        description=description,
     )
 
 
@@ -219,5 +235,9 @@ def _find_prompt_template(
 
 
 def _parse_prompt_template_command(text: str) -> tuple[str, str]:
-    command, separator, args = text[1:].partition(" ")
-    return command.strip().lower(), args.strip() if separator else ""
+    parts = text[1:].split(None, 1)
+    if not parts:
+        return "", ""
+    command = parts[0].strip().lower()
+    args = parts[1].strip() if len(parts) > 1 else ""
+    return command, args

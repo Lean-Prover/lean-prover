@@ -6,11 +6,15 @@ is tested with `lean.compile_only` mocked — no real Lake/Mathlib or network.
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from agent.problems import load_problems
 from benchmark import import_standard as im
+from tests.lean_project import TOOLCHAIN, make_project, needs_lean
 
 
 def write_problem(root: Path, rel: str, body: str) -> Path:
@@ -127,9 +131,10 @@ def test_verify_marks_compiling_and_flags_errors(tmp_path: Path, monkeypatch) ->
     assert "REPORT(boom)" in checked[1]["error"]
     # originals untouched
     assert "compiles" not in problems[0]
-    # every file checked carries the agent header + statement, and is cleaned up
-    assert len(written) == 2
-    assert not list(tmp_path.glob("*.lean"))
+    # each statement under the agent header; one that compiles is compared with the original too,
+    # for one that does not Lean is asked what its names mean
+    assert len(written) == 4 and "`prover_good |" in written[1] and "`«False»" in written[3]
+    assert not list(tmp_path.rglob("*.lean"))
 
 
 def test_verify_header_prepended(tmp_path: Path, monkeypatch) -> None:
@@ -146,6 +151,89 @@ def test_verify_header_prepended(tmp_path: Path, monkeypatch) -> None:
     assert "theorem prover_x : True := by" in captured[0]
 
 
+@needs_lean
+def test_statements_lean_cannot_read_are_flagged(tmp_path: Path, monkeypatch) -> None:
+    project = make_project(tmp_path / "demo")
+    monkeypatch.setattr(im, "HEADER", "import Lean\nimport Demo.Basic\n\nopen Nat\n\n")
+    texts = ["theorem prover_a (n : Nat) : 0 ≤ n := by", "theorem prover_b (n : Nat : n = n := by",
+             "theorem prover_c : missing = 1 := by", "theorem prover_d (n : Nat) : succ n = n + 1 := by",
+             "open Nat in\ntheorem prover_e (n : Nat) : succ n = n + 1 := by"]
+    problems = [{"id": re.search(r"prover_.", t)[0], "statement": f"{t}\n  sorry"} for t in texts]
+    checked = im.verify(problems, project, parallel=2)
+    assert [(p["id"], p["compiles"]) for p in checked] == [
+        ("prover_a", True), ("prover_b", False), ("prover_c", False), ("prover_d", False), ("prover_e", True)]
+    assert "unexpected token" in checked[1]["error"] and "missing" in checked[2]["error"]
+    assert "not the same as the original" in checked[3]["error"]           # it leans on what our header opens
+
+
+NAMES = """import Lean
+
+def Left.range (n : Nat) : Nat := n
+def Nat.range (n : Nat) : Nat := n + 1
+def Left.size (n : Nat) : Nat := n
+def half (n : Nat) : Nat := n / 2
+def Nat.half (n : Nat) : Nat := n - 1
+def Nat.size (s : String) : Nat := s.length
+namespace Nat
+scoped notation "φ" => Nat.succ
+end Nat
+def Monoid.lcm (n : Nat) : Nat := n
+def Nat.lcm' (n : Nat) : Nat := n + 1
+export Monoid (lcm)
+"""
+
+
+@needs_lean
+@pytest.mark.parametrize("alone", [False, True])
+def test_statements_keep_their_meaning_below_our_header(tmp_path: Path, monkeypatch, alone: bool) -> None:
+    project = make_project(tmp_path / "demo")
+    (project / "Demo" / "Basic.lean").write_text(NAMES)
+    subprocess.run(["lake", "build"], cwd=project, check=True, capture_output=True, timeout=300)
+    monkeypatch.setattr(im, "HEADER", "import Demo.Basic\n\nopen Nat\n\n")
+    if alone:
+        monkeypatch.setattr(im.leantool, "find_root", lambda _: None)
+    texts = {
+        # `range` would quietly become `Nat.range`, and `size` be ambiguous
+        "open Left\ntheorem prover_a (range' n : Nat) : range n = n ∧ size n = n := by":
+            "open Left\ntheorem prover_a (range' n : Nat) : Left.range n = n ∧ Left.size n = n := by",
+        "theorem prover_b (φ : Nat → Nat) (hφ : φ 1 = 2) : φ 1 = 2 := by":
+            "theorem prover_b («φ» : Nat → Nat) (hφ : «φ» 1 = 2) : «φ» 1 = 2 := by",
+        "theorem prover_c (n : Nat) : lcm n = n := by": "theorem prover_c (n : Nat) : Monoid.lcm n = n := by",
+        "theorem prover_i (n : Nat) : half n ≤ n := by": "theorem prover_i (n : Nat) : _root_.half n ≤ n := by",
+        "universe u\ntheorem prover_d (α : Type u) (x : α) : x = x := by": None,
+        "def twos : Nat → Nat\n  | 0 => 1\n  | n + 1 => 2 * twos n\ntheorem prover_e (n : Nat) : 0 < twos n := by": None,
+        "structure Pair where\n  a : Nat\n  b : Fin a\ntheorem prover_f (p : Pair) : p.b.1 < p.a := by": None,
+        "open Left\ndef f (n : Nat) := range n\ntheorem prover_g : f 1 = 1 := by":
+            "open Left\ndef f (n : Nat) := Left.range n\ntheorem prover_g : f 1 = 1 := by",
+        "namespace Own\ndef g (φ : Nat) := φ\nend Own\nopen Own in\ntheorem prover_h : g 1 = 1 := by":
+            "namespace Own\ndef g («φ» : Nat) := «φ»\nend Own\nopen Own in\ntheorem prover_h : g 1 = 1 := by",
+        "open Left\nnamespace Open\nsection\ndef own := 1\nend\ntheorem prover_j : range own = 1 := by":
+            "open Left\nnamespace Open\nsection\ndef own := 1\nend\ntheorem prover_j : Left.range own = 1 := by",
+    }
+    if alone:
+        texts = dict(list(texts.items())[:1])                      # a Lean of its own for every question
+    problems = [{"id": str(i), "statement": f"{text}\n  sorry"} for i, text in enumerate(texts)]
+    for (text, changed), p in zip(texts.items(), im.verify(problems, project, timeout=300), strict=True):
+        assert p["error"] == "" and p["statement"] == f"{changed or text}\n  sorry"
+
+
+@needs_lean
+@pytest.mark.parametrize(("imported", "same"), [
+    ("abbrev Original (n : Nat) := n + 1\ntheorem t (n : Nat) : n < Original n", True),
+    ("theorem t (n : Nat) : n < n + 1", True),
+    ("theorem t (n : Nat) : n < n + 2", False),
+    ("theorem t (n : Nat) (h : n = n) : n < n + 1", False),
+    ("def Original (n : Nat) := n + 2\ntheorem t (n : Nat) : n < Original n", False),
+])
+def test_both_versions_must_mean_the_same(tmp_path: Path, monkeypatch, imported: str, same: bool) -> None:
+    monkeypatch.setattr(im, "HEADER", "import Lean\n\nopen Nat\n\n")
+    text = im._both("abbrev Original (n : Nat) := n + 1\ntheorem t (n : Nat) : n < Original n := by\n  sorry", f"{imported} := by\n  sorry")
+    file = tmp_path / "Both.lean"
+    file.write_text(text)
+    done = subprocess.run(["lean", f"+{TOOLCHAIN}", str(file)], capture_output=True, text=True, timeout=300, check=False)
+    assert (done.returncode == 0) is same, done.stdout
+
+
 # --------------------------------------------------------------- PutnamBench
 
 PUTNAM_PLAIN = """import Mathlib
@@ -159,9 +247,8 @@ PUTNAM_SCAFFOLD = """import Mathlib
 
 open MeasureTheory Set
 
-abbrev putnam_1962_a2_solution : Set (ℝ → ℝ) := sorry
--- the comment answer
-
+noncomputable abbrev putnam_1962_a2_solution : Set (ℝ → ℝ) := sorry
+-- {f | f = 0 ∨ f = 1}
 /-- Find every real-valued function ... -/
 theorem putnam_1962_a2
     (P : Prop) :
@@ -179,6 +266,12 @@ sorry
 """
 
 
+def test_a_line_that_starts_with_the_size_of_a_set_stays(tmp_path: Path) -> None:
+    body = "import Mathlib\n\ndef size (p : ℕ) : ℕ :=\n  #{k ∈ Finset.Icc 1 p | k < 2}\n\n#eval size 3\n\ntheorem putnam_2025_b5 : size 0 = 0 := by\n  sorry\n"
+    statement = im.parse_putnam_file(write_problem(tmp_path, "putnam_2025_b5.lean", body))["statement"]
+    assert "#{k ∈ Finset.Icc 1 p | k < 2}" in statement and "#eval" not in statement
+
+
 def test_parse_putnam_plain(tmp_path: Path) -> None:
     f = write_problem(tmp_path, "putnam_1962_a1.lean", PUTNAM_PLAIN)
     p = im.parse_putnam_file(f)
@@ -190,12 +283,15 @@ def test_parse_putnam_plain(tmp_path: Path) -> None:
     assert "import" not in p["statement"]
 
 
-def test_parse_putnam_keeps_scaffold_and_opens(tmp_path: Path) -> None:
+def test_parse_putnam_fills_in_the_official_answer(tmp_path: Path) -> None:
     f = write_problem(tmp_path, "putnam_1962_a2.lean", PUTNAM_SCAFFOLD)
     p = im.parse_putnam_file(f)
     assert p["statement"].startswith("open MeasureTheory Set\n")
-    assert "abbrev putnam_1962_a2_solution : Set (ℝ → ℝ) := sorry" in p["statement"]
-    assert "comment answer" not in p["statement"]
+    assert "noncomputable abbrev putnam_1962_a2_solution : Set (ℝ → ℝ) := {f | f = 0 ∨ f = 1}\n" in p["statement"]
+    assert p["statement"].count("sorry") == 1, "only the proof is open"
+    path = tmp_path / "putnam.json"
+    im._write(path, [{**p, "compiles": True}])
+    assert [q.status for q in load_problems(path)] == ["active"]
     assert p["statement"].endswith("theorem prover_putnam_1962_a2\n    (P : Prop) :\n    P := by\n  sorry")
 
 

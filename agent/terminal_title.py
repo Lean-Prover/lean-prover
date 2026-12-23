@@ -1,8 +1,8 @@
 """Terminal title + activity indicator controller
 (ported from huggingface/tau tui/terminal_title.py).
 
-The TUI reflects run state in the terminal tab title: a bare "τ" mark when
-idle, and a spinning braille frame prefixed while a proof run is active.
+The TUI reflects run state in the terminal tab title: "Prover | <state>", with
+a braille spinner frame in front while a proof run is active.
 Writes dedupe (only emit the OSC sequence when the title actually changes),
 and any write failure disables further writes so a broken stream never
 interleaves escape codes with output.
@@ -14,7 +14,7 @@ import os
 import sys
 
 MAX_TERMINAL_TITLE_LENGTH = 120
-TAU_TITLE_MARK = "τ"
+TITLE_MARK = "Prover"
 
 # Same braille spinner frames tau uses for the running state.
 RUNNING_TITLE_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -38,8 +38,11 @@ def terminal_title_supported() -> bool:
 
 
 def sanitize_terminal_title(value: str) -> str:
-    """Strip control bytes and cap length with an ellipsis (tau parity)."""
-    cleaned = "".join(ch for ch in value if ord(ch) >= 32 and ch != "\x7f")
+    """Strip C0/C1 control bytes and cap length with an ellipsis (tau parity)."""
+    cleaned = "".join(
+        ch for ch in value
+        if ord(ch) >= 32 and ch != "\x7f" and not (0x80 <= ord(ch) <= 0x9F)
+    )
     if len(cleaned) > MAX_TERMINAL_TITLE_LENGTH:
         cleaned = cleaned[: MAX_TERMINAL_TITLE_LENGTH - 1] + "…"
     return cleaned
@@ -49,7 +52,7 @@ def build_terminal_title(session_title: str | None, *, running: bool = False,
                          frame: int = 0) -> str:
     """Compose the title string (tau's build_terminal_title)."""
     title = sanitize_terminal_title(session_title or "").strip()
-    base = f"{TAU_TITLE_MARK} | {title}" if title else TAU_TITLE_MARK
+    base = f"{TITLE_MARK} | {title}" if title else TITLE_MARK
     if running:
         spinner = RUNNING_TITLE_FRAMES[frame % len(RUNNING_TITLE_FRAMES)]
         return f"{spinner} {base}"
@@ -58,7 +61,7 @@ def build_terminal_title(session_title: str | None, *, running: bool = False,
 
 def osc_terminal_title_sequence(title: str) -> str:
     """OSC 0 title escape sequence (tau parity)."""
-    return f"\x1b]0;{title}\x07"
+    return f"\x1b]0;{sanitize_terminal_title(title)}\x07"
 
 
 class TerminalTitleController:
@@ -88,7 +91,7 @@ class TerminalTitleController:
             return
         self._last_title = None
         try:
-            sys.stdout.write(osc_terminal_title_sequence(TAU_TITLE_MARK))
+            sys.stdout.write(osc_terminal_title_sequence(TITLE_MARK))
             sys.stdout.flush()
         except (OSError, ValueError):
             self._disabled = True

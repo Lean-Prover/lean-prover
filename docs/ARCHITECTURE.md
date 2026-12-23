@@ -1,234 +1,198 @@
-# Architecture — Current & Proposed
+# Architecture
 
-A living map of lean-prover: what exists today, and a future-ready target that
-keeps the working prover intact while removing the sharp edges (the two loop
-files, the god-class TUI, the fat CLI dispatcher).
-
----
-
-## 1. Current architecture (as of `38549ad`)
+One engine, many thin surfaces. The engine decides what to try next; Lean
+decides what is true.
 
 ```
-┌────────────────────────────────────────────────────────────────────────────┐
-│                            CLI — agent/main.py                              │
-│   _build_parser() → cli() → dispatch                                        │
-│   prove · ask · bench · mcp · formalize · synth-data · lean-baseline        │
-│   synth-lean · datagen · finetune · tui · login · update · version          │
-│   rpc · chat · export · sessions · usage · leaderboard                      │
-└──────────────┬──────────────────────┬─────────────────┬────────────────────┘
-               │                      │                 │
-        ┌──────▼─────┐          ┌─────▼─────┐     ┌─────▼──────┐
-        │  TUI       │          │  MCP      │     │ ask /bench │
-        │ tui.py ────│          │ mcp.py    │     │ /renderers │
-        │ (2 280 LOC)│          │ (298 LOC) │     │            │
-        └──────┬─────┘          └─────┬─────┘     └────────────┘
-               │      slash/CommandResult   ACL gate (permissions.py)
-               │              │             │
-               ▼              ▼             ▼
-        ┌───────────────────────────────────────────────┐
-        │            PROOF ENGINE                        │
-        │   prover_loop.py (739 LOC)  ·  loop.py (408)   │  ◄── TWO loops (hazard)
-        │   prove() · prove_best_of() · hammer · adaptive │
-        └──────┬──────────┬───────────────┬─────────┬────┘
-               ▼          ▼               ▼         ▼
-        ┌──────────┐ ┌─────────┐   ┌───────────┐ ┌──────────┐
-        │ llm.py   │ │ lean.py │   │ lsp.py    │ │ tools.py │
-        │ providers│ │ lake    │   │ goal state│ │ hammers  │
-        │  + cost  │ │ compile │   │ runTactic │ │ baselines│
-        └────┬─────┘ └─────────┘   └──────┬────┘ └──────────┘
-             └───────────────┬────────────┘
-                             ▼
-              OpenAI-compatible /v1 · Lean toolchain (lake/Mathlib)
-
-   Already-clean packages: session/  providers/  rendering/  extensions/
-   fx-adopted layer (new): settings.py · project_defaults.py · permissions.py
+  CLI          terminal app     MCP          ACP          RPC
+  agent/cli/   agent/tui/       agent/mcp*   agent/acp    agent/rpc
+      │             │              │            │            │
+      └─────────────┴──────┬───────┴────────────┴────────────┘
+                           │
+        ┌──────────────────┴───────────────────┐
+        ▼                                      ▼
+  prove a statement                      work on your files
+  prover_loop.py                         fill.py  check.py
+  race.py  search.py                     disprove.py  shorten.py
+        │                                steps.py  status.py  status_map.py
+        │                                      │
+        └──────────────────┬───────────────────┘
+                           ▼
+  automation: scripts and lemmas for a goal          models
+  strategies.py  outlines.py  names.py  …            llm.py  providers/
+                           │
+                           ▼
+  Lean: leantool.py + leantools/ProverTool.lean  (stays open)
+        lean.py  lsp.py                          (one-off runs, goal view)
+                           │
+                           ▼
+  audit: validate.py, check.py    axioms, gaps, meaning, kernel replay
 ```
 
-**Today's sharp edges** (what the proposal targets):
+## What happens to a theorem
 
-| # | Problem | Location | Status |
-|---|---|---|---|
-| 1 | `loop.py` was a fragile import-shim (try/except swallow + LEAN_DIR re-patch) | `loop.py` | **done** (facade, `3f12704`) |
-| 2 | God-class TUI | `tui.py` 2 280 LOC | **done** (`tui/` package, below) |
-| 3 | Fat CLI dispatcher | `main.py` 725 LOC | **done** (`cli/` registry, below) |
-| 4 | Engine reached ad hoc by 7 modules | `coding_session`, `coding_tools`, `loop`, `main`, `rpc`, `system_prompt`, `tui` | open (facade thin end) |
-| 5 | ACL gate only on MCP | `mcp.py` | **done** (local loop gate, next commit) |
+`prove()` in `agent/prover_loop.py`:
 
----
+1. **Look.** `automation.Automation.look` runs the three stages below on the
+   bare statement. Solved: go to 5. A counterexample: stop, the statement is
+   false. An error in the statement itself: stop, that is not the model's to
+   repair. Here unknown names are errors (`prover_loop.strict`), which Lean by
+   itself would turn into variables.
+2. **Ask.** The model gets the statement, the open goals, lemmas that seem to
+   fit, and what automation has done so far. It answers with a proof or with a
+   sketch that has `sorry` in it.
+3. **Run.** The answer goes into a file of its own under `lean/src/` and Lean
+   checks it. If only `sorry` steps are open, automation works on each of them,
+   and what it closes stays in the sketch.
+4. **Tell.** Lean's messages, the goals left open, names that do not exist with
+   the closest ones that do, and steps that are false go back to the model.
+   After attempts without progress it is asked for a new plan. Go to 2 until
+   the budget is used up.
+5. **Audit.** `validate.audit_file` compiles the finished file on its own. Only
+   what passes counts.
 
-## 2. Proposed future-ready architecture
+`fill()` does the same for gaps in a file of any project, with that project's
+Lean version, options and imports, and writes nothing that fails the check.
 
-Principles: **one engine, many thin surfaces; boundaries over batteries; a
-stable core API; ports-and-adapters for robustness.**
+## Automation
 
-```
-┌───────────────────────────  SURFACES (thin, swappable)  ────────────────────────┐
-│  CLI       TUI (Textual)    MCP stdio    ACP (editors)   RPC    Batch / CI      │
-│ cli/*.py   tui/app.py      mcp.py        acp/*.py        rpc.py  bench/*.py     │
-│           + screens/handlers                                                      │
-└──────┬───────────┬───────────────┬──────────────┬────────────┬───────────────────┘
-       │           │               │              │            │
-       ▼           ▼               ▼              ▼            ▼
-┌────────────────────────────  CORE API (stable contract)  ───────────────────────┐
-│   ProofSession · ProofResult · attempt · EventsStream                            │
-│   prove()  prove_best_of()  hammer()  formalize()  plan()  bench()               │
-└───────────────┬────────────────────────────┬─────────────────────────────────────┘
-                │                            │
-   ┌────────────▼─────────────┐   ┌──────────▼───────────────────────────────┐
-   │   PROOF ENGINE (pure)    │   │   CONTROL LAYER (fx-adopted)              │
-   │   engine/ — the single   │   │   settings   project_defaults             │
-   │   repair loop + budgeting │   │   permissions (ACL gate ALL tools)        │
-   │   NO I/O in the core     │   │   sessions/compaction/events              │
-   └────────────┬─────────────┘   └────────────────────────────────────────────┘
-                │            (depends on ports, not concrete adapters)
-   ┌────────────▼───────────────  INFRA / ADAPTERS (behind ports)  ──────────┐
-   │  LLMClient   LeanRunner   LSPClient   Retriever   Tools   CostEstimator │
-   │  providers/  lean.py      lsp.py      retrieval   tools.py llm.cost     │
-   │  context_window · models · session/* · skills                           │
-   └──────────────┬──────────────────────────────────────────────────────────┘
-                  ▼
-        OpenAI-compatible · Lean toolchain (lake/Mathlib) · providers fleet
+`fill.Session.automate` works on all gaps of a file at once, in three stages:
 
-```
+| Stage | What is tried | Where |
+|---|---|---|
+| 1 | single tactics; a search for counterexamples | `ProverTool.lean`, `HAMMERS` in `fill.py` |
+| 2 | the project's own definitions unfolded; short scripts made for the goal; `exact?`; a search in small steps, with lemmas and with what was done in other proofs | `strategies.py`, `names.py`, `citing.py`, `ProverTool.lean` |
+| 3 | a goal about numbers is taken apart, and each part starts again at 1 | `outlines.py` |
 
----
+For numbers it is calculating that helps, so scripts get most of the time. For
+everything else (a goal with types in it) the search gets it.
 
-## 3. What changes — with priority
+A script comes from a *family*: a function from a goal to a few candidates.
+The families that calculate use exact arithmetic (`fractions`, never floats):
 
-| Step | Change | Priority | Risk |
-|---|---|---|---|
-| A | **Unify loops**: one `engine/` `ProofEngine`; delete/alias `loop.py`; single `attempts`/`Result` shape | High | Medium |
-| B | **Extract TUI** into `tui/` package (`app.py`, `screens/`, `handlers/`); thin core-API calls | High | Medium-High |
-| C | **Extend ACL gate** beyond MCP to local/TUI sensitive tools | High | Low |
-| D | **Core API as the only entry**: surfaces call `engine.api.*`, never internals | High | Medium |
-| E | **Ports & adapters**: `LLMClient`/`LeanRunner`/`LSPClient` interfaces (enables fakes/stubs for tests, provider swap) | Medium | Medium |
-| F | **Robustness**: retry+backoff with jitter, per-attempt cancellation, transactional session recovery (WAL), structured telemetry sink behind a port | Medium | Medium |
-| G | **Embeddability**: add ACP server; optional wasm via thin adapter (reuse today's `providers/` + pure engine) | Low (optional) | Medium |
-| H | **CLI→`cli/` registry**: thin command modules, remove god-dispatcher | Low | Low-Medium | **done** |
+| Module | Families |
+|---|---|
+| `calculated.py` | squares for inequalities, equations as `linear_combination`, roots, optima, exponents, sets given by a rule, witnesses found by division |
+| `cases.py` | equations that leave finitely many cases (factoring, bounds, remainders), facts that follow from equations |
+| `sequences.py` | the pattern of a recurrence, and its induction |
+| `sums.py` | closed forms of sums and products, sums that are plain numbers |
+| `facts.py` | bounds for √, π and e, rounding, congruences, gcd, primes |
+| `strategies.py` | induction, remainders, function equations, small searches |
+| `polynomials.py`, `rules.py` | the arithmetic behind all of them |
 
-Priority order is **A → D → C → E → F → B → H**; G only if embeddability is a
-stated goal. A/D give the biggest maintainability win with the least churn;
-C is a quick security win; B/H are cosmetic-but-worthwhile; G is truly optional.
+Nothing here has to be right: Lean rejects a wrong candidate, and only time is
+lost. That time is limited per attempt (20 seconds, more for a search through
+the library or a long script) and per goal. On a busy machine the limits grow
+(`lean.busy`): up to three times while somebody waits, and as far as the load
+asks for in benchmarks, whose score must not depend on it.
 
----
+**Lemma search** (`names.py`) knows every declaration the file can see, and the
+constants its statement mentions. One index serves a whole project (SQLite, in
+`.lake/prover/`, about 50 MB for all of Mathlib). The first search builds it in
+about a minute; after that, a file adds only modules that nobody imported
+before, and a module of the project is listed again when it was compiled again.
+A goal is looked up by its rarest constants.
 
-## 4. Robustness details (what "robust" concretely adds)
+**The search in small steps** (`Goal.search` in `ProverTool.lean`) keeps a queue of
+steps, the cheapest first, and runs a step only when its turn comes: apply a
+lemma or a hypothesis, rewrite with it, do what the form of the goal asks for
+(introduce, split, extensionality, induction), or try a tactic that finishes
+goals, such as `simp`, `grind` and `exact?`. A step costs more the further down
+its lemma is in the ranking, the more goals it leaves, and the more work its kind
+has taken on this goal without finishing anything. States that were seen before
+are dropped, and so is all other work on a part that is proved. What is found is
+run once more in one go before it counts.
 
-- **Pure core**: the engine holds no I/O — all effects go through injected ports,
-  so tests can drive the whole loop with fakes (no endpoint/LSP needed).
-- **Retry & backoff**: exponential backoff + jitter on provider/transport errors
-  (extends today's thin `provider_retry.py`).
-- **Cancellation**: per-attempt cancel tokens; surfaces can stop cleanly.
-- **Transactional sessions**: write-ahead append (already JSONL) + startup
-  recovery for interrupted runs (extends `session_manager.py`/`session/storage.py`).
-- **Observability**: everything already flows through the single `events.py`
-  emit path — add a telemetry sink behind a port so TUI/JSON/`/usage` stay in sync
-  without touching the engine.
+**Other proofs are examples.** Lean keeps every tactic of a file together with the
+goal it was used on. In a new goal those come first that were used on the most
+similar goals (by the constants both have, the rare ones count most), with
+variables replaced by ones of the same type. Whole proofs are tried as well, those
+above in the file and those of the most similar theorems in other files, whose
+source is read for it. Where the names of two theorems differ in a word, that word
+is changed in the proof too: what proved `foo_left` is tried on `foo_right`.
+[Tactician](https://arxiv.org/abs/2003.09140) does this for Coq.
 
-## 5. Non-goals (kept out on purpose)
+## Lean
 
-- No rewrite of the Lean toolchain / Mathlib — we keep wrapping `lake`/Mathlib.
-- No forcing every knob through `settings.py` — domain-specific resolution
-  (model profiles, family context tables) stays where it owns the semantics.
-- No Zig / no framework churn.
+`leantools/ProverTool.lean` is our program inside Lean. It answers requests in
+JSON: `scan` a file (goals at every gap, attempts, counterexamples), list
+`names` and `signatures`, `inspect` a compiled file for the audit, `shorten`
+proofs, show their `steps`, read the `status` of a project out of its compiled
+files. It is compiled once per Lean version and runs in the project that owns the
+file, so notation, options and lemmas are right.
 
-## 6. Roadmap status
+`leantool.py` keeps up to three such processes open, because loading Mathlib
+takes longer than most proofs. One process holds one set of imports. When
+memory is short, fewer are started, and idle ones end before Lean checks a
+finished file; one that has grown beyond 7 GB is not used again. If a tactic brings Lean down, the attempts that were running are
+left out and the scan starts again.
 
-**Step A — DONE (`3f12704`).** Investigation corrected the assumption: there is
-no duplicate engine. `prover_loop.py` is the single canonical proof engine;
-`loop.py` was a fragile `try/except ImportError` import-shim (plus the async
-coding loop). Step A removed the silent-swallow guard and the LEAN_DIR
-re-patching, leaving `loop.py` a thin facade (`prove` syncs a redirected
-`LEAN_DIR`; `prove_best_of` loops through `loop.prove` to keep the monkeypatch
-contract). Verified: 38 hermetic loop tests + full fast suite + real CLI.
+## Models
 
-No `engine/` package was created — relocating working files would be churn with
-no functional gain, since the facade already routes every surface through the
-one canonical engine. Creating `engine/` is deferred and only worth it if we
-later want to bound `prover_loop.py`'s size (currently 739 LOC).
+`llm.chat` is the only way from the engine to a model. It speaks the
+OpenAI-compatible protocol; models named `claude-…` go to Anthropic's API
+through `providers/anthropic.py`. `router.py` picks model, temperature and
+steps by difficulty, `provider_retry.py` waits and tries again, and
+`thinking.py` translates the thinking level for each family.
 
-**Step C — DONE.** The per-tool ACL now gates **local** tool invocation too, not
-just MCP. `permissions.acl_before_tool_call()` builds a `before_tool_call` hook
-(deny rules block; everything else open by default) wired as the default in the
-coding-harness construction (`coding_session`), so the `loop.run_agent_loop`
-path enforces the same ACL as the MCP server. Verified: 36 loop/permissions +
-441 fast tests, ruff clean.
+`prover chat` is a conversation instead of a search: `coding_session.py` and
+`loop.py` run it, `coding_tools.py` has the tools for files and commands, and
+`tools.py` adds those of the MCP server for Lean. `chats.py` writes every message
+down as it comes. `folding.py` turns the older part into a summary before a request
+gets too long. It does so seldom and takes away a lot at a time, because between two
+folds every request must only add to the one before: providers cache what they have
+read, and Claude's thinking is valid only behind the messages it was written for.
 
-**Step D — DONE (mostly) / E / F / G — DONE.** The remaining proposed steps are
-implemented in code; the roadmap below this section is now a historical record.
+The engine also takes stand-ins for the model, Lean, the language server and
+retrieval (`ports.py`), which is how most tests run without either.
 
-- **D — stable core API (mostly done).** `loop.py` is the facade every surface
-  routes through (`prove` / `prove_best_of`). A few modules still import engine
-  *constants/helpers* (`LEAN_DIR`, `_resolve_lean_dir`, `SYSTEM_FULL`,
-  `_extract_body`, `_split_signature` from `prover_loop`) — these are metadata
-  and helpers, not engine calls, so they are accepted as-is; folding them behind
-  the facade is optional churn, not required.
-- **E — ports & adapters (done).** `agent/ports.py` defines the
-  `LLMClient` / `LeanRunner` / `LSPClient` / `Retriever` protocols plus
-  `Default*` adapters that delegate to the real modules. `prove()` takes
-  `llm_client` / `lean_runner` / `lsp_factory` / `retriever` as injectable
-  params, so fakes can drive the whole loop in tests without an endpoint/LSP.
-- **F — robustness (done).** `provider_retry.py` (exponential backoff + full
-  jitter, transient-error classification), `CancellationToken` for per-attempt
-  cancellation, append-only JSONL session storage (`session/storage.py`), and
-  a single `events.py` emit path for telemetry.
-- **G — embeddability (done).** `agent/acp.py` exposes `prove` to ACP editors
-  (`initialize` / `session/*`); optional wasm embeddability remains out of scope.
+## Rules that hold everywhere
 
-The architecture roadmap (steps A–H) is complete. See `docs/ROADMAP.md` for the
-cross-repo plan that follows (per-problem benchmark results → the org site).
+- **A proof counts only after the audit.** It compiles the finished file,
+  compares the meaning of the statement with the one asked for, lists the
+  axioms, and rejects `sorry`, added axioms, `native_decide`, and code that
+  runs while Lean compiles. If a model wrote any of it, every declaration goes
+  through Lean's kernel once more, because source text can tamper with Lean.
+- **"Not proved" and "could not try" are different.** A model that does not
+  answer, a missing key, or a statement that does not compile is never recorded
+  as a failed proof.
+- **Files are replaced in one step** (write beside, then rename), and only when
+  the result passed.
+- **A key goes only to the endpoint of its own profile.**
+- **Every run leaves a record**: `events.py` is the one stream that the session
+  log, the terminal app and `--output json` all read.
 
-**Step B — DONE (`tui/` package).** The earlier assessment that the TUI was
-"not a clean split" was resolved by making `agent.tui` a **package** instead of
-a module:
+## Adding things
 
-- `agent/tui/app.py` — `ProverApp` (composition, bindings, command dispatch)
-- `agent/tui/screens.py` — the 12 `ModalScreen` subclasses + `build_session_label`
-- `agent/tui/handlers.py` — `ProverRunMixin` (proof-run + live event rendering)
-- `agent/tui/app.tcss` — app chrome styling; `agent/tui/screens.tcss` — screen
-  styling, loaded via each screen's `CSS_PATH` (per-screen CSS)
-- `agent/tui/__init__.py` — the public API + the `REPO` / `PROBLEMS_FILE` /
-  `MAX_WORKERS` module constants.
+- **A family of scripts**: write `def _mine(goal: Goal) -> list[str]`, add it to
+  the `families` of its module, and test it twice: the text it makes
+  (`tests/test_strategies.py` and its neighbours, no Lean needed) and one goal
+  that Lean accepts. Return `[]` quickly when the goal does not fit.
+- **A command**: `cmd_…` in `agent/cli/`, exported in `agent/cli/__init__.py` and
+  `agent/main.py`, registered in `agent/cli/parser.py`.
+- **A slash command**: `agent/commands.py`.
+- **A key**: `BINDINGS` in `agent/tui/app.py`, and the list that `?` shows in
+  `agent/commands.py`.
+- **An MCP tool**: `agent/mcp.py`, or `agent/mcp_files.py` for tools that work on
+  files; `prover chat` has those as well.
+- **A problem set**: one JSON list of `{id, difficulty, statement}` in
+  `benchmark/`. `prover bench --validate` says which statements do not compile.
+- **A Lean version**: change `lean/lean-toolchain` and Mathlib's `rev` in
+  `lean/lakefile.toml`. `ProverTool.lean` is known to compile on 4.33 and 4.34.
 
-The reason the earlier extraction failed was that the screens referenced
-`render_event`, `REPO`/`PROBLEMS_FILE`, and `sess`/`SessionManager`. That is
-handled by (a) keeping `render_event`/widgets in the existing `tui_render.py`
-leaf module, and (b) defining `REPO`/`PROBLEMS_FILE`/`MAX_WORKERS` in the
-package `__init__` *before* the submodule imports and having the app/screens
-read them through the `agent.tui` namespace at call time — so the test
-monkeypatch contract (`monkeypatch.setattr("agent.tui.REPO", ...)`) survives
-the split.
+## Sessions, settings, trust
 
-The TUI now uses Textual idioms throughout: the parallel proof runner spawns
-**one Textual thread-worker per problem** (`@work(thread=True, group="prove")`)
-bounded by a semaphore (replacing the inner `ThreadPoolExecutor`), the run
-coordinator and background jobs (branch/login/update) use `@work` decorators,
-worker count is a Textual `Reactive`, and all widget access goes through
-`call_from_thread`. Verified: 655 tests pass (twice), TUI worker smoke tests,
-real `prover` CLI, ruff clean.
+`session/` stores one JSONL file per run in `~/.prover/sessions/`, append-only,
+with an index in `session_manager.py`; `compaction.py` folds old attempts into a
+summary. `settings.py` reads the environment first, then the project's
+`.prover/settings.json`, then the user's. `permissions.py` decides which tools
+may change files or run commands, and `project_trust.py` whether a project may
+bring its own prompts, skills and extensions at all.
 
-**Step H — DONE (`cli/` registry).** The fat CLI dispatcher in `agent/main.py`
-(725 LOC) is now a thin re-export facade over the command registry in
-`agent/cli/`:
+## Where this came from
 
-- `agent/cli/parser.py` — the argparse dispatcher (`cli` / `_build_parser`)
-- `agent/cli/prove.py` — `prover prove` / `prover ask`
-- `agent/cli/bench.py` — `prover bench` (scoring core: `_prove_one`/`_run_problems`)
-- `agent/cli/leaderboard.py` — `prover leaderboard` + provenance/comparability
-- `agent/cli/sessions.py` — `prover sessions` / `prover usage`
-- `agent/cli/misc.py` — thin delegators (mcp/formalize/synth/finetune/tui/…)
-- `agent/cli/common.py` — shared helpers
-- `agent/cli/__init__.py` — the registry; `agent/main.py` re-exports it.
-
-Two things made this non-trivial and were handled deliberately:
-1. The existing `agent/cli.py` was the separate *coding facade* (prog
-   `prover-coding`, Tau port) — it collided with the `cli/` package name, so it
-   moved to `agent/cli_coding.py` (main.py delegation + `test_phase16` updated).
-2. The test suite monkeypatches `agent.main` module attributes (`prove`,
-   `prove_best_of`, `_prove_one`, `load_board`, `BOARD_FILE`, `cmd_tui`). The
-   command modules therefore read those names through the `agent.main` facade
-   at call time (`from agent import main as _m; _m.prove(...)`), the same
-   pattern as the TUI's `REPO`, so the monkeypatch contract survives unchanged.
-
-Verified: 658 tests pass (twice), real `prover` CLI (help/version/sessions/
-leaderboard/prove), ruff clean.
+The terminal app, sessions, commands, themes and providers began as ports from
+[Tau](https://github.com/huggingface/tau); settings and permissions follow fx.
+The earlier plan in this file (one engine instead of two loops, a package for
+the terminal app, a registry of commands, ports, retry, ACP) has been carried
+out. To read it: `git show f154e11:docs/ARCHITECTURE.md`.

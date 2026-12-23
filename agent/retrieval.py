@@ -17,10 +17,12 @@ rebuilds automatically when the mathlib tree changes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
+import textwrap
 from pathlib import Path
 
 DECL_RE = re.compile(
@@ -98,7 +100,7 @@ def _index_stamp(lean_dir: Path) -> tuple[int, int]:
 
 def _cache_path(lean_dir: Path) -> Path:
     tmp = lean_dir / "tmp"
-    tmp.mkdir(exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
     return tmp / "lemma_index.json"
 
 
@@ -132,8 +134,26 @@ def load_index(lean_dir: Path) -> list[dict]:
     entries = build_index(lean_dir)
     data = [dict(e) for e in entries]
     data.append({INDEX_META_KEY: {"count": stamp[0], "bytes": stamp[1], "version": CACHE_VERSION}})
-    cache.write_text(json.dumps(data), encoding="utf-8")
+    _atomic_write_json(cache, data)
     return entries
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    """Write JSON atomically so parallel workers never corrupt the cache."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _tokens(text: str) -> set[str]:
@@ -183,11 +203,15 @@ def corpus_append(lean_dir: Path, statement: str, proof: str) -> bool:
     m = re.search(r"(?:theorem|lemma|def|example)\s+([A-Za-z0-9_'.]+)", statement)
     base = m.group(1) if m else "auto"
     name = base + "_" + hashlib.sha1(statement.encode("utf-8")).hexdigest()[:8]
-    header = statement.split(":=")[0].strip()
-    if "prover_finish" in proof or "prover_search" in proof:
-        tag = "prover_finish" if "prover_finish" in proof else "prover_search"
-    else:
-        tag = proof.strip()
+    from .lean import split_signature
+
+    sig = split_signature(statement)              # "<scaffold+theorem> := by"
+    header = re.sub(r":=\s*by\s*$", "", sig).strip()
+    _, found, body = proof.rpartition(sig)        # `proof` is the whole checked file
+    tag = textwrap.dedent((body if found else proof).strip("\n")).strip()
+    opts = "\n".join(re.findall(r"(?m)^set_option prover_search\.budget \d+$", proof)) if found else ""
+    if opts and "prover_search" in tag:
+        tag = f"{opts}\n{tag}"
     path = corpus_path(lean_dir)
     key = str(path)
     seen = _corpus_seen_cache.get(key)
@@ -260,11 +284,12 @@ def search_lemmas(
                 return hits
         except Exception:  # noqa: BLE001, S110 — neural retrieval is best-effort
             pass
-    from .loop import LEAN_DIR
+    from .prover_loop import _resolve_lean_dir
 
-    lean_dir = lean_dir or LEAN_DIR
+    lean_dir = lean_dir or _resolve_lean_dir()
     idx = list(index) if index is not None else load_index(lean_dir)
-    idx += load_corpus(lean_dir)
+    own = statement.split(":=")[0].strip()[:SIG_CAP]
+    idx += [e for e in load_corpus(lean_dir) if e["signature"] != own]   # never hint a theorem with its own proof
     target = _tokens(statement)
     scored = [(e, _score(e["signature"], target)) for e in idx]
     scored.sort(key=lambda pair: pair[1], reverse=True)
@@ -282,19 +307,21 @@ def search_lemmas(
 # returns [] and search_lemmas falls back to keyword retrieval.
 # --------------------------------------------------------------------------
 
-EMBED_CACHE_VERSION = 1
+EMBED_CACHE_VERSION = 2
 EMBED_DEFAULT_LIMIT = 5000  # capped index so the JSON cache stays bounded
 
 
 def _embed_cache_path(lean_dir: Path) -> Path:
     tmp = lean_dir / "tmp"
-    tmp.mkdir(exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
     return tmp / "lemma_embeddings.json"
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
     """Cosine similarity between two equal-length vectors (pure Python)."""
-    dot = sum(x * y for x, y in zip(a, b))
+    if len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
     na = sum(x * x for x in a) ** 0.5
     nb = sum(y * y for y in b) ** 0.5
     if not na or not nb:
@@ -302,39 +329,41 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def build_embed_index(lean_dir: Path, embed) -> list[dict]:
-    """Embed the lemma index once; return [{name, signature, vec}].
+def _embed_source(lean_dir: Path) -> tuple[list[dict], str]:
+    """The lemmas to embed, and a key for what their vectors depend on: vectors
+    of another model, or of other lemmas, are of no use.
 
-    ``embed`` is a callable ``texts: list[str] -> list[list[float]] | None``
-    (e.g. ``agent.llm.embed``). Capped by ``PROVER_EMBED_LIMIT`` so the JSON
-    cache stays bounded. Returns [] when the embedder is unavailable.
-    """
-    idx = load_index(lean_dir)
+    Capped by ``PROVER_EMBED_LIMIT`` so the JSON cache stays bounded."""
+    from . import llm
+
     limit = int(os.environ.get("PROVER_EMBED_LIMIT", EMBED_DEFAULT_LIMIT))
-    idx = idx[:limit]
-    sigs = [e["signature"] for e in idx]
-    vecs = embed(sigs)
-    if not vecs:
-        return []
-    out = [{"name": e["name"], "signature": e["signature"], "vec": v}
-           for e, v in zip(idx, vecs)]
-    cache = _embed_cache_path(lean_dir)
-    cache.write_text(json.dumps(
-        {"version": EMBED_CACHE_VERSION, "items": out}), encoding="utf-8")
-    return out
+    idx = load_index(lean_dir)[:limit]
+    model = os.environ.get("PROVER_EMBED_MODEL") or llm.model()
+    text = "\n".join([str(EMBED_CACHE_VERSION), model, *(e["signature"] for e in idx)])
+    return idx, hashlib.sha256(text.encode()).hexdigest()
 
 
 def load_embed_index(lean_dir: Path, embed) -> list[dict]:
-    """Load the cached embedding index, rebuilding when it is missing/stale."""
+    """The lemma index with vectors, [{name, signature, vec}], from the cache if
+    it still fits. Returns [] when the embedder is unavailable.
+
+    ``embed`` is a callable ``texts: list[str] -> list[list[float]] | None``
+    (e.g. ``agent.llm.embed``)."""
     cache = _embed_cache_path(lean_dir)
-    if cache.exists():
-        try:
-            data = json.loads(cache.read_text(encoding="utf-8"))
-            if data.get("version") == EMBED_CACHE_VERSION:
-                return data["items"]
-        except (json.JSONDecodeError, OSError, ValueError):
-            pass
-    return build_embed_index(lean_dir, embed)
+    idx, key = _embed_source(lean_dir)
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if data.get("key") == key:
+            return data["items"]
+    except (OSError, ValueError, AttributeError, KeyError):
+        pass
+    vecs = embed([e["signature"] for e in idx])
+    if not vecs or len(vecs) != len(idx):
+        return []
+    out = [{"name": e["name"], "signature": e["signature"], "vec": v}
+           for e, v in zip(idx, vecs, strict=True)]
+    _atomic_write_json(cache, {"key": key, "items": out})
+    return out
 
 
 def search_lemmas_embed(
@@ -344,9 +373,9 @@ def search_lemmas_embed(
     embed=None,
 ) -> list[dict]:
     """Top-k lemmas by embedding cosine similarity with `statement`."""
-    from .loop import LEAN_DIR
+    from .prover_loop import _resolve_lean_dir
 
-    lean_dir = lean_dir or LEAN_DIR
+    lean_dir = lean_dir or _resolve_lean_dir()
     if embed is None:
         from . import llm
 

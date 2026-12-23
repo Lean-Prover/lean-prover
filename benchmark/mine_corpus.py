@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,20 +58,21 @@ def extract(binary: Path, modules: list[str], out_dir: Path,
             lean_dir: Path | None = None, jobs: int = 4,
             timeout: int = 3600) -> list[Path]:
     """Run lean_extract; returns the JSONL files it produced under out_dir."""
-    version = toolchain_version(lean_dir)
-    lib = library_path_for(version)
-    if not lib.exists():
-        raise SystemExit(
-            f"toolchain {version} not installed (`elan toolchain install {version}`)")
+    effective_lean_dir = lean_dir or (REPO_ROOT / "lean")
+    version = toolchain_version(effective_lean_dir)
     marker = re.search(r"v(\d+\.\d+\.\d+)", binary.name)
     if marker and f"v{marker.group(1)}" != version:
         raise SystemExit(
             f"binary targets Lean {marker.group(1)} but project pins {version}; "
             "download a matching release asset")
+    lib = library_path_for(version)
+    if not lib.exists():
+        raise SystemExit(
+            f"toolchain {version} not installed (`elan toolchain install {version}`)")
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(binary), "--output", str(out_dir), "--jobs", str(jobs),
-        *(["--source-root", str(lean_dir)] if lean_dir else []),
+        "--source-root", str(effective_lean_dir),
     ]
     for m in modules:
         cmd.extend(["--modules", m])
@@ -78,7 +80,7 @@ def extract(binary: Path, modules: list[str], out_dir: Path,
     env["LD_LIBRARY_PATH"] = (
         f"{lib}{os.pathsep}{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH")
         else str(lib))
-    subprocess.run(cmd, cwd=lean_dir or REPO_ROOT, env=env, check=True,
+    subprocess.run(cmd, cwd=effective_lean_dir, env=env, check=True,
                    timeout=timeout)
     return sorted(out_dir.glob("*.jsonl"))
 
@@ -101,19 +103,24 @@ def mined_to_rows(jsonl: Path) -> list[dict]:
         kind = rec.get("kind") or rec.get("declKind") or "theorem"
         if kind not in ("theorem", "lemma", "example"):
             continue
-        text = proof.strip()
+        text = textwrap.dedent(proof.strip("\n")).rstrip()
         if not signature or not text or text in ("prover_finish", "prover_search"):
             continue
         head = re.sub(r":=\s*by\s*$", "", signature.strip()).strip()
         head = re.sub(r":=\s*$", "", head).strip()
         if not head:
             continue
-        rows.append({"id": f"mined_{name}", "difficulty": "mined",
-                     "statement": f"{head} := by\n{text}"})
+        rows.append({
+            "id": f"mined_{name}",
+            "difficulty": "mined",
+            "statement": f"{head} := by\n{text}",
+            "tactic": text,
+        })
     return rows
 
 
 def append_to_corpus(rows: list[dict], corpus: Path) -> int:
+    corpus.parent.mkdir(parents=True, exist_ok=True)
     seen = set()
     if corpus.exists():
         for line in corpus.read_text(encoding="utf-8").splitlines():

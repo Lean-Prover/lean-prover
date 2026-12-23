@@ -145,9 +145,45 @@ def test_search_lemmas_embed_ranks_by_similarity(tmp_path: Path, monkeypatch) ->
     assert hits and hits[0]["name"] == "gcd_mul_lcm"
 
 
-def test_search_lemmas_embed_unavailable_falls_back_to_keyword(tmp_path, monkeypatch) -> None:
+def test_vectors_are_computed_again_for_another_model_or_other_lemmas(tmp_path: Path, monkeypatch) -> None:
+    write_mathlib(tmp_path, FILES)
+    asked = []
+
+    def embed(texts: list[str]) -> list[list[float]]:
+        asked.append(len(texts))
+        return [[1.0]] * len(texts)
+
+    monkeypatch.setenv("PROVER_EMBED_MODEL", "one")
+    first = retrieval.load_embed_index(tmp_path, embed)
+    assert retrieval.load_embed_index(tmp_path, embed) == first and len(asked) == 1
+    monkeypatch.setenv("PROVER_EMBED_MODEL", "two")
+    retrieval.load_embed_index(tmp_path, embed)
+    assert len(asked) == 2
+    monkeypatch.setenv("PROVER_EMBED_LIMIT", "1")
+    assert len(retrieval.load_embed_index(tmp_path, embed)) == 1 and asked[2:] == [1]
+
+
+def test_long_lists_are_embedded_in_portions(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from agent import llm
+
+    sizes = []
+
+    def create(model: str, input: list[str]):
+        sizes.append(len(input))
+        return SimpleNamespace(data=[SimpleNamespace(index=i, embedding=[float(t)]) for i, t in reversed(list(enumerate(input)))])
+
+    monkeypatch.setattr(llm, "client", lambda model: SimpleNamespace(embeddings=SimpleNamespace(create=create)))
+    texts = [str(i) for i in range(2 * llm.EMBED_BATCH + 1)]
+    assert llm.embed(texts, "some-embedding-model") == [[float(t)] for t in texts]
+    assert sizes == [llm.EMBED_BATCH, llm.EMBED_BATCH, 1]
+
+
+def test_search_lemmas_embed_unavailable_falls_back_to_keyword(tmp_path: Path, monkeypatch) -> None:
     write_mathlib(tmp_path, FILES)
     monkeypatch.setenv("PROVER_EMBED", "1")
+    monkeypatch.setattr("agent.llm.embed", lambda texts: None)
     # Embedder returns None (chat-only endpoint): neural path yields [] and
     # search_lemmas must fall back to keyword ranking, not raise.
     hits = retrieval.search_lemmas(

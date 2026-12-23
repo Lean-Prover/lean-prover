@@ -25,25 +25,50 @@ class ContextUsageEstimate:
 
 
 def estimate_text_tokens(text: str) -> int:
+    """Four letters to a token. Symbols such as ℝ or ≤, three bytes long, take one each."""
     if not text:
         return 0
-    return max(1, (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN)
+    symbols = len(text.encode("utf-8", "replace")) - len(text)
+    return max(1, (len(text) + 2 * symbols + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN)
 
 
 def _message_text(message: dict | Any) -> str:
     if isinstance(message, dict):
         content = message.get("content", "")
         if isinstance(content, (list, tuple)):
-            parts = [str(c.get("text", "")) if isinstance(c, dict) else str(c) for c in content]
-            return "\n".join(p for p in parts if p)
+            parts: list[str] = []
+            for c in content:
+                if isinstance(c, dict):
+                    part = c.get("text") or c.get("thinking") or ""
+                    if part:
+                        parts.append(str(part))
+                elif c:
+                    parts.append(str(c))
+            return "\n".join(parts)
         return str(content) if content else ""
     if hasattr(message, "content") and message.content:
         parts = getattr(message, "content", ())
         if isinstance(parts, (list, tuple)):
-            text_parts = [str(getattr(p, "text", p)) for p in parts if hasattr(p, "text") or isinstance(p, str)]
+            text_parts: list[str] = []
+            for p in parts:
+                if hasattr(p, "text") and getattr(p, "text", ""):
+                    text_parts.append(str(p.text))
+                elif hasattr(p, "thinking") and getattr(p, "thinking", ""):
+                    text_parts.append(str(p.thinking))
+                elif isinstance(p, str):
+                    text_parts.append(p)
             return "\n".join(text_parts)
         return str(parts)
     return ""
+
+
+def _dict_tool_call_text(call: Any) -> str:
+    if not isinstance(call, dict):
+        return str(call)
+    fn = call.get("function")
+    if isinstance(fn, dict):
+        return str(fn.get("name", "")) + str(fn.get("arguments", ""))
+    return str(call.get("name", "")) + str(call.get("arguments", ""))
 
 
 def estimate_message_tokens(message: dict | Any) -> int:
@@ -52,7 +77,7 @@ def estimate_message_tokens(message: dict | Any) -> int:
         if message.get("role") == "assistant":
             calls = message.get("tool_calls") or []
             tokens += sum(
-                TOOL_CALL_OVERHEAD_TOKENS + estimate_text_tokens(str(c.get("name", "")) + str(c.get("arguments", "")))
+                TOOL_CALL_OVERHEAD_TOKENS + estimate_text_tokens(_dict_tool_call_text(c))
                 for c in calls
             )
         elif message.get("role") == "tool":
@@ -77,7 +102,8 @@ def auto_compaction_threshold_for_context_window(context_window_tokens: int) -> 
 
     if context_window_tokens <= 0:
         return None
-    return max(1, context_window_tokens - DEFAULT_COMPACTION_RESERVE_TOKENS)
+    # A small window has no room for the whole reserve.
+    return max(1, context_window_tokens // 2, context_window_tokens - DEFAULT_COMPACTION_RESERVE_TOKENS)
 
 
 def estimate_context_usage(system: str, messages: list[dict | Any]) -> ContextUsageEstimate:

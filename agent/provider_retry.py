@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import random
+import re
 
 RETRY_BASE_DELAY_SECONDS = 0.25
 
 # HTTP statuses / error markers that warrant a bounded retry (transient
 # transport or provider-side failures), as opposed to a deterministic error
 # that retrying would not fix (auth, 4xx validation, malformed request).
-_TRANSIENT_STATUS = ("429", "500", "502", "503", "504")
+# 520-524 are Cloudflare's "origin is unreachable", 529 is "overloaded".
+_TRANSIENT_STATUS_RE = re.compile(r"(?<!\d)(?:408|429|500|50[2-4]|52[0-4]|529)(?!\d)")
 _TRANSIENT_MARKERS = (
     "rate limit",
+    "rate_limit",
     "connection",
     "timed out",
     "timeout",
@@ -20,6 +23,16 @@ _TRANSIENT_MARKERS = (
 )
 
 
+# A key that is missing or wrong, a model that does not exist, no credit.
+_FINAL_RE = re.compile(
+    r"(?<!\d)(?:401|403|404)(?!\d)|no api key|invalid[_ ]api[_ ]key|insufficient_quota|credit balance is too low", re.IGNORECASE)
+
+
+def is_final_error(message: str) -> bool:
+    """Whether every further request would fail in the same way."""
+    return _FINAL_RE.search(message) is not None
+
+
 def is_transient_error(message: str) -> bool:
     """Whether an error string describes a retryable transient failure.
 
@@ -27,8 +40,10 @@ def is_transient_error(message: str) -> bool:
     timeout, overload). Used to decide backoff+retry vs. an immediate
     deterministic failure.
     """
+    if is_final_error(message):
+        return False
     msg = message.lower()
-    if any(code in msg for code in _TRANSIENT_STATUS):
+    if _TRANSIENT_STATUS_RE.search(msg):
         return True
     return any(marker in msg for marker in _TRANSIENT_MARKERS)
 

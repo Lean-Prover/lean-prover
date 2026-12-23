@@ -3,6 +3,7 @@
 Each command family lives in its own module:
 
 - ``prove.py``      — ``prover prove`` / ``prover ask``
+- ``files.py``      — ``prover fill`` / ``check`` / ``disprove`` / ``shorten``
 - ``bench.py``      — ``prover bench`` (scoring core: ``_prove_one``/``_run_problems``)
 - ``leaderboard.py``— ``prover leaderboard`` + provenance/comparability helpers
 - ``sessions.py``   — ``prover sessions`` / ``prover usage``
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 from .bench import _prove_one, _run_problems, cmd_bench
 from .common import _preload_extensions, _warn_model_mismatch
+from .files import cmd_check, cmd_disprove, cmd_fill, cmd_shorten, cmd_status, cmd_steps
 from .leaderboard import (
     BOARD_FILE,
     DEFAULT_SET,
@@ -87,8 +89,11 @@ __all__ = [
     "cmd_ask",
     "cmd_bench",
     "cmd_chat",
+    "cmd_check",
     "cmd_datagen",
+    "cmd_disprove",
     "cmd_export",
+    "cmd_fill",
     "cmd_finetune",
     "cmd_formalize",
     "cmd_leaderboard",
@@ -102,6 +107,9 @@ __all__ = [
     "cmd_rpc",
     "cmd_search",
     "cmd_sessions",
+    "cmd_shorten",
+    "cmd_status",
+    "cmd_steps",
     "cmd_synth",
     "cmd_tui",
     "cmd_update",

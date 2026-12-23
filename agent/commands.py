@@ -8,6 +8,7 @@ frozen `CommandResult` of flags. They never mutate app state. The frontend
 
 from __future__ import annotations
 
+import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,7 @@ class CommandResult:
     branch_requested: bool = False
     branch_at: int | None = None
     leaderboard_requested: bool = False
+    steps_requested: bool = False                # /steps — goals along the last proof
     prompts_requested: bool = False
     reload_requested: bool = False
     export_requested: bool = False
@@ -74,6 +76,7 @@ class CommandResult:
     theme: str | None = None
     thinking_level: str | None = None
     new_session_requested: bool = False
+    compact_requested: bool = False
     compact_summary: str | None = None
     rename_requested: bool = False
     rename_session_id: str | None = None
@@ -253,6 +256,11 @@ def create_default_command_registry() -> CommandRegistry:
         aliases=("board",), search_terms=("scores",),
     ))
     registry.register(SlashCommand(
+        name="steps", description="Show what was left to prove after every line of the last proof.",
+        usage="/steps", handler=_steps_command,
+        search_terms=("goals", "explain", "walk through"),
+    ))
+    registry.register(SlashCommand(
         name="prompts", description="Pick a markdown prompt template to apply.",
         usage="/prompts", handler=_prompts_command,
         search_terms=("template", "brief", "expand"),
@@ -336,7 +344,7 @@ def create_default_command_registry() -> CommandRegistry:
         search_terms=("AGENTS.md", ".prover.md", "project"),
     ))
     registry.register(SlashCommand(
-        name="tools", description="List the tools bound to the session.",
+        name="tools", description="List the tools the model has in `prover chat`.",
         usage="/tools", handler=_tools_command,
         search_terms=("capabilities",),
     ))
@@ -383,7 +391,11 @@ def _new_command(context: CommandContext) -> CommandResult:
 
 
 def _compact_command(context: CommandContext) -> CommandResult:
-    return CommandResult(handled=True, compact_summary=context.args.strip() or None)
+    return CommandResult(
+        handled=True,
+        compact_requested=True,
+        compact_summary=context.args.strip() or None,
+    )
 
 
 def _name_command(context: CommandContext) -> CommandResult:
@@ -573,7 +585,7 @@ def _permissions_command(context: CommandContext) -> CommandResult:
             message="Usage: /permissions list | remember <allow|deny> <tool> [pattern] "
                     "| revoke <id> | mode <ask|auto|yolo>",
         )
-    verb, rest = (args.split(None, 1) + ["", ""])[:2]
+    verb, rest = [*args.split(None, 1), "", ""][:2]
     verb = verb.lower()
     if verb == "list":
         return CommandResult(handled=True, permissions_requested=True,
@@ -581,7 +593,7 @@ def _permissions_command(context: CommandContext) -> CommandResult:
     if verb == "mode":
         mode = rest.strip().lower()
         if mode not in _PERMISSION_MODES:
-            return CommandResult(handled=True, permissions_requested=True,
+            return CommandResult(handled=True, permissions_requested=False,
                                  message=f"Invalid mode: {mode}. "
                                          f"Available: {', '.join(_PERMISSION_MODES)}")
         return CommandResult(handled=True, permissions_requested=True,
@@ -589,32 +601,35 @@ def _permissions_command(context: CommandContext) -> CommandResult:
     if verb == "revoke":
         rid = rest.strip()
         if not rid:
-            return CommandResult(handled=True, permissions_requested=True,
+            return CommandResult(handled=True, permissions_requested=False,
                                  message="Usage: /permissions revoke <rule-id>")
         return CommandResult(handled=True, permissions_requested=True,
                              permissions_action="revoke", permissions_tool=rid)
     if verb == "remember":
         # remember <allow|deny> <tool> [pattern...]
-        allow_txt, tail = (rest.split(None, 1) + ["", ""])[:2]
+        allow_txt, tail = [*rest.split(None, 1), "", ""][:2]
         if allow_txt.lower() not in ("allow", "deny"):
-            return CommandResult(handled=True, permissions_requested=True,
+            return CommandResult(handled=True, permissions_requested=False,
                                  message="Usage: /permissions remember <allow|deny> <tool> [pattern]")
-        tool, pattern = (tail.split(None, 1) + ["", ""])[:2]
+        tool, pattern = [*tail.split(None, 1), "", ""][:2]
         if not tool:
-            return CommandResult(handled=True, permissions_requested=True,
+            return CommandResult(handled=True, permissions_requested=False,
                                  message="Usage: /permissions remember <allow|deny> <tool> [pattern]")
         return CommandResult(
             handled=True, permissions_requested=True, permissions_action="remember",
             permissions_tool=tool, permissions_pattern=pattern or "",
             permissions_allow=(allow_txt.lower() == "allow"),
-            message=f"Remembered {allow_txt.lower()} for tool '{tool}'.",
         )
-    return CommandResult(handled=True, permissions_requested=True,
+    return CommandResult(handled=True, permissions_requested=False,
                          message=f"Unknown /permissions verb: {verb}")
 
 
 def _leaderboard_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, leaderboard_requested=True)
+
+
+def _steps_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, steps_requested=True)
 
 
 def _prompts_command(context: CommandContext) -> CommandResult:
@@ -673,12 +688,7 @@ def _model_command(context: CommandContext) -> CommandResult:
         model, provider = model.strip(), provider.strip()
     else:
         model, provider = args, ""
-    return CommandResult(
-        handled=True,
-        set_model_choice=model,
-        set_model_provider=provider or None,
-        message=f"Model set to {model}" + (f" ({provider})" if provider else "") + ".",
-    )
+    return CommandResult(handled=True, set_model_choice=model, set_model_provider=provider or None)
 
 
 def _models_command(context: CommandContext) -> CommandResult:
@@ -734,25 +744,72 @@ def _theme_command(context: CommandContext) -> CommandResult:
 
 
 def _hotkeys_command(context: CommandContext) -> CommandResult:
-    lines = [
-        "p  prove selected problem",
-        "c  prove a custom theorem",
-        "r  run remaining problems",
-        "w  set parallel workers",
-        "s  stop after the current step",
-        "v  browse/replay recorded sessions",
-        "l  show leaderboard",
-        "q  quit",
-        "",
-        "ctrl+k  command palette    ctrl+e  edit last queued prompt",
-        "",
-        "slash commands work in the prompt: /help lists them",
-    ]
+    groups = {
+        "Problem list": (
+            ("j k", "move down, up (or arrow keys)"),
+            ("0 G", "first, last problem"),
+            ("enter", "show the statement and last proof"),
+            ("y", "copy the statement"),
+            ("p", "prove selected problem"),
+            ("space", "prove it, or queue it during a run"),
+            ("r", "run all problems not proved yet"),
+            ("c", "write and prove your own theorem"),
+            ("s", "stop after the current step"),
+        ),
+        "Screens": (
+            ("v", "recorded sessions"),
+            ("l", "leaderboard"),
+            ("m ctrl+o", "model profiles"),
+            ("w", "number of parallel workers"),
+            ("?", "this list"),
+        ),
+        "Search and prompt": (
+            ("/", "search the problems"),
+            ("ctrl+k", "slash commands"),
+            ("tab ctrl+space", "insert the marked command"),
+            ("up down", "choose a command, or recall earlier input"),
+            ("ctrl+e", "edit the last queued prompt"),
+            ("escape", "back to the problem list"),
+        ),
+        "App": (
+            ("ctrl+r", "reload problems and themes"),
+            ("q", "quit"),
+        ),
+    }
+    lines = []
+    for title, keys in groups.items():
+        lines += [title, *(f"  {key:<14}  {what}" for key, what in keys), ""]
+    lines.append("Letter keys work while the problem list has the focus.")
     return CommandResult(handled=True, message="\n".join(lines))
 
 
 def _help_command(context: CommandContext) -> CommandResult:
-    commands = context.registry.list_commands()
-    width = max(len(c.usage) for c in commands)
-    lines = [f"{c.usage:<{width}}  {c.description}" for c in commands]
+    groups = {
+        "Prove": ("prove", "run", "stop", "workers", "thinking", "prompts"),
+        "Sessions": ("resume", "branch", "fork", "tree", "name", "new", "compact",
+                     "export", "usage", "stats", "leaderboard"),
+        "Models and accounts": ("model", "models", "local", "login", "logout"),
+        "Project": ("skills", "contexts", "tools", "permissions", "system", "reload"),
+        "App": ("help", "hotkeys", "status", "clear", "theme", "settings", "update", "quit"),
+    }
+    commands = {command.name: command for command in context.registry.list_commands()}
+    grouped = {name for names in groups.values() for name in names}
+    groups["Other"] = tuple(name for name in commands if name not in grouped)
+    lines = []
+    for title, names in groups.items():
+        entries = [commands[name] for name in names if name in commands]
+        if not entries:
+            continue
+        lines.append(title)
+        for command in entries:
+            # Two columns that fit a dialog on an 80-column terminal.
+            usage = command.usage
+            if len(usage) > 20:
+                lines.append(f"  {usage}")
+                usage = ""
+            for part in textwrap.wrap(command.description, 40) or [""]:
+                lines.append(f"  {usage:<20}  {part}".rstrip())
+                usage = ""
+        lines.append("")
+    lines.append("Type / in the prompt to choose a command. ? lists the keys.")
     return CommandResult(handled=True, message="\n".join(lines))

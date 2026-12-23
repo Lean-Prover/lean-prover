@@ -47,11 +47,11 @@
   {
     "id": "formalqual_DLOQuantifierElimination",
     "difficulty": "formalqual",
-    "statement": "namespace DLOQuantifierElimination\n\nopen FirstOrder Language\n\n/-- A theory T eliminates quantifiers if every formula is semantically equivalent\nto a quantifier-free formula in all models of T. -/\ndef EliminatesQuantifiers {L : Language} (T : L.Theory) : Prop :=\n  ∀ {α : Type*} {n : ℕ} (φ : L.BoundedFormula α n),\n    ∃ ψ : L.BoundedFormula α n,\n      ψ.IsQF ∧\n      ∀ (M : Type*) [L.Structure M] [M ⊨ T],\n        ∀ (v : α → M) (xs : Fin n → M),\n          φ.Realize v xs ↔ ψ.Realize v xs\n\n/-- **Quantifier Elimination for Dense Linear Orders**:\nThe theory of dense linear orders without endpoints (DLO)\nadmits quantifier elimination. -/\n\ntheorem prover_MainTheorem :\n    EliminatesQuantifiers (Language.order.dlo ∪ Language.order.nonemptyTheory) := by\n  sorry",
+    "statement": "namespace DLOQuantifierElimination\n\nopen FirstOrder Language\n\n/-- A theory T eliminates quantifiers if every formula is semantically equivalent\nto a quantifier-free formula in all models of T. -/\ndef EliminatesQuantifiers {L : Language} (T : L.Theory) : Prop :=\n  ∀ {α : Type*} {n : ℕ} («φ» : L.BoundedFormula α n),\n    ∃ ψ : L.BoundedFormula α n,\n      ψ.IsQF ∧\n      ∀ (M : Type*) [L.Structure M] [M ⊨ T],\n        ∀ (v : α → M) (xs : Fin n → M),\n          «φ».Realize v xs ↔ ψ.Realize v xs\n\n/-- **Quantifier Elimination for Dense Linear Orders**:\nThe theory of dense linear orders without endpoints (DLO)\nadmits quantifier elimination. -/\n\ntheorem prover_MainTheorem :\n    EliminatesQuantifiers (Language.order.dlo ∪ Language.order.nonemptyTheory) := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "DLOQuantifierElimination",
-    "compiles": false,
-    "error": "/home/lpatel/Code/lean-prover/lean/tmp/minif2f_import_5.lean:13:25: error: unexpected token 'φ'; expected '_' or identifier\n\n/home/lpatel/Code/lean-prover/lean/tmp/minif2f_import_5.lean:24:8: warning: declaration uses `sorry`\n"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_DeBruijnErdos",
@@ -74,11 +74,11 @@
   {
     "id": "formalqual_GleasonKahaneZelazkoTheorem",
     "difficulty": "formalqual",
-    "statement": "namespace GleasonKahaneZelazkoTheorem\n\n/-- Gleason-Kahane-Zelazko theorem for complex Banach algebras: a normalized complex-linear\nfunctional on a complex Banach algebra that does not vanish on invertible elements is an algebra\nhomomorphism. -/\n\ntheorem prover_MainTheorem (A : Type*) [NormedRing A] [NormedAlgebra ℂ A]\n    [CompleteSpace A] :\n    ∀ φ : A →ₗ[ℂ] ℂ, φ 1 = 1 →\n      (∀ a : A, IsUnit a → φ a ≠ 0) →\n      ∃ ψ : A →ₐ[ℂ] ℂ, ψ.toLinearMap = φ := by\n  sorry",
+    "statement": "namespace GleasonKahaneZelazkoTheorem\n\n/-- Gleason-Kahane-Zelazko theorem for complex Banach algebras: a normalized complex-linear\nfunctional on a complex Banach algebra that does not vanish on invertible elements is an algebra\nhomomorphism. -/\n\ntheorem prover_MainTheorem (A : Type*) [NormedRing A] [NormedAlgebra ℂ A]\n    [CompleteSpace A] :\n    ∀ «φ» : A →ₗ[ℂ] ℂ, «φ» 1 = 1 →\n      (∀ a : A, IsUnit a → «φ» a ≠ 0) →\n      ∃ ψ : A →ₐ[ℂ] ℂ, ψ.toLinearMap = «φ» := by\n  sorry",
     "source": "formalqualbench",
     "source_name": "GleasonKahaneZelazkoTheorem",
-    "compiles": false,
-    "error": "/home/lpatel/Code/lean-prover/lean/tmp/minif2f_import_8.lean:14:5: error: unexpected token 'φ'; expected '(', '[', '_', '{', '⦃' or identifier\n"
+    "compiles": true,
+    "error": ""
   },
   {
     "id": "formalqual_GreenTaoTheorem",
@@ -204,6 +204,6 @@
     "source": "formalqualbench",
     "source_name": "VonNeumannDoubleCommutantTheorem",
     "compiles": false,
-    "error": "/home/lpatel/Code/lean-prover/lean/tmp/minif2f_import_22.lean:17:15: error(lean.unknownIdentifier): Unknown constant `ContinuousLinearMap.toWOT`"
+    "error": "Problem.lean:17: error: Unknown constant `ContinuousLinearMap.toWOT`"
   }
 ]

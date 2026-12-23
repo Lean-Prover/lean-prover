@@ -1,5 +1,5 @@
-"""Adoptions from the leanprover org survey: axiom audit, diagnostic
-priority order, leaderboard provenance stamps."""
+"""Adoptions from the leanprover org survey: diagnostic priority order,
+leaderboard provenance stamps. The axiom audit is tested in test_validate.py."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import pytest
 
 from agent import lean
 from agent import main as main_mod
-from agent.validate import ALLOWED_AXIOMS, audit_axioms
 
 # ---- sorry warning detection across Lean message formats ----
 
@@ -17,64 +16,6 @@ def test_has_sorry_warning_matches_both_quote_styles() -> None:
     assert lean.has_sorry_warning("f.lean:6:8: warning: declaration uses 'sorry'")
     assert lean.has_sorry_warning("f.lean:6:8: warning: declaration uses `sorry`")
     assert not lean.has_sorry_warning("f.lean:1:1: error: unknown identifier")
-
-
-# ---- kernel-level axiom audit (leanprover/comparator) ----
-
-def test_audit_axioms_allowlist_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    f = tmp_path / "Audit_t.lean"
-    f.write_text("theorem t : 1 + 1 = 2 := by rfl\n")
-    deps = ", ".join(sorted(ALLOWED_AXIOMS))
-    monkeypatch.setattr(
-        lean, "check_file",
-        lambda *_a, **_k: (True, f"'t' depends on axioms: [{deps}]\n"),
-    )
-    ok, bad, reason = audit_axioms(f, tmp_path, "t")
-    assert ok and bad == [] and reason == ""
-
-
-def test_audit_axioms_rejects_sorry_ax(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    f = tmp_path / "Audit_t.lean"
-    f.write_text("theorem t : 1 + 1 = 2 := by rfl\n")
-    monkeypatch.setattr(
-        lean, "check_file",
-        lambda *_a, **_k: (True, "'t' depends on axioms: [propext, sorryAx]\n"),
-    )
-    ok, bad, _reason = audit_axioms(f, tmp_path, "t")
-    assert not ok and bad == ["sorryAx"]
-
-
-def test_audit_axioms_no_dependencies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    f = tmp_path / "Audit_t.lean"
-    f.write_text("theorem t : 1 + 1 = 2 := by rfl\n")
-    monkeypatch.setattr(
-        lean, "check_file",
-        lambda *_a, **_k: (True, "'t' does not depend on any axioms\n"),
-    )
-    ok, bad, reason = audit_axioms(f, tmp_path, "t")
-    assert ok and bad == [] and reason == ""
-
-
-def test_audit_axioms_missing_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    f = tmp_path / "Audit_t.lean"
-    f.write_text("theorem t : 1 + 1 = 2 := by rfl\n")
-    monkeypatch.setattr(lean, "check_file", lambda *_a, **_k: (True, "(no info)\n"))
-    ok, _bad, reason = audit_axioms(f, tmp_path, "t")
-    assert not ok and reason == "axiom audit output missing (#print axioms)"
-
-
-def test_audit_probe_file_is_cleaned_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    f = tmp_path / "Audit_t.lean"
-    f.write_text("theorem t : 1 + 1 = 2 := by rfl\n")
-    seen: list[Path] = []
-
-    def fake(file: Path, _dir: Path, timeout: int = 60) -> tuple[bool, str]:
-        seen.append(file)
-        return True, "'t' does not depend on any axioms\n"
-
-    monkeypatch.setattr(lean, "check_file", fake)
-    audit_axioms(f, tmp_path, "t")
-    assert seen and not seen[0].exists()
 
 
 # ---- diagnostic fix-priority order (leanprover/skills lean-proof) ----
@@ -117,7 +58,7 @@ def test_loop_rejects_duplicate_proof_body(tmp_path, monkeypatch):
 
     monkeypatch.setenv("PROVER_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("PROVER_LOGS_DIR", str(tmp_path / "logs"))
-    monkeypatch.setattr(llm_mod, "context_window_tokens", lambda: 1_000_000)
+    monkeypatch.setattr(llm_mod, "context_window_tokens", lambda model_name=None: 1_000_000)
 
     writes: list[str] = []
 
@@ -147,8 +88,8 @@ def test_loop_rejects_duplicate_proof_body(tmp_path, monkeypatch):
                    on_event=lambda rec: None)
     accepted = [e for e in r.trace if e["event"] == "llm_response"]
     assert [e["accepted"] for e in accepted] == [True, False, True]
-    # the duplicate was never compiled again: only 2 distinct file states
-    assert len({w for w in writes if w}) == 2
+    # the placeholder and both different proofs were compiled, the last reply included
+    assert len({w for w in writes if w}) == 3
 
 
 # ---- compile sandboxing (leanprover/comparator, lean-workbench) ----

@@ -81,5 +81,6 @@ async def poll_oauth_device_code(
         elif error == "access_denied":
             raise DeviceFlowError("access_denied", str(result.get("error_description") or "user denied access"))
         else:
-            raise DeviceFlowError(str(error or "unknown"), str(result.get("error_description") or None))
+            desc = result.get("error_description")
+            raise DeviceFlowError(str(error or "unknown"), str(desc) if desc is not None else None)
     return None

@@ -15,7 +15,9 @@ not claim to fine-tune (that needs a GPU and is out of scope here).
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 from .loop import prove_best_of
@@ -63,9 +65,27 @@ def generate(
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
-    with path.open("w", encoding="utf-8") as fh:
-        for r in rows:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,8 +105,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.seeds:
         seeds = [ln.strip() for ln in Path(args.seeds).read_text(encoding="utf-8").splitlines() if ln.strip()]
     else:
-        problems = json.loads(Path(args.problems).read_text(encoding="utf-8"))
-        seeds = [p["statement"] for p in problems[: args.count]]
+        if args.count <= 0:
+            print(f"--count must be > 0 (got {args.count})", file=sys.stderr)
+            return 2
+        prob_path = Path(args.problems)
+        if prob_path.is_dir() or prob_path.suffix == ".json":
+            from .problems import active_problems, load_problems
+
+            problems = active_problems(load_problems(prob_path))
+            seeds = [p.statement for p in problems[: args.count]]
+        else:
+            raw = json.loads(prob_path.read_text(encoding="utf-8"))
+            seeds = [p["statement"] for p in raw[: args.count]]
     if not seeds:
         print("no seed statements; nothing to do", file=sys.stderr)
         return 1

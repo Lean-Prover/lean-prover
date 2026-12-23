@@ -35,6 +35,15 @@ ALLOWED_KEYS: dict[str, type] = {
     "quiet": bool,
 }
 
+# Bounds for the integers a repo may set, so a committed file cannot start
+# 100000 workers. Also applied to the project layer in ``agent.settings``.
+INT_RANGES: dict[str, tuple[int, int]] = {
+    "max_steps": (1, 1000),
+    "context_window": (0, 2_000_000),
+    "workers": (1, 64),
+    "max_tokens": (1, 128_000),
+}
+
 # Keys a repo file is *forbidden* to set, even if a dumped profile includes them.
 FORBIDDEN_KEYS: tuple[str, ...] = (
     "model",
@@ -81,9 +90,14 @@ def parse_project_defaults(
             if not isinstance(value, bool):
                 warnings.append(f"{source}: {key!r} must be a bool; ignored")
                 continue
-        elif not isinstance(value, expected):
+        elif isinstance(value, bool) or not isinstance(value, expected):
             warnings.append(f"{source}: {key!r} must be {expected.__name__}; ignored")
             continue
+        elif expected is int:
+            min_val, max_val = INT_RANGES[key]
+            if value < min_val or value > max_val:
+                warnings.append(f"{source}: {key!r} out of range [{min_val}, {max_val}]; ignored")
+                continue
         allowed[key] = value
 
     return allowed, warnings
@@ -95,22 +109,24 @@ def load_project_defaults(
     """Read and validate ``.prover.json``.
 
     The file to read is ``<env PROVER_PROJECT_CONFIG>`` if set, else
-    ``<cwd>/.prover.json``. Missing files yield empty defaults.
+    ``<cwd>/.prover.json``, which is skipped in a project the user declined to
+    trust. Missing files yield empty defaults.
     """
+    from .project_trust import project_inputs_trusted
+
     path: Path | None
     if env_path:
         path = Path(env_path)
     else:
         env = os.environ.get("PROVER_PROJECT_CONFIG")
-        if env:
-            path = Path(env)
-        else:
-            path = _find_project_file(cwd)
+        path = Path(env) if env else _find_project_file(cwd)
+        if path is not None and not env and not project_inputs_trusted(path.parent):
+            return {}, [f"{path}: project is not trusted; ignored"]
     if path is None or not path.exists():
         return {}, []
     try:
-        raw = json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError, OSError) as exc:
         return {}, [f"{path}: could not read project defaults ({exc}); ignored"]
     return parse_project_defaults(raw, path=path)
 

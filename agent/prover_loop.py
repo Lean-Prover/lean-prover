@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import os
 import re
+import textwrap
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import events, lean, llm, lsp
+from .automation import Automation, Look
 from .compaction import compact_history
 from .context_window import (
     auto_compaction_threshold_for_context_window,
@@ -26,6 +28,8 @@ from .diagnostics import (
     ProofCallDiagnosticLogger,
     new_proof_call_run_id,
 )
+from .fill import so_far
+from .provider_retry import is_final_error
 from .session import Session, read_session
 from .session_manager import SessionManager, SessionRecord, history_from_records
 
@@ -37,13 +41,22 @@ def _resolve_lean_dir() -> Path:
     return Path(os.environ["PROVER_LEAN_DIR"]) if os.environ.get("PROVER_LEAN_DIR") else LEAN_DIR
 
 # Prepended to every agent-written file so tactics/theorems are in scope.
-HEADER = "import Mathlib\nimport ProverSupport\n\nopen BigOperators Nat Finset\n\n"
+HEADER = "import Mathlib\n\nopen BigOperators Nat Finset\n\n"
+# The same with our own tactics. Only for `prover_finish` and `prover_search`:
+# a proof should not need anything but Mathlib.
+SUPPORT_HEADER = HEADER.replace("import Mathlib\n", "import Mathlib\nimport ProverSupport\n")
 
-# One-shot hammers tried before spending any LLM tokens. They run as ONE Lean
-# invocation via the native `prover_finish` tactic (Lean-side chain over
-# ProverSupport.hammerNames); the list below is the fallback only when the
-# ProverSupport olean is not built yet (fresh clone). Each costs one
-# `lake env lean` (~3s) and solves a surprising fraction of problems outright.
+
+def strict(statement: str) -> str:
+    """A file to judge a statement by. Lean would take a word it does not know for a
+    variable, so `n ∈ Primess` would be about any set. Here it is an error, except for
+    single letters such as `α`, as in projects that use Mathlib. No line moves."""
+    return f"{HEADER[:-1]}set_option relaxedAutoImplicit false\n{statement}\n"
+
+
+# Without the automation of agent/automation.py, hammers run as ONE Lean
+# invocation of the native `prover_finish` tactic (ProverSupport.hammerNames),
+# or one by one from this list when ProverSupport is not built.
 HAMMERS = [
     "ring",
     "omega",
@@ -84,6 +97,38 @@ indented two spaces, in a single ```lean code block. Rules:
   `rw` per lemma) and drop redundant steps.
 - No `sorry`. The proof must fully type-check.
 - If diagnostics are shown, fix exactly those errors."""
+
+# Added when Lean's automation can work on the open steps of a reply.
+SKETCH_RULE = """
+- Exception to the `sorry` rule: when you cannot prove a step yet, state it as a
+  `have` and leave its proof as `sorry`. Automation (simp, omega, linarith,
+  nlinarith, grind, aesop, exact? and more) tries every such step, and you are
+  told which ones are closed, still open, or false. A sketch with small steps is
+  better than a long proof you are not sure about."""
+
+REPLAN = (
+    "Your last attempts made no progress. Stop repairing this proof. Say in one "
+    "comment line why the approach fails, then choose a different idea (another "
+    "induction variable, a stronger statement, a contradiction, a key lemma) and "
+    "write it from the start."
+)
+STALLED_STEPS = 4            # attempts without progress before the model has to replan
+STATEMENT_CASES = 2000       # cases tested for a counterexample before the model starts
+
+# Lean messages no proof can fix: the project is not ready.
+_SETUP_PROBLEMS = (
+    (re.compile(r"\(failed to launch: (.*)\)"), "Lean could not be started ({}). Install it with elan: https://lean-lang.org/install/"),
+    (re.compile(r"unknown module prefix 'Mathlib'|of module Mathlib does not exist"),
+     "Mathlib is not built. Run `lake exe cache get` and `lake build` in {dir}"),
+    (re.compile(r"the audit could not run: (.*)", re.DOTALL), "the finished proof could not be checked: {}"),
+)
+
+
+def _setup_problem(output: str, lean_dir: Path) -> str | None:
+    for pattern, advice in _SETUP_PROBLEMS:
+        if m := pattern.search(output):
+            return advice.format(m[1].strip() if m.groups() else "", dir=lean_dir)
+    return None
 
 # Full-file mode (--full-file): the model owns the whole file — imports,
 # helper lemmas, definitions — and must prove the given theorem. The repair
@@ -127,6 +172,16 @@ class Result:
     stopped: bool = False
     # JSONL session log for this run (None if recording disabled)
     session_path: str | None = None
+    # File the proof was checked in (not the usual Prover_<id>.lean when another run held that one)
+    lean_file: str | None = None
+    # Why the run could not do its work: Lean or Mathlib missing, statement broken
+    error: str = ""
+    # Set when the statement is false: {"values": [[name, value], ...], "proof": term}
+    refutation: dict | None = None
+    # When not proved: the attempt that came closest, and the goals it leaves open
+    best_attempt: str = ""
+    open_goals: str = ""
+    model: str = ""
     # Per-attempt results when run via prove_best_of (attempt 1 = index 0)
     attempts: list[Result] = field(default_factory=list)
 
@@ -145,6 +200,24 @@ def _get_lean_file(problem_id: str | None = None, lean_dir: Path | None = None) 
     return root / "src" / "Prover.lean"
 
 
+def _claim_lean_file(path: Path):
+    """``path`` plus a held lock, or a private sibling when another live run owns it."""
+    if os.name == "nt":
+        return path, None
+    import fcntl
+    import secrets
+
+    tmp_dir = path.parent.parent / "tmp"        # git-ignored; also used for lean/src/Prover.lean
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    lock = (tmp_dir / f".{path.name}.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return path, lock
+    except OSError:
+        lock.close()
+        return tmp_dir / f"{path.stem}.{secrets.token_hex(3)}.lean", None
+
+
 def _split_signature(statement: str) -> str:
     """Return the theorem signature up to and including `:= by`.
 
@@ -156,31 +229,49 @@ def _split_signature(statement: str) -> str:
     return lean.split_signature(statement)
 
 
-def _extract_body(text: str) -> str:
-    """Pull the proof body out of a model reply.
+_DECL_START_RE = re.compile(
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable)\s+)*"
+    r"(?:theorem|lemma|example)\b",
+    re.MULTILINE,
+)
 
-    Prefers a ```lean block; strips any accidental theorem signature lines.
+
+def _indent_block(code: str) -> str:
+    """Shift a tactic block to the two-space column we splice it at.
+
+    Only the margin shared by every line changes: relative indentation decides
+    which tactics belong to a nested `have`, bullet or `case`.
     """
-    code = llm.extract_lean_code(text)
-    lines = []
-    for ln in code.splitlines():
-        stripped = ln.strip()
-        # Skip anything that restates a theorem or re-imports.
-        if re.match(r"^(theorem|lemma|example)\b", stripped):
-            continue
-        if re.match(r"^import\b", stripped):
-            continue
-        if re.match(r"^open\b", stripped):
-            continue
-        lines.append(ln)
-    body = "\n".join(lines).strip("\n")
-    # Normalize indentation to two spaces per tactic line.
-    out = []
-    for ln in body.splitlines():
-        if not ln.strip():
-            continue
-        out.append("  " + ln.strip())
-    return "\n".join(out)
+    lines = [ln.rstrip() for ln in code.expandtabs(2).splitlines() if ln.strip()]
+    return textwrap.indent(textwrap.dedent("\n".join(lines)), "  ")
+
+
+def _tactic_block(code: str) -> str:
+    """The tactics inside a declaration, a bare `by` block, or `code` itself.
+
+    '' when a declaration has no `:= by` proof. Several declarations: the last
+    one is the target (see lean.split_signature).
+    """
+    if m := re.match(r"\s*by\b[ \t]*\n?", code):
+        return code[m.end():]
+    decls = list(_DECL_START_RE.finditer(code))
+    if not decls:
+        return code
+    code = code[decls[-1].start():]
+    m = re.search(r":=\s*by\b[ \t]*\n?", code)
+    return code[m.end():] if m else ""
+
+
+def _extract_body(text: str) -> str:
+    """Pull the proof body out of a model reply ('' when there is none).
+
+    Prefers a ```lean block. When the reply restates the theorem, only what
+    follows its `:= by` is kept, so a signature spread over several lines never
+    leaks into the proof.
+    """
+    code = "\n".join(ln for ln in llm.extract_lean_code(text).splitlines()
+                     if not re.match(r"\s*(?:import|open)\b", ln))
+    return _indent_block(_tactic_block(code))
 
 
 def _proof_body(proof_text: str, cap: int = 300) -> str:
@@ -191,17 +282,9 @@ def _proof_body(proof_text: str, cap: int = 300) -> str:
     yield ''. Used to render worked examples inside the prompt (P1-3), so the
     cap keeps the budget for prefill on slow endpoints under control.
     """
-    t = proof_text.strip()
-    if not t or t in ("prover_finish", "prover_search"):
+    if "prover_finish" in proof_text or "prover_search" in proof_text:
         return ""
-    if "prover_finish" in t or "prover_search" in t:
-        return ""
-    m = re.search(r":=\s*by\b", t)
-    body = t[m.end():] if m else t
-    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    if not lines:
-        return ""
-    out = "\n".join("  " + ln for ln in lines)
+    out = _indent_block(_tactic_block(proof_text))
     return out if len(out) <= cap else ""
 
 
@@ -225,17 +308,45 @@ def _extract_full_file(text: str, signature: str) -> str | None:
     code = "\n".join(
         ln for ln in code.splitlines() if not ln.lstrip().startswith("import ")
     )
-    m = re.search(r"theorem\s+([A-Za-z0-9_'.]+)", signature)
-    if not m:
+    name = _target_name(signature)
+    if name is None:
         return code
-    name = m.group(1)
-    decl = re.compile(rf"(?ms)^theorem\s+{re.escape(name)}\b.*?:=\s*by\b")
-    mm = decl.search(code)
+    decl = re.compile(rf"(?ms)^(?:@\[[^\]]*\]\s*)?(?:theorem|lemma)\s+{re.escape(name)}(?![\w'.]).*?:=\s*by\b")
+    mm = decl.search(lean.mask_comments(code))
     if not mm:
         return None
     # keep anything before the decl (helpers/opens) and after `:= by` (the
     # model's tactic body); the declaration itself is replaced by ours.
-    return code[: mm.start()] + signature + code[mm.end():]
+    return _without_scaffold(code[: mm.start()], signature) + signature + code[mm.end():]
+
+
+_NAMED_RE = re.compile(r"\b(?:theorem|lemma|def|abbrev|structure|inductive|class|instance)\s+([^\s:({\[]+)")
+
+
+def _target_name(signature: str) -> str | None:
+    """The theorem to prove: the last one declared, whatever a docstring says."""
+    names = re.findall(r"^[ \t]*(?:@\[[^\]]*\]\s*)?(?:theorem|lemma)\s+([^\s:({\[]+)",
+                       lean.mask_comments(signature), re.MULTILINE)
+    return names[-1] if names else None
+
+
+def _blocks(code: str) -> list[str]:
+    """Split Lean source where a line starts in the first column."""
+    masked = lean.mask_comments(code)
+    starts = [m.start() for m in re.finditer(r"(?m)^(?=[^\s)|}\]])", masked)] or [0]
+    return [code[a:b] for a, b in zip([0, *starts[1:]], [*starts[1:], len(code)], strict=True)]
+
+
+def _without_scaffold(before: str, signature: str) -> str:
+    """Drop the model's copy of definitions that `signature` already brings."""
+    def names(block: str) -> set[str]:
+        return set(_NAMED_RE.findall(lean.mask_comments(block)))
+
+    ours = _blocks(signature)
+    lines = {" ".join(b.split()) for b in ours}
+    known = {n for b in ours for n in names(b)}
+    return "".join(b for b in _blocks(before)
+                   if " ".join(b.split()) not in lines and not names(b) & known)
 
 
 def _seed_resume(manager, resume_from, branch_at, branch_summary, emit):
@@ -259,7 +370,7 @@ def _seed_resume(manager, resume_from, branch_at, branch_summary, emit):
             # (tau: repoint the LeafEntry at an earlier entry).
             seed = seed[: max(0, branch_at) * 2]
         if seed:
-            history = seed[:12]
+            history = seed[-12:]
             if branch_summary:
                 # Context for a continuation from an earlier point: what
                 # the rest of the previous run already did (tau's
@@ -307,13 +418,16 @@ def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
                 prepass_opts += f"set_option prover_search.budget {budget}\n"
         # Depth ramp (PROVER_SEARCH_DEPTH="3,4,5"): retry the whole search at
         # each depth until something closes. Budget is shared per depth.
+        output = ""
         for d in depths:
+            if stop_requested():
+                return body, finish(False, 0, "", stopped=True)
             tactic = f"prover_search {d}" if prepass == "prover_search" else "prover_finish"
-            write_file(prepass_opts + signature + "\n  " + tactic)
+            write_file(prepass_opts + signature + "\n  " + tactic, SUPPORT_HEADER)
             ok, output = check_file()
             if ok:
                 emit("hammer", i=1, total=1, tactic=tactic, ok=True, output="")
-                return body, finish(True, 1, target_file.read_text(), 0.0)
+                return body, finish(True, 1, target_file.read_text())
             if prepass != "prover_search":
                 break
             if d != depths[-1]:
@@ -335,7 +449,7 @@ def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
                 emit("hammer", i=i + 1, total=len(HAMMERS) + 1, tactic=hammer,
                      ok=ok, output="" if ok else output[-500:])
                 if ok:
-                    return body, finish(True, i, target_file.read_text(), 0.0)
+                    return body, finish(True, i, target_file.read_text())
         emit("llm_start")
         body = "  sorry"  # placeholder so the first build reports sorry
     if body is not None:
@@ -348,8 +462,31 @@ def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
     return body, None
 
 
+WORST = (10**9, 10**9)
+
+
+def _distance(diags: list, goals: str, sketch: Look | None) -> tuple[int, int]:
+    """How far an attempt is from a proof: steps that fail, then goals left open.
+
+    An attempt that only leaves goals open is better than one that uses a lemma
+    that does not exist. One that Lean never finished, or that was refused, says
+    nothing about the idea behind it."""
+    errors = [d.message for d in diags if d.severity == "error"]
+    if not errors and not (sketch and sketch.gaps):
+        return WORST
+    unsolved = sum(e.startswith("unsolved goals") for e in errors)
+    return len(errors) - unsolved, max(unsolved, goals.count("⊢"))
+
+
+def _sketch_summary(sketch: Look | None) -> str:
+    if sketch is None or sketch.errors or not sketch.gaps:
+        return ""
+    closed = sum(g.solution is not None for g in sketch.gaps)
+    return f"sketch: {closed} of {len(sketch.gaps)} steps closed"
+
+
 def _run_lemma_plan(*, signature, active_model, problem_id, plan_enabled,
-                    resume_from, full_file, emit):
+                    resume_from, full_file, emit, spent):
     """Prove helper lemmas first; returns the proven-lemma bank to prepend.
 
     Skipped on resume (the prior run already had its chance) and in full-file
@@ -361,10 +498,10 @@ def _run_lemma_plan(*, signature, active_model, problem_id, plan_enabled,
         try:
             from .plan import propose_lemmas, prove_lemmas
 
-            proposed = propose_lemmas(signature, model_name=active_model)
+            proposed = propose_lemmas(signature, model_name=active_model, spent=spent)
             emit("plan", proposed=[p[:80] for p in proposed])
             proven = prove_lemmas(proposed, problem_id=problem_id, max_steps=8,
-                                  model_name=active_model)
+                                  model_name=active_model, spent=spent)
             emit("plan_lemmas", proven=[p[:80] for p in proven])
             if proven:
                 lemma_bank = "\n\n".join(proven) + "\n\n"
@@ -374,9 +511,9 @@ def _run_lemma_plan(*, signature, active_model, problem_id, plan_enabled,
 
 
 def _build_retrieval_hints(*, signature, emit, retriever):
-    """Keyword hints from the local Mathlib index (PROVER_RETRIEVE=1)."""
+    """Keyword/embedding hints from the local Mathlib index (PROVER_RETRIEVE=1 or PROVER_EMBED=1)."""
     retrieval_hints = ""
-    if os.getenv("PROVER_RETRIEVE") == "1":
+    if os.getenv("PROVER_RETRIEVE") == "1" or os.getenv("PROVER_EMBED") == "1":
         try:
             hits = retriever.search_lemmas(signature, k=5)
         except Exception:  # noqa: BLE001 — retrieval is best-effort
@@ -438,6 +575,7 @@ def prove(
     lemma_plan: bool | None = None,
     full_file: bool = False,
     adaptive_steps: bool = False,
+    notes: str = "",
     llm_client=None,
     lean_runner=None,
     lsp_factory=None,
@@ -462,6 +600,7 @@ def prove(
     total_prompt = 0
     total_completion = 0
     total_tokens = 0
+    cost = 0.0
 
     # Per-difficulty routing: env overrides (PROVER_MODEL_<TIER> etc.) win,
     # otherwise fall back to the caller's model/temperature/step defaults.
@@ -507,7 +646,7 @@ def prove(
     def stop_requested() -> bool:
         return bool(should_stop and should_stop())
 
-    target_file = _get_lean_file(problem_id, lean_dir)
+    target_file, file_lock = _claim_lean_file(_get_lean_file(problem_id, lean_dir))
 
     # Lemma-bank: proven helper lemmas prepended above the main theorem.
     lemma_bank = ""
@@ -517,31 +656,62 @@ def prove(
 
     # Full-file mode: the model owns the whole file; `content` is the text
     # after HEADER+lemma_bank (starts with our canonical signature).
-    content = signature + "\n  sorry"
+    placeholder = signature + "\n  sorry"
+    content = placeholder
     system_prompt = SYSTEM_FULL if full_file else SYSTEM
+    if notes:
+        system_prompt += f"\n\nInstructions from the user:\n{notes}"
     extract_note = ""  # fed back to the model when a reply can't be used
 
-    def write_file(b: str) -> None:
-        nonlocal content
-        content = b
+    automation = Automation(lean_dir)
+    first: Look | None = None     # what automation says about the bare statement
+    sketch: Look | None = None    # and about the reply being checked
+    best: tuple[tuple[int, int], str, str] | None = None
+    plain = True                  # the file needs nothing but Mathlib
+
+    def write_file(b: str, header: str = HEADER) -> None:
+        nonlocal content, plain
+        content, plain = b, header == HEADER
         target_file.parent.mkdir(parents=True, exist_ok=True)
-        target_file.write_text(HEADER + lemma_bank + b + "\n")
+        target_file.write_text(header + lemma_bank + b + "\n", encoding="utf-8")
 
-    def check_file() -> tuple[bool, str]:
-        """Run `lean --check` on the target file for fast, isolated verification,
-        then the proof-integrity audit (injection scan + type-aware statement
-        check + kernel `#print axioms` audit). A lean pass is not enough on its
-        own: sorryAx / native_decide (Lean.ofReduceBool) / a custom `axiom` all
-        compile clean, so an audit failure is reported like a failed check —
-        the loop feeds it back for retry and never records/commits a proof that
-        is not audit-clean. The cheap regex scan always runs; the expensive
-        kernel audit is skipped under PROVER_SKIP_AXIOM_AUDIT=1."""
-        proved, output = runner.check_file(target_file, lean_dir)
-        if not proved:
-            return False, output
-        from .validate import audit_file
+    def check_file(from_model: bool = True) -> tuple[bool, str]:
+        """Compile the target file, then audit it (agent/validate.py).
 
-        res = audit_file(target_file, lean_dir, expected_signature=statement)
+        A clean compile is not enough: `sorry`, a new axiom, compiled code or
+        a changed statement all compile. A failed audit counts as a failed
+        check: the model hears why, and the proof is never recorded.
+
+        What automation wrote was tried a moment ago: one fresh compile with
+        the audit is enough."""
+        nonlocal sketch
+        from .validate import audit_file, audit_own, runs_code
+
+        sketch = None
+        if program := runs_code(content, signature):
+            return False, (f"This was not given to Lean: `{program}` runs a program while the file is "
+                           "checked. Use ordinary tactics and lemmas.\n")
+        if first is not None and content == placeholder:
+            return False, "declaration uses `sorry`\n"
+        if from_model and content != placeholder and plain:
+            # Quick: Lean stays open between steps, and works on `sorry` steps too.
+            sketch = automation.look(HEADER + lemma_bank + content + "\n")
+        if sketch is not None:
+            if sketch.errors:
+                return False, sketch.report(str(target_file))
+            if sketch.gaps:
+                write_file(sketch.text.removeprefix(HEADER + lemma_bank).rstrip("\n"))
+                if not sketch.done:
+                    return False, f"The sketch is accepted. Its steps:\n{sketch.notes()}\n"
+        output = ""
+        if from_model and sketch is None or os.environ.get("PROVER_SKIP_AXIOM_AUDIT") == "1":
+            proved, output = runner.check_file(target_file, lean_dir)
+            if not proved:
+                return False, output
+        # Otherwise Lean has just accepted it, and the audit compiles it afresh.
+
+        res = (audit_file(target_file, lean_dir, expected_signature=statement) if from_model
+               else audit_own(target_file, lean_dir, statement))
         if not res.ok:
             return False, f"{res.reason}\n"
         return True, output
@@ -550,10 +720,18 @@ def prove(
     lsp_client: lsp.LeanLSP | None = None
 
     def get_goals() -> str | None:
-        """Open goal state via LSP. Returns formatted goals or None."""
+        """The open goals: from the last look at the file, or the language server."""
         nonlocal lsp_client
+        from .validate import runs_code
+
         if not goal_feedback:
             return None
+        if first is not None and content == placeholder:
+            return first.goals or None
+        if sketch is not None:
+            return sketch.goals or None
+        if runs_code(content, signature):
+            return None            # the language server would run it as well
         if lsp_client is None:
             lsp_client = lsp_factory(lean_dir, target_file)
         try:
@@ -563,10 +741,15 @@ def prove(
             return goals
         except Exception:  # noqa: BLE001 — LSP feedback is optional; never break the loop
             return None
+
     def finish(
-        proved: bool, steps: int, proof: str, cost: float, stopped: bool = False
+        proved: bool, steps: int, proof: str, stopped: bool = False,
+        error: str = "", refutation: dict | None = None,
     ) -> Result:
+        _, best_attempt, open_goals = best if best and not proved else (None, "", "")
         secs = time.time() - t0
+        if file_lock:
+            file_lock.close()
         if lsp_client:
             lsp_client.close()
         if (
@@ -589,9 +772,13 @@ def prove(
             cost_usd=cost,
             stopped=stopped,
             session_id=session.id if session_open else None,
+            **({"proof": proof.removeprefix(HEADER).strip("\n")} if proved else {}),
+            **({"error": error} if error else {}),
+            **({"refutation": refutation} if refutation else {}),
+            **({"best_attempt": best_attempt[:6000], "open_goals": open_goals[:4000]} if best_attempt else {}),
         )
         session.close()
-        if record_session:
+        if session_open:
             manager.upsert(SessionRecord(
                 id=session.id, path=str(session.path), problem_id=problem_id,
                 model=active_model,
@@ -613,11 +800,17 @@ def prove(
             trace=trace,
             stopped=stopped,
             session_path=session_path,
+            lean_file=str(target_file),
+            error=error,
+            refutation=refutation,
+            best_attempt=best_attempt,
+            open_goals=open_goals,
+            model=active_model,
         )
 
     emit("start", statement=statement, problem_id=problem_id,
          max_steps=max_steps, model=active_model)
-    if record_session:
+    if session_open:
         manager.upsert(SessionRecord(
             id=session.id, path=str(session.path), problem_id=problem_id,
             model=active_model, status="running",
@@ -632,59 +825,120 @@ def prove(
         history, body = _seed_resume(manager, resume_from, branch_at,
                                      branch_summary, emit)
 
-    # ---- Hammer pre-pass: try one-shot tactics before spending LLM tokens.
-    body, early = _hammer_prepass(
-        signature=signature, full_file=full_file, content=content,
-        skip_hammers=skip_hammers, body=body, target_file=target_file,
-        write_file=write_file, check_file=check_file, emit=emit,
-        stop_requested=stop_requested, finish=finish)
-    if early is not None:
-        return early
+    # ---- Lean's own automation first. It is free, closes many goals, and finds
+    # out at once when a statement is false or does not even compile.
+    if body is None and not skip_hammers and not os.environ.get("PROVER_SEARCH"):
+        first = automation.look(strict(placeholder), cases=STATEMENT_CASES, total=90)
+    if first is not None:
+        write_file(placeholder)
+        if first.stopped:
+            emit("hammer", i=1, total=1, tactic="automation", ok=False, output=first.errors[0]["text"])
+        elif first.errors:
+            report = first.report(str(target_file))
+            problem = _setup_problem(report, lean_dir)
+            if problem or not full_file:      # a whole file may bring the missing `open`
+                return finish(False, 0, "", error=problem or f"the statement does not compile:\n{report}")
+            first = None
+        elif lean.has_gap(signature):
+            return finish(False, 0, "", error=(
+                "the statement itself contains `sorry`. Fill in that value first: nothing can be proved about it"))
+        elif gap := first.refuted:
+            emit("refuted", values=gap.refutation["values"], proof=gap.refutation["proof"])
+            return finish(False, 0, "", refutation=gap.refutation)
+        elif first.done:
+            write_file(first.text.removeprefix(strict("").rstrip("\n")).strip("\n"))
+            ok, output = check_file(from_model=False)
+            emit("hammer", i=1, total=1, tactic=first.gaps[-1].solution, ok=ok, output="" if ok else output[-500:])
+            if ok:
+                return finish(True, 1, target_file.read_text(encoding="utf-8"))
+            write_file(placeholder)
+        else:
+            emit("hammer", i=1, total=1, tactic="automation", ok=False, output=first.goals[-500:])
+        body = "  sorry"
+        emit("llm_start")
+    else:
+        # Automation cannot run here (or our own search was asked for).
+        body, early = _hammer_prepass(
+            signature=signature, full_file=full_file, content=content,
+            skip_hammers=skip_hammers, body=body, target_file=target_file,
+            write_file=write_file, check_file=check_file, emit=emit,
+            stop_requested=stop_requested, finish=finish)
+        if early is not None:
+            return early
+    if automation.ready():
+        system_prompt = system_prompt.replace("\n- If diagnostics are shown", f"{SKETCH_RULE}\n- If diagnostics are shown", 1)
+
+    def spent(prompt: int, completion: int, total: int, usd: float | None = None) -> float:
+        """Add up what a request used; returns what it cost."""
+        nonlocal total_prompt, total_completion, total_tokens, cost
+        if usd is None:
+            usd = client.estimate_cost(prompt, completion, model_name=active_model)
+        total_prompt += prompt
+        total_completion += completion
+        total_tokens += total
+        cost += usd
+        return usd
+
+    if max_steps < 1:
+        return finish(False, 0, "")          # automation only
 
     # ---- Lemma planning: prove helper lemmas first, prepend proven ones.
     lemma_bank = _run_lemma_plan(
         signature=signature, active_model=active_model, problem_id=problem_id,
         plan_enabled=plan_enabled, resume_from=resume_from, full_file=full_file,
-        emit=emit)
+        emit=emit, spent=spent)
+    if lemma_bank:
+        # Rewrite target_file so step 1 compiles and queries LSP with the
+        # proven helper lemmas already in place.
+        write_file(content)
 
     # ---- Lemma retrieval: keyword hints from the local Mathlib index.
     retrieval_hints = _build_retrieval_hints(signature=signature, emit=emit, retriever=retriever)
 
     base_max_steps = max_steps
     extensions = 0
-    prev_progress = (10**9, 10**9)  # (ndiag, ngoals) of the previous step
-    tried_bodies: set[str] = set()  # exact proof bodies already submitted
+    prev_progress = WORST    # distance of the previous step
+    checked: str | None = None              # what Lean saw last
+    tried_bodies: set[str] = {"  sorry"}  # exact proof bodies already submitted
+    stalled = 0      # attempts in a row without progress
     step = 0
     try:
         while step < max_steps:
             step += 1
             if stop_requested():
-                return finish(False, step - 1, "", client.estimate_cost(total_prompt, total_completion), stopped=True)
-            ok, output = check_file()
+                return finish(False, step - 1, "", stopped=True)
+            if content != checked:                # after a failed request there is nothing new
+                ok, output = check_file()
+                checked = content
             diags = runner.parse_diagnostics(output)
             ndiag = len(diags)
             if ok:
                 emit("build", step=step, ok=True, diagnostics=0, summary="all goals solved")
-                return finish(True, step, target_file.read_text(),
-                              client.estimate_cost(total_prompt, total_completion))
+                return finish(True, step, target_file.read_text(encoding="utf-8"))
+            if problem := _setup_problem(output, lean_dir):
+                # Asking the model again would only cost money.
+                return finish(False, step, "", error=problem)
 
             report = runner.error_report(lean_dir, output)
             emit("build", step=step, ok=False, diagnostics=ndiag,
-                 summary=(diags[0].message if diags else "sorry / not proved"),
+                 summary=(diags[0].message if diags else _sketch_summary(sketch) or "sorry / not proved"),
                  report=report[:4000])
             goals = get_goals()
             ngoals = goals.count("⊢") if goals else 0
             if goals:
                 emit("goals", step=step, goals=goals)
+            progress = _distance(diags, goals or "", sketch)
+            if content != placeholder and (best is None or progress < best[0]):
+                best = (progress, content, goals or "")
 
             # ---- Adaptive budget: if we just ran out of steps while making real
             # progress, extend the budget (bounded: ≤2 extensions, ≤4× original).
             # Placed BEFORE the LLM call (not at the loop bottom) so the extension
             # still happens when this step's LLM call fails and `continue`s — a
             # bottom placement is skipped on that path and prematurely exits.
-            progress = (ndiag, ngoals)
             improving = progress < prev_progress
             prev_progress = progress
+            stalled = 0 if improving else stalled + 1
             if (
                 adaptive_steps
                 and step == max_steps
@@ -700,12 +954,32 @@ def prove(
 
             lemma_hints = ""
             if lemma_bank:
-                names = [ln.split("(")[0].split()[1] for ln in lemma_bank.strip().splitlines()
-                         if ln.startswith(("theorem ", "lemma "))]
-                lemma_hints = (
-                    "Helper lemmas already proven in this file (use them via "
-                    f"rw/exact/simpa): {', '.join(names)}\n\n"
-                )
+                names = [
+                    m.group(1)
+                    for ln in lemma_bank.strip().splitlines()
+                    if (m := re.match(r"^(?:theorem|lemma)\s+([A-Za-z0-9_'.]+)", ln.strip()))
+                ]
+                if names:
+                    lemma_hints = (
+                        "Helper lemmas already proven in this file (use them via "
+                        f"rw/exact/simpa): {', '.join(names)}\n\n"
+                    )
+
+            if stalled >= STALLED_STEPS:
+                stalled = 0
+                extract_note = "\n\n".join(filter(None, [extract_note, REPLAN]))
+                emit("replan", step=step)
+            if first is not None and first.gaps and content == placeholder:
+                gap = first.gaps[-1]
+                if gap.lemmas:
+                    lemma_hints += "Lemmas that may help:\n" + "\n".join(x[:300] for x in gap.lemmas) + "\n\n"
+                if gap.sketch:
+                    lemma_hints += f"{so_far(gap)}\n\n"
+            if sketch is not None and sketch.corrections:
+                lemma_hints += f"{sketch.corrections}\n\n"
+            if sketch is not None and sketch.gaps and not sketch.errors:
+                extract_note = "\n\n".join(filter(None, [
+                    f"The proof as it stands, with the closed steps filled in:\n```lean\n{content}\n```", extract_note]))
 
             write_what = (
                 "Write ONLY the tactic proof body."
@@ -718,12 +992,22 @@ def prove(
                 + lemma_hints
                 + retrieval_hints
                 + f"Compiler diagnostics:\n{report}\n\n"
-                + (f"Open goals at the end of your last proof attempt:\n{goals}\n\n" if goals else "")
+                + (f"Open goals at the end of your last proof attempt:\n{goals}\n\n"
+                   if goals and not (sketch and sketch.gaps) else "")     # the steps show theirs
                 + (extract_note + "\n\n" if extract_note else "")
                 + write_what
             )
             extract_note = ""  # consumed
             history.append({"role": "user", "content": user_msg})
+            # A small context window can overflow long before the turn count says so.
+            limit = auto_compaction_threshold_for_context_window(client.context_window_tokens(active_model))
+            before = len(history)
+            for keep in (6, 3, 1):
+                if not limit or estimate_context_tokens(system_prompt, history) < limit:
+                    break
+                history, _ = compact_history(history, keep_turns=keep, compact_at_turns=keep)
+            if len(history) < before:
+                emit("compaction", dropped=before - len(history))
             emit("llm_request", step=step)
             resp = client.chat(system_prompt, history, temperature=temperature, model_name=active_model)
             if resp.content.startswith("[LLM error"):
@@ -731,13 +1015,15 @@ def prove(
                 diag.log_llm_error(
                     context=diag_context, phase=f"step-{step}", error=resp.content
                 )
+                if is_final_error(resp.content):
+                    return finish(False, step, "", error=resp.content.strip("[]").removeprefix("LLM error: "))
                 history.append({"role": "assistant", "content": "(no response)"})
                 continue
             rejected_dup = False
             if full_file:
                 new_content = _extract_full_file(resp.content, signature)
                 if new_content is None:
-                    name = re.search(r"theorem\s+([A-Za-z0-9_'.]+)", signature).group(1)
+                    name = _target_name(signature) or "<target>"
                     extract_note = (
                         "Your reply was not accepted: it must contain a single "
                         f"```lean block that declares `theorem {name}` with the "
@@ -773,19 +1059,23 @@ def prove(
                         tried_bodies.add(new_body)
                         body = new_body
                         write_file(signature + "\n" + body)
+                else:
+                    extract_note = (
+                        "Your reply contained no tactic proof. Reply with only "
+                        "the tactics that go after `:= by`, in one ```lean block."
+                    )
                 # Always keep the turn, even when extraction failed: dropping
                 # it would put two user messages back-to-back in the history
                 # (strict backends reject that) and break compaction pairing.
                 history.append({"role": "assistant", "content": resp.content})
-            total_prompt += resp.prompt_tokens
-            total_completion += resp.completion_tokens
-            total_tokens += resp.total_tokens
+            paid = spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, getattr(resp, "cost_usd", None))
             payload_body = "" if rejected_dup else (new_content if full_file else new_body)
             emit("llm_response", step=step,
                  accepted=bool(payload_body),
                  prompt_tokens=resp.prompt_tokens,
                  completion_tokens=resp.completion_tokens,
                  tokens=resp.total_tokens,
+                 cost_usd=paid,
                  body=payload_body)
             # Compaction beats truncation: fold old dead-end turns into a
             # summary so the model stops re-trying them (tau's memory model).
@@ -794,20 +1084,36 @@ def prove(
             # tau parity: if the estimated context crosses the auto-compaction
             # threshold (70% of the model's context window) without the turn
             # count having triggered yet, compact eagerly.
-            threshold = auto_compaction_threshold_for_context_window(client.context_window_tokens())
+            threshold = auto_compaction_threshold_for_context_window(client.context_window_tokens(active_model))
             if summary is None and threshold and estimate_context_tokens(system_prompt, history) >= threshold:
                 history, summary = compact_history(history, keep_turns=8, compact_at_turns=14)
             if summary:
                 emit("compaction", dropped=n_msgs - len(history))
 
+        # The last reply was written to disk but not compiled yet.
+        if max_steps > 0 and content != checked and not stop_requested():
+            ok, output = check_file()
+            diags = runner.parse_diagnostics(output)
+            emit("build", step=max_steps, ok=ok, diagnostics=0 if ok else len(diags),
+                 summary="all goals solved" if ok else (diags[0].message if diags else "sorry / not proved"))
+            if ok:
+                return finish(True, max_steps, target_file.read_text(encoding="utf-8"))
+            goals = get_goals() or ""
+            if best is None or _distance(diags, goals, sketch) < best[0]:
+                best = (_distance(diags, goals, sketch), content, goals)
+
+        # Keep finish() inside try so the "result" event is written before
+        # finally closes the session file handle.
+        return finish(False, max_steps, "")
+
     finally:
+        if file_lock:
+            file_lock.close()
         # Release the lean --server subprocess and the session JSONL
         # handle even if an unexpected exception escapes the loop.
         if lsp_client:
             lsp_client.close()
         session.close()
-
-    return finish(False, max_steps, "", client.estimate_cost(total_prompt, total_completion))
 
 
 def prove_best_of(
@@ -828,6 +1134,8 @@ def prove_best_of(
     lemma_plan: bool | None = None,
     full_file: bool = False,
     adaptive_steps: bool = False,
+    early_stop: bool = True,
+    notes: str = "",
 ) -> Result:
     """Best-of-N search: run up to N independent repair trajectories.
 
@@ -857,6 +1165,8 @@ def prove_best_of(
         lemma_plan=lemma_plan,
         full_file=full_file,
         adaptive_steps=adaptive_steps,
+        early_stop=early_stop,
+        notes=notes,
     )
 
 
@@ -880,10 +1190,14 @@ def _best_of_attempts(
     lemma_plan: bool | None = None,
     full_file: bool = False,
     adaptive_steps: bool = False,
+    early_stop: bool = True,
+    notes: str = "",
 ) -> Result:
     """Shared best-of-N driver; ``prove_fn`` is injected so the loop.py facade
     can route through its own (monkeypatchable) ``prove`` without duplicating
     this temperature-ramp body."""
+    from dataclasses import replace
+
     n = max(1, n_attempts)
     results: list[Result] = []
     for i in range(1, n + 1):
@@ -908,13 +1222,34 @@ def _best_of_attempts(
             lemma_plan=lemma_plan,
             full_file=full_file,
             adaptive_steps=adaptive_steps,
+            **({"notes": notes} if notes else {}),
         )
         results.append(r)
-        if r.proved:
+        if (early_stop and r.proved) or r.refutation or r.error:
             break
 
-    best = next((r for r in results if r.proved), None) or max(
+    if not results:
+        return Result(
+            statement=statement,
+            proved=False,
+            steps=0,
+            seconds=0.0,
+            stopped=True,
+            attempts=[],
+        )
+
+    best = next((r for r in results if r.proved or r.refutation or r.error), None) or max(
         results, key=lambda r: r.steps
     )
+    if len(results) > 1:
+        return replace(
+            best,
+            seconds=sum(r.seconds for r in results),
+            total_prompt_tokens=sum(r.total_prompt_tokens for r in results),
+            total_completion_tokens=sum(r.total_completion_tokens for r in results),
+            total_tokens=sum(r.total_tokens for r in results),
+            estimated_cost_usd=sum(r.estimated_cost_usd for r in results),
+            attempts=results,
+        )
     best.attempts = results
     return best

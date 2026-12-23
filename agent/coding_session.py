@@ -17,16 +17,27 @@ theorem proving (``agent/prover_loop.py``); this facade is additive.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import contextlib
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .context_window import ContextUsageEstimate, estimate_context_usage
+from .context_window import (
+    ContextUsageEstimate,
+    auto_compaction_threshold_for_context_window,
+    estimate_context_usage,
+)
+from .folding import Room
 from .harness import AgentHarness, AgentHarnessConfig
-from .provider import ModelProvider
-from .provider_config import ProviderConfig, provider_config_from_name
+from .llm import context_window_tokens
+from .messages import AgentMessage
+from .models import provider_for_model
+from .project_trust import project_inputs_trusted
+from .provider import INVALID_ARGUMENTS, ModelProvider
+from .provider_config import effective_provider_configs, provider_config_from_name
+from .providers import make_provider
 from .resources import TauResourcePaths, discover_resources
 
 
@@ -41,14 +52,16 @@ class CodingSessionConfig:
     resource_paths: TauResourcePaths | None = None
     tool_definitions: list[dict] | None = None
     max_turns: int | None = None
-    trust_override: str | None = None
+    trust_override: str | None = None  # "approve" | "decline"; None = saved decision
     extension_paths: tuple[Path, ...] = ()
     custom_prompt: str | None = None
     thinking_level: str = "off"
     before_tool_call: Callable | None = None
+    messages: Sequence[AgentMessage] = ()  # of a conversation that goes on
 
     resolved_tools: list[dict] | None = None
     context_files: list[dict[str, str]] | None = None
+    project_trusted: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,29 +90,35 @@ class CodingSession:
             config.session_id = uuid4().hex
 
         # 1. provider resolution (persisted configs > built-in defaults)
-        provider_config = provider_config_from_name(config.provider_name)
-        provider = config.provider or _provider_from_config(provider_config)
+        provider = config.provider or _resolve_provider(config.provider_name, config.model)
 
-        # 2. resource discovery (skills/templates/context) — lean additions
+        # 2. resource discovery (skills/templates/context) — lean additions.
+        # An untrusted project contributes nothing to the prompt.
+        config.project_trusted = (
+            config.trust_override == "approve" if config.trust_override
+            else project_inputs_trusted(config.cwd))
         resources = config.resource_paths or discover_resources(config.cwd)
         config.resource_paths = resources
         from .context import discover_project_context_with_diagnostics
         from .skills import load_skills_with_diagnostics
 
-        context_files, _ = discover_project_context_with_diagnostics(config.cwd)
-        config.context_files = context_files
+        context_files: list[dict[str, str]] = []
         skill_dirs: list[Path] = [d for d in resources.skills_dirs if d.exists()]
+        if config.project_trusted:
+            context_files, _ = discover_project_context_with_diagnostics(config.cwd)
+        else:
+            skill_dirs = [d for d in skill_dirs if not d.is_relative_to(config.cwd / ".prover")]
+        config.context_files = context_files
         skills, _ = load_skills_with_diagnostics(tuple(skill_dirs))
 
         # 3. tool composition (tau create_coding_tools + lean prover tools)
         from .coding_tools import create_coding_tools
+        from .tools import lean_tools
 
         coding_tools = config.tool_definitions or create_coding_tools(config.cwd)
-        lean_dir = config.cwd / "lean"
-        lean_tools = _lean_tools(lean_dir) if lean_dir.exists() else []
         config.resolved_tools = coding_tools + [
             {"name": t.name, "description": t.description, "parameters": t.parameters, "execute": t.execute}
-            for t in lean_tools
+            for t in lean_tools(config.cwd)
         ]
 
         # 4. system prompt build (custom > builtin)
@@ -122,9 +141,11 @@ class CodingSession:
                 tools=_harness_tools(config.resolved_tools),
                 max_turns=config.max_turns,
                 session_id=config.session_id,
-                before_tool_call=config.before_tool_call or _acl_hook(),
+                before_tool_call=config.before_tool_call or _acl_hook(config.cwd),
                 after_tool_call=_after_tool_call,
-            )
+                room=_room_for(config.model),
+            ),
+            messages=config.messages,
         )
         return cls(config, harness)
 
@@ -133,12 +154,16 @@ class CodingSession:
         return self._model_choice
 
     def set_model(self, model: str, provider: str = "") -> None:
+        """Switch model, and provider if given. Raises ValueError for an unknown one."""
+        name = provider or self.config.provider_name
+        if provider or self.config.provider is None:
+            self.harness.config.provider = _resolve_provider(name, model)
         self._model_choice = ModelChoice(model=model, provider=provider)
-        self.harness._config.model = model
+        self.harness.config.model = model
+        self.harness.config.room = _room_for(model)
         # Keep the session config in sync so the two never diverge.
         self.config.model = model
-        if provider:
-            self.config.provider_name = provider
+        self.config.provider_name = name
 
     def set_thinking_level(self, level: str) -> None:
         from .thinking import set_thinking_level as _set_global
@@ -166,8 +191,10 @@ class CodingSession:
         return entries
 
     async def prompt(self, text: str):
-        async for event in self.harness.prompt(text):
-            yield event
+        # Closed at once when the caller stops listening, so that the next prompt can start.
+        async with contextlib.aclosing(self.harness.prompt(text)) as events:
+            async for event in events:
+                yield event
 
     def __getattr__(self, name: str) -> Any:
         # Delegate unknown attribute access to the harness (tau facade parity).
@@ -181,55 +208,33 @@ async def _after_tool_call(call, result, is_error):
     return result, is_error
 
 
-def _acl_hook():
+def _acl_hook(cwd: Path):
     """Resolve the coding loop's per-tool ACL gate (default before_tool_call)."""
+    from .permissions import acl_before_tool_call
 
-def _provider_from_config(config: ProviderConfig | None):
-    """Instantiate a real per-backend provider adapter for the config's kind.
+    return acl_before_tool_call(cwd=cwd)
 
-    ``ProviderConfig.kind`` selects the native adapter (openai_compatible →
-    OpenAI SDK; anthropic → native Messages API; openai_codex → OpenAI SDK
-    against the Codex endpoint).  Compat flags/headers are forwarded so
-    per-backend feature translation is live, not dead config.
-    """
+
+def _room_for(model: str) -> Room:
+    return Room(auto_compaction_threshold_for_context_window(context_window_tokens(model)))
+
+
+def _resolve_provider(name: str, model: str):
+    """The provider called ``name``, or the one ``prove`` would use for ``model``."""
+    if not name:
+        return make_provider(provider_for_model(model))
+    config = provider_config_from_name(name)
     if config is None:
-        from .providers.openai_compatible import OpenAICompatibleProvider
-
-        return OpenAICompatibleProvider()
-    if config.kind == "anthropic":
-        from .providers.anthropic import AnthropicProvider
-
-        return AnthropicProvider(
-            base_url=config.base_url or None,
-            api_key=config.effective_api_key,
-            headers=config.headers,
-            provider_name=config.name,
-        )
-    from .providers.openai_compatible import OpenAICompatibleProvider
-
-    base_url = config.base_url or None
-    if config.kind == "openai_codex" and not base_url:
-        base_url = "https://api.openai.com/v1"
-    return OpenAICompatibleProvider(
-        base_url=base_url,
-        api_key=config.effective_api_key,
-        compat=config.compat,
-        headers=config.headers,
-        provider_name=config.name,
-    )
-
-
-def _lean_tools(lean_dir: Path) -> list:
-    from .tools import default_tools
-
-    return default_tools(lean_dir)
+        known = ", ".join(p.name for p in effective_provider_configs())
+        raise ValueError(f"unknown provider {name!r} (known: {known})")
+    return make_provider(config)
 
 
 class _HarnessTool:
     """Tool adapter matching run_agent_loop's contract.
 
-    Wraps the legacy dict-first executors (async coding-tool dicts and sync
-    lean AgentTool callbacks) into Tau's async ``execute(call_id, arguments,
+    Wraps functions from a dict of arguments to a dict into Tau's async
+    ``execute(call_id, arguments,
     signal, on_update)`` shape returning a result object whose ``.content``
     is a ``[TextContent]`` list and which carries ``details`` +
     ``added_tool_names`` for ``ToolResultMessage``.
@@ -243,21 +248,37 @@ class _HarnessTool:
         self._is_async = asyncio.iscoroutinefunction(fn)
 
     async def execute(self, call_id: str, arguments: dict, signal, on_update=None):
-        from .messages import TextContent
+        import json
+
+        from .messages import ImageContent, TextContent
         from .tools import ToolResult
 
+        if INVALID_ARGUMENTS in arguments:
+            text = ("The tool did not run: its arguments were not a complete JSON object. "
+                    "They may have been cut off by the output limit; send them again, "
+                    "long content in smaller parts.")
+            return ToolResult(content=[TextContent(text=text)], details={}, is_error=True)  # type: ignore[arg-type]
         if self._is_async:
             result = await self._fn(arguments)
         else:
             result = await asyncio.to_thread(self._fn, arguments)
         if isinstance(result, dict):
-            content = result.get("content", result.get("output", ""))
-            content = str(content) if content is not None else ""
+            blocks: list = []
+            if "content" in result or "output" in result:
+                raw_text = result.get("content", result.get("output", ""))
+                text = str(raw_text) if raw_text is not None else ""
+            else:
+                payload = {k: v for k, v in result.items() if k not in ("is_error", "image")}
+                text = json.dumps(payload, ensure_ascii=False, default=str) if payload else ""
+            if text or "image" not in result:
+                blocks.append(TextContent(text=text))
+            img = result.get("image")
+            if isinstance(img, dict) and img.get("data") and img.get("mime"):
+                blocks.append(ImageContent(data=str(img["data"]), mime_type=str(img["mime"])))
             details = {k: v for k, v in result.items() if k not in ("content", "output", "is_error")}
             is_error = bool(result.get("is_error", False))
-        else:
-            content, details, is_error = str(result), {}, False
-        return ToolResult(content=[TextContent(text=content)], details=details, is_error=is_error)  # type: ignore[arg-type]
+            return ToolResult(content=blocks, details=details, is_error=is_error)  # type: ignore[arg-type]
+        return ToolResult(content=[TextContent(text=str(result))], details={}, is_error=False)  # type: ignore[arg-type]
 
 
 def _harness_tools(definitions: list[dict] | None) -> list:

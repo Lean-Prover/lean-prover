@@ -6,11 +6,13 @@ import os
 import re
 import signal
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 DIAG_RE = re.compile(
-    r"^(?P<file>[^:\s]+\.lean):(?P<line>\d+):(?P<col>\d+):\s*(?P<sev>\w+):\s*(?P<msg>.*)$"
+    r"^(?P<file>.+?\.lean):(?P<line>\d+):(?P<col>\d+):\s*(?P<sev>\w+)(?:\([\w.]+\))?:\s*(?P<msg>.*)$"
 )
 
 # Lean quotes the marker differently across versions ('sorry' vs `sorry`).
@@ -20,6 +22,38 @@ SORRY_WARNING_RE = re.compile(r"declaration uses [`']sorry[`']")
 def has_sorry_warning(output: str) -> bool:
     """True when the output reports an unproven `sorry` declaration."""
     return bool(SORRY_WARNING_RE.search(output))
+
+
+_CODE_TOKEN_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|--[^\n]*|/-''')
+_BLOCK_COMMENT_RE = re.compile(r"/-|-/")
+
+
+def mask_comments(text: str) -> str:
+    """`text` with every comment blanked out: same length, same lines."""
+    out, i, depth, opened = list(text), 0, 0, 0
+
+    def blank(start: int, stop: int) -> None:
+        out[start:stop] = [c if c == "\n" else " " for c in text[start:stop]]
+
+    while m := (_BLOCK_COMMENT_RE if depth else _CODE_TOKEN_RE).search(text, i):
+        i = m.end()
+        if m[0] == "/-":
+            opened = opened if depth else m.start()
+            depth += 1
+        elif m[0] == "-/":
+            depth -= 1
+            if not depth:
+                blank(opened, i)
+        elif m[0].startswith("--"):
+            blank(m.start(), i)
+    if depth:
+        blank(opened, len(text))
+    return "".join(out)
+
+
+def has_gap(text: str) -> bool:
+    """Is there a `sorry` in the code itself?"""
+    return re.search(r"(?<![\w.])sorry(?![\w'.])", mask_comments(text)) is not None
 
 
 def split_signature(statement: str) -> str:
@@ -36,7 +70,7 @@ def split_signature(statement: str) -> str:
         last_end = m.end()
     if last_end is not None:
         return s[:last_end]
-    return s + " := by"
+    return re.sub(r"\s*:=\s*sorry\s*$", "", s) + " := by"
 
 
 # ---- sandboxing (leanprover/comparator + lean-workbench pattern) ----
@@ -73,15 +107,24 @@ def sandbox_cmd(cmd: list[str], cwd: Path, mode: str | None = None) -> list[str]
         if not shutil.which("bwrap"):
             _warn_once("bwrap")
             return cmd
+        tmp_dir = cwd / "tmp"
+        if cwd.is_dir():
+            lake_dir.mkdir(exist_ok=True)
+            tmp_dir.mkdir(exist_ok=True)
+        binds = [
+            "--bind", str(lake_dir), str(lake_dir),
+            "--bind", str(tmp_dir), str(tmp_dir),
+        ]
         return [
             "bwrap",
+            # Later mounts win: the root goes first or it hides /dev and /proc.
+            "--ro-bind", "/", "/",
             "--dev", "/dev",
             "--proc", "/proc",
-            "--ro-bind", "/", "/",
-            # writes: build artifacts + our tmp probe files only
-            "--bind", str(lake_dir), str(lake_dir),
-            "--bind", str(cwd / "tmp"), str(cwd / "tmp"),
             "--tmpfs", "/tmp",
+            "--ro-bind", str(cwd), str(cwd),
+            # writes: build artifacts + our tmp probe files only
+            *binds,
             "--unshare-net",
             "--die-with-parent",
             *cmd,
@@ -118,19 +161,53 @@ class Diagnostic:
     col: int
     severity: str
     message: str
+    detail: str = ""  # the lines below it: types, goal state
 
 
-def _run_group(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str]:
+_patience = 3.0
+
+
+def busy() -> float:
+    """How much longer work may take while other programs use the processor.
+
+    Limits in seconds are meant for the work itself. Without this, what can be
+    proved would depend on what else the machine is doing. Somebody is usually
+    waiting, so it is 3 at most; see :func:`patient`."""
+    try:
+        return min(_patience, max(1.0, os.getloadavg()[0] / (os.cpu_count() or 1)))
+    except (OSError, AttributeError):       # not on this system
+        return 1.0
+
+
+@contextmanager
+def patient(limit: float = 12.0) -> Iterator[None]:
+    """For benchmarks: nobody waits for one proof, and the score must not depend on the load."""
+    global _patience
+    before, _patience = _patience, limit
+    try:
+        yield
+    finally:
+        _patience = before
+
+
+def run_group(cmd: list[str], cwd: Path, timeout: float, env: dict[str, str] | None = None,
+              sandbox: str | None = None) -> tuple[int, str, str]:
     """Run cmd in a new process group; on timeout KILL the whole group.
 
     subprocess.run(timeout=...) only kills the direct child — grandchildren
     (lake spawns lean) keep stdout open, so its internal drain hangs forever.
-    Running in its own session and using killpg() avoids that.
+    Running in its own session and using killpg() avoids that. The timeout
+    grows while the machine is busy.
+    Returns (exit code, stdout, stderr); the code is -1 when cmd never
+    started or ran out of time.
     """
+    timeout *= busy()
     try:
         proc = subprocess.Popen(
-            sandbox_cmd(cmd, cwd),
+            sandbox_cmd(cmd, cwd, sandbox),
             cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
@@ -138,17 +215,42 @@ def _run_group(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str]:
     except OSError as exc:
         # Missing `lake`/sandbox wrapper (or the sandbox refused to launch):
         # degrade to a failure result instead of killing the whole run.
-        return -1, f"(failed to launch: {exc})"
+        return -1, "", f"(failed to launch: {exc})"
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, (stdout or b"").decode(errors="replace") + (stderr or b"").decode(errors="replace")
+        return (proc.returncode, (stdout or b"").decode(errors="replace"),
+                (stderr or b"").decode(errors="replace"))
     except subprocess.TimeoutExpired:
+        kill_group(proc)
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except OSError:
+            proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            proc.wait()
+        return -1, "", f"(process group killed: timeout after {timeout:.0f}s)"
+    except BaseException:
+        # Ctrl-C reaches only our own group, so Lean would keep running.
+        kill_group(proc)
+        raise
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    try:
+        pgid = os.getpgid(proc.pid)
+        if pgid > 0 and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+        else:
             proc.kill()
-        proc.wait()
-        return -1, f"(process group killed: timeout after {timeout}s)"
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_group(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str]:
+    """Like run_group, with both output streams joined."""
+    code, stdout, stderr = run_group(cmd, cwd, timeout)
+    return code, stdout + stderr
 
 
 def build(lean_dir: Path, timeout: int = 120) -> tuple[bool, str]:
@@ -199,6 +301,8 @@ def parse_diagnostics(output: str) -> list[Diagnostic]:
                     message=m.group("msg").strip(),
                 )
             )
+        elif diags and len(diags[-1].detail) < 1500:
+            diags[-1].detail += line.rstrip() + "\n"
     return diags
 
 
@@ -229,13 +333,19 @@ def error_report(lean_dir: Path, output: str, max_diags: int = 8, context: int =
     lines_out = []
     for d in diags[:max_diags]:
         lines_out.append(f"{d.file}:{d.line}:{d.col}: {d.severity}: {d.message}")
+        if d.detail.strip():
+            lines_out.append(d.detail.rstrip())
         src = lean_dir / d.file
         if src.exists():
-            src_lines = src.read_text().splitlines()
-            lo = max(0, d.line - 1 - context)
-            hi = min(len(src_lines), d.line + context)
-            for i in range(lo, hi):
-                marker = ">" if i == d.line - 1 else " "
-                lines_out.append(f"{marker} {i + 1:4d} | {src_lines[i]}")
+            try:
+                src_lines = src.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                src_lines = []
+            if src_lines:
+                lo = max(0, d.line - 1 - context)
+                hi = min(len(src_lines), d.line + context)
+                for i in range(lo, hi):
+                    marker = ">" if i == d.line - 1 else " "
+                    lines_out.append(f"{marker} {i + 1:4d} | {src_lines[i]}")
         lines_out.append("")
     return "\n".join(lines_out)

@@ -1,143 +1,62 @@
-/* Modal-screen styles for the TUI, loaded via each screen's CSS_PATH.
-   Kept separate from app.tcss (the app chrome) so screens own their layout. */
+/* Dialogs. Every ModalScreen builds its box with screens.dialog():
 
-/* ---- LeaderboardScreen ---- */
-LeaderboardScreen { align: center middle; }
-#board-title { height: 1; background: $panel; padding: 0 1; }
-#board-table {
-    width: 90; height: 80%;
-    background: $panel; border: round $primary; padding: 0 1;
+     .dialog            centered, never wider or taller than the terminal
+       .dialog-title    docked to the top
+       (content)        scrolls when it is taller than the space left
+       .dialog-foot     docked to the bottom: hint line, then buttons
+
+   A dialog is as tall as its content. -small is for one question, -tall for
+   lists and editors that should use the space there is, -full for the screen. */
+
+ModalScreen { align: center middle; background: $background 70%; }
+
+.dialog {
+    width: 90%; max-width: 96;
+    height: auto; max-height: 90%;
+    padding: 0 2;
+    background: $surface; border: round $primary;
 }
+.dialog.-small { max-width: 68; }
+.dialog.-tall { height: 90%; max-height: 40; }
 
-/* ---- ProofDiffScreen ---- */
-ProofDiffScreen { width: 100%; height: 100%; }
-#diff-title { height: 1; background: $panel; padding: 0 1; }
-#diff-body { height: 1fr; padding: 0 1; }
-
-/* ---- MessageScreen ---- */
-MessageScreen { align: center middle; }
-#command-output {
-    width: 76; max-width: 90; height: auto; max-height: 70%;
-    background: $panel; border: round $primary; padding: 1 2;
+.dialog-title { dock: top; height: auto; padding-bottom: 1; }
+.dialog-foot { dock: bottom; height: auto; padding-top: 1; }
+.dialog-hint { height: auto; color: $text-muted; }
+.dialog-buttons { height: 1; align-horizontal: right; }
+.dialog-buttons Button {
+    min-width: 10; margin-left: 2;
+    background: $foreground 12%; color: $foreground; text-style: none;
 }
-#command-output-body { height: auto; }
-#command-output-buttons { dock: bottom; height: auto; align-horizontal: right; margin-top: 1; }
-#command-output-buttons Button { margin-left: 2; }
+.dialog-buttons Button.-primary { background: $primary 35%; }
+.dialog-buttons Button.-error { background: $error 35%; }
+.dialog-buttons Button:hover { background: $primary 50%; }
+.dialog-buttons Button:focus { background: $primary; color: $background; text-style: bold; }
+.dialog-buttons Button.-error:focus { background: $error; }
 
-/* ---- ProveScreen ---- */
-ProveScreen { align: center middle; }
-#prove-box {
-    width: 90; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
+/* Content: natural height up to the space between title and foot ... */
+.dialog-body { height: auto; max-height: 100%; scrollbar-size-vertical: 1; }
+/* ... or all of that space. */
+.dialog.-tall > .dialog-body { height: 1fr; }
+.dialog OptionList, .dialog DataTable {
+    height: auto; padding: 0; border: none; background: transparent;
+    scrollbar-size: 1 1; text-wrap: nowrap; text-overflow: ellipsis;
 }
-#prove-input { height: 1fr; margin-bottom: 1; scrollbar-size: 1 1; }
-#prove-buttons { height: auto; dock: bottom; align-horizontal: right; }
-#prove-buttons Button { margin-left: 2; }
+.dialog.-tall OptionList, .dialog.-tall DataTable { height: 1fr; }
+.dialog OptionList:focus, .dialog DataTable:focus { border: none; }
 
-/* ---- WorkersScreen ---- */
-WorkersScreen { align: center middle; }
-#workers-box {
-    width: 60; height: 7;
-    background: $panel; border: round $primary; padding: 1 2;
+/* One setting per line: label, then control. */
+.field { height: auto; }
+.field > Static { width: 24; height: auto; color: $text-muted; }
+.field > Input, .field > Select { width: 1fr; }
+.field > Input, .field > Input:focus {
+    height: 1; padding: 0 1; border: none; background: $foreground 8%;
 }
+.field > Select > SelectCurrent { padding: 0 1; background: $foreground 8%; }
+.field > Input:focus, .field > Select:focus > SelectCurrent { background: $primary 28%; }
+#settings-scroll > Checkbox { width: 1fr; background: transparent; }
 
-/* ---- ReplayScreen ---- */
-ReplayScreen { width: 100%; height: 100%; }
-#replay-title { height: 1; background: $panel; padding: 0 1; }
-#replay-side { width: 1fr; }
-#replay-buttons { dock: bottom; height: auto; align-horizontal: right; margin-top: 1; }
-#replay-buttons Button { margin-left: 2; }
-
-/* ---- SessionRenameScreen ---- */
-SessionRenameScreen { align: center middle; }
-#rename-box {
-    width: 72; height: 7;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-
-/* ---- SessionsScreen ---- */
-SessionsScreen { align: center middle; }
-#sess-search { width: 90; height: 3; margin-bottom: 1; }
-#sess-count { width: 90; height: 1; }
-#sess-list {
-    width: 90; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-
-/* ---- TrustScreen ---- */
-TrustScreen { align: center middle; }
-#trust-box {
-    width: 92; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-
-/* ---- PromptsScreen ---- */
-PromptsScreen { align: center middle; }
-#prompts-search { width: 90; height: 3; margin-bottom: 1; }
-#prompts-list {
-    width: 90; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-
-/* ---- PromptEditScreen ---- */
-PromptEditScreen { align: center middle; }
-#prompt-edit-box {
-    width: 90; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-#prompt-edit-input { height: 1fr; margin-bottom: 1; scrollbar-size: 1 1; }
-#prompt-edit-buttons { dock: bottom; height: auto; align-horizontal: right; }
-#prompt-edit-buttons Button { margin-left: 2; }
-
-/* ---- PromptNewScreen ---- */
-PromptNewScreen { align: center middle; }
-#prompt-new-box {
-    width: 90; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-#new-name { height: 3; margin-bottom: 1; }
-#new-content { height: 1fr; margin-bottom: 1; scrollbar-size: 1 1; }
-#prompt-new-buttons { dock: bottom; height: auto; align-horizontal: right; }
-#prompt-new-buttons Button { margin-left: 2; }
-
-/* ---- ModelsScreen ---- */
-ModelsScreen { align: center middle; }
-#models-box {
-    width: 92; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-#models-title { height: 1; }
-#models-search { height: 3; margin-bottom: 1; }
-#models-list { height: 1fr; }
-
-/* ---- ModelFormScreen ---- */
-ModelFormScreen { align: center middle; }
-#model-form {
-    width: 76; height: auto;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-#model-form Input { margin-bottom: 1; }
-#model-form-buttons { dock: bottom; height: auto; align-horizontal: right; }
-#model-form-buttons Button { margin-left: 2; }
-
-/* ---- ConfirmScreen ---- */
-ConfirmScreen { align: center middle; }
-#confirm-box {
-    width: 72; height: auto;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-#confirm-body { margin-top: 1; }
-#confirm-buttons { dock: bottom; height: auto; align-horizontal: right; margin-top: 1; }
-#confirm-buttons Button { margin-left: 2; }
-
-/* ---- SettingsScreen ---- */
-SettingsScreen { align: center middle; }
-#settings-box {
-    width: 84; height: 80%;
-    background: $panel; border: round $primary; padding: 1 2;
-}
-#settings-title { height: 1; margin-bottom: 1; }
-.setting-label { height: 1; margin-top: 1; text-style: bold; }
-#settings-box Select, #settings-box Input { height: 3; }
-#settings-buttons { dock: bottom; height: auto; align-horizontal: right; margin-top: 1; }
-#settings-buttons Button { margin-left: 2; }
+/* ---- views that need the whole terminal: session replay, proof diff ---- */
+.dialog.-full { width: 100%; max-width: 100%; height: 100%; max-height: 100%; }
+.dialog.-full > .dialog-body { height: 1fr; }
+#replay-main > SelectableRichLog, #replay-side { width: 1fr; }
+#replay-side { border-left: solid $secondary; }

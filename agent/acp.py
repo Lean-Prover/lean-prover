@@ -7,38 +7,24 @@ every ACP agent MUST support — ``initialize``, ``session/new``,
 proves it and streams the result back as ``agent_message_chunk`` updates,
 then answers the prompt with a stop reason.
 
-Scope note: ``session/prompt`` runs ``prove`` synchronously, so a
-``session/cancel`` that arrives mid-proof is honored *after* the turn
-(stop reason ``cancelled``) rather than interrupting a running Lean/LLM
-call. True pre-emption would need the proof loop in a cancellable thread.
+Scope note: a ``session/cancel`` stops the proof between two Lean/LLM calls;
+the call that is running when it arrives is finished first. Requests are
+answered in order, so a second session waits for the first one's proof.
 """
 
 from __future__ import annotations
 
-import json
+import queue
 import sys
+import threading
 import uuid
 
-SERVER_INFO = {"name": "lean-prover", "version": "0.2.0"}
+from .mcp import _MALFORMED, _error, _read_message, _reply, _utf8_stdin
+from .mcp import _write_message as _write
+from .version import current_version
+
+SERVER_INFO = {"name": "lean-prover", "version": current_version()}
 PROTOCOL_VERSION = 1
-
-_MALFORMED = object()  # sentinel: line was readable but not valid JSON
-
-
-def _read_message(stdin) -> dict | None:
-    """Next request dict, None on EOF, or _MALFORMED on a bad line."""
-    line = stdin.readline()
-    if not line:
-        return None
-    try:
-        return json.loads(line)
-    except json.JSONDecodeError:
-        return _MALFORMED
-
-
-def _write(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
 
 
 def _notify(sid: str, update: dict) -> None:
@@ -54,21 +40,49 @@ def _agent_chunk(sid: str, mid: str, text: str) -> None:
 
 def _prompt_text(blocks) -> str:
     """Concatenate the text blocks of a prompt's ContentBlock[]."""
+    if not isinstance(blocks, list):
+        return ""
     parts = []
-    for b in blocks or []:
+    for b in blocks:
         if isinstance(b, dict) and b.get("type") == "text":
-            parts.append(b.get("text", ""))
+            parts.append(str(b.get("text", "")))
     return "\n".join(parts).strip()
 
 
+def _acl_denies(text: str) -> bool:
+    try:
+        from .permissions import PermissionStore
+
+        return PermissionStore().check("prove_theorem", {"statement": text}) == "deny"
+    except Exception:  # noqa: BLE001 — fail closed on ACL errors
+        return True
+
+
 def _handle_prompt(sid: str, text: str, state: dict) -> str:
-    """Prove `text` and stream the outcome; return the stop reason."""
+    """Prove `text` and stream the outcome; return the stop reason.
+
+    ``state["cancelled"]`` may be set by another thread at any time.
+    """
+    from . import settings
     from .loop import prove
 
+    if state.get("cancelled"):
+        return "cancelled"
     mid = str(uuid.uuid4())
+    if not text:
+        _agent_chunk(sid, mid, "error: empty prompt")
+        return "end_turn"
+    if _acl_denies(text):
+        _agent_chunk(sid, mid, "error: permission denied for prove_theorem")
+        return "end_turn"
     _agent_chunk(sid, mid, f"Proving: {text}")
     try:
-        r = prove(text, max_steps=20, verbose=False)
+        max_steps = int(settings.get("max_steps"))
+    except (TypeError, ValueError):
+        max_steps = 20
+    try:
+        r = prove(text, max_steps=max_steps, verbose=False, problem_id=sid,
+                  should_stop=lambda: bool(state.get("cancelled")))
     except Exception as e:  # noqa: BLE001 — report tool crashes to the client
         _agent_chunk(sid, mid, f"error: {e}")
         return "end_turn"
@@ -81,72 +95,98 @@ def _handle_prompt(sid: str, text: str, state: dict) -> str:
     return "end_turn"
 
 
+def _answer(msg, turn: dict, sessions: set[str]) -> dict | None:
+    """The response to one message, or None for a notification."""
+    if msg is _MALFORMED:
+        return _error(None, -32700, "parse error")
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "batches are not supported")
+    method = msg.get("method")
+    has_id = "id" in msg
+    rid = msg.get("id")
+    params = {} if msg.get("params") is None else msg["params"]
+    if not isinstance(params, dict):
+        return _error(rid, -32602, "params must be a JSON object") if has_id else None
+    sid = params.get("sessionId")
+
+    if method == "initialize":
+        result = {
+            "protocolVersion": PROTOCOL_VERSION,
+            "agentCapabilities": {
+                "sessionCapabilities": {"close": True},
+                "promptCapabilities": {
+                    "image": False, "audio": False, "embeddedContext": False},
+            },
+            "agentInfo": SERVER_INFO,
+            "authMethods": [],
+        }
+    elif method == "session/new":
+        sid = str(uuid.uuid4())
+        sessions.add(sid)
+        result = {"sessionId": sid}
+    elif method == "session/prompt":
+        if not isinstance(sid, str) or sid not in sessions:
+            return _error(rid, -32002, f"unknown session {sid}") if has_id else None
+        result = {"stopReason": _handle_prompt(sid, _prompt_text(params.get("prompt")), turn)}
+    elif method == "session/cancel":
+        return None  # notification; the reading thread has already acted on it
+    elif method == "session/close":
+        if isinstance(sid, str):
+            sessions.discard(sid)
+        result = {}
+    elif method == "ping":
+        result = {}
+    else:
+        return _error(rid, -32601, f"method not found: {method}") if rid is not None else None
+    return _reply(rid, result) if has_id else None
+
+
+def _answer_all(inbox: queue.SimpleQueue) -> None:
+    """Worker thread: answer the queued messages in order until it gets None."""
+    sessions: set[str] = set()
+    while (item := inbox.get()) is not None:
+        msg, turn = item
+        try:
+            response = _answer(msg, turn, sessions)
+        except Exception as e:  # noqa: BLE001 — one bad message must not end the session
+            response = _error(msg.get("id"), -32603, f"internal error: {e}")
+        if response is not None:
+            _write(response)
+
+
+def _turn_of(msg, turns: dict[str, dict]) -> dict:
+    """The state shared by a prompt and a later cancel of its session."""
+    params = msg.get("params") if isinstance(msg, dict) else None
+    sid = params.get("sessionId") if isinstance(params, dict) else None
+    if not isinstance(sid, str):
+        return {}
+    method = msg.get("method")
+    if method == "session/cancel" and sid in turns:
+        # Dropping the state keeps the cancel away from prompts sent after it.
+        turns.pop(sid)["cancelled"] = True
+    elif method == "session/close":
+        turns.pop(sid, None)
+    elif method == "session/prompt":
+        return turns.setdefault(sid, {"cancelled": False})
+    return {}
+
+
 def serve() -> int:
-    """Run the ACP stdio server until stdin closes."""
-    sessions: dict[str, dict] = {}
-    stdin = sys.stdin
-    while True:
-        msg = _read_message(stdin)
-        if msg is None:
-            return 0
-        if msg is _MALFORMED:
-            _write({"jsonrpc": "2.0", "id": None,
-                    "error": {"code": -32700, "message": "parse error"}})
-            continue
-        method = msg.get("method")
-        rid = msg.get("id")
-        params = msg.get("params") or {}
+    """Run the ACP stdio server until stdin closes.
 
-        if method == "initialize":
-            _write({"jsonrpc": "2.0", "id": rid, "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "agentCapabilities": {
-                    "sessionCapabilities": {"close": True},
-                    "promptCapabilities": {
-                        "image": False, "audio": False, "embeddedContext": False},
-                },
-                "agentInfo": SERVER_INFO,
-                "authMethods": [],
-            }})
-            continue
-
-        if method == "session/new":
-            sid = str(uuid.uuid4())
-            sessions[sid] = {"cancelled": False}
-            _write({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
-            continue
-
-        if method == "session/prompt":
-            sid = params.get("sessionId")
-            state = sessions.get(sid)
-            if state is None:
-                _write({"jsonrpc": "2.0", "id": rid,
-                        "error": {"code": -32002, "message": f"unknown session {sid}"}})
-                continue
-            state["cancelled"] = False
-            text = _prompt_text(params.get("prompt"))
-            stop = _handle_prompt(sid, text, state)
-            _write({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": stop}})
-            continue
-
-        if method == "session/cancel":
-            sid = params.get("sessionId")
-            if sid in sessions:
-                sessions[sid]["cancelled"] = True
-            continue  # notification — no response
-
-        if method == "session/close":
-            sessions.pop(params.get("sessionId"), None)
-            _write({"jsonrpc": "2.0", "id": rid, "result": {}})
-            continue
-
-        if method == "ping":
-            _write({"jsonrpc": "2.0", "id": rid, "result": {}})
-            continue
-
-        if rid is not None:
-            _write({"jsonrpc": "2.0", "id": rid,
-                    "error": {"code": -32601, "message": f"method not found: {method}"}})
+    A worker thread answers, so this one is free to read a ``session/cancel``
+    while a proof is running.
+    """
+    inbox: queue.SimpleQueue = queue.SimpleQueue()
+    worker = threading.Thread(target=_answer_all, args=(inbox,), daemon=True)
+    worker.start()
+    turns: dict[str, dict] = {}
+    stdin = _utf8_stdin()
+    while (msg := _read_message(stdin)) is not None:
+        inbox.put((msg, _turn_of(msg, turns)))
+    inbox.put(None)
+    worker.join()
+    return 0
 
 
 def main() -> None:

@@ -13,8 +13,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import time
 from pathlib import Path
+from typing import Self
 
 
 def _default_dir() -> Path:
@@ -32,10 +34,24 @@ def _sanitize(text: str, fallback: str = "proof") -> str:
     return slug or fallback
 
 
+def _lock_live(fh) -> bool:
+    """Mark/test a transcript as being written: False when another live run holds it."""
+    if os.name == "nt":
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
 class Session:
     """One JSONL file for one proof attempt."""
 
     def __init__(self, problem_id: str | None = None, enabled: bool = True) -> None:
+        self._enabled = bool(enabled)
         self._fh = None
         self.path: Path | None = None
         self.id = self._new_id(problem_id)
@@ -43,15 +59,27 @@ class Session:
     @staticmethod
     def _new_id(problem_id: str | None) -> str:
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        nonce = secrets.token_hex(3)
         suffix = _sanitize(problem_id or "")
-        return f"{stamp}-{suffix}" if suffix else stamp
+        return f"{stamp}-{nonce}-{suffix}" if suffix else f"{stamp}-{nonce}"
 
     def open(self) -> bool:
         """Prepare the session file. Returns False if recording is off."""
-        if os.environ.get("PROVER_NO_SESSIONS") == "1":
+        if not self._enabled or os.environ.get("PROVER_NO_SESSIONS") == "1":
             return False
+        if self._fh is not None:
+            self.close()
         d = sessions_dir()
         d.mkdir(parents=True, exist_ok=True)
+        for _ in range(8):
+            candidate = d / f"{self.id}.jsonl"
+            try:
+                self._fh = candidate.open("x", encoding="utf-8")
+                self.path = candidate
+                _lock_live(self._fh)
+                return True
+            except FileExistsError:
+                self.id = f"{self.id}-{secrets.token_hex(2)}"
         self.path = d / f"{self.id}.jsonl"
         self._fh = self.path.open("w", encoding="utf-8")
         return True
@@ -60,7 +88,11 @@ class Session:
         if self._fh is None:
             return
         try:
-            self._fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            line = json.dumps(rec, ensure_ascii=False, default=str)
+            # Escape Unicode line separators so splitlines()/JSONL readers
+            # never split a single record into broken fragments.
+            line = line.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\u0085", "\\u0085")
+            self._fh.write(line + "\n")
             self._fh.flush()
         except (OSError, TypeError):
             pass
@@ -78,18 +110,27 @@ class Session:
                 finally:
                     self._fh = None
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
 
 def read_session(path: Path) -> list[dict]:
-    """Read back all records from a session file."""
-    records = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+    """Read back all dict records from a session file."""
+    records: list[dict] = []
+    with path.open("r", encoding="utf-8", errors="replace", newline="\n") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                records.append(item)
     return records
 
 
@@ -97,4 +138,4 @@ def list_sessions() -> list[Path]:
     d = sessions_dir()
     if not d.exists():
         return []
-    return sorted(d.glob("*.jsonl"), reverse=True)
+    return sorted((p for p in d.glob("*.jsonl") if p.name != "index.jsonl" and not p.name.endswith(".export.jsonl")), reverse=True)

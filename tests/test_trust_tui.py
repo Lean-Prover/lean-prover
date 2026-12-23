@@ -53,8 +53,9 @@ def test_trust_modal_lists_all_choices_and_esc_cancels(tmp_path) -> None:
             await pilot.pause()
             options = screen.query_one("#trust-list", OptionList)
             assert [str(o.prompt) for o in options.options] == [
-                "trust-exact", "trust-parent", "trust-run",
-                "decline-exact", "decline-run",
+                "Trust this folder", "Trust its parent folder and everything in it",
+                "Trust it this time only",
+                "Never load its files", "Do not load them this time",
             ]
             screen.dismiss(None)
             await pilot.pause()

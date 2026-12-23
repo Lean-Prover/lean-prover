@@ -26,6 +26,12 @@ STATEMENT = "theorem prover_seed (n : ℕ) : n + 0 = n := by\n  sorry"
 def _real_lean_dir(monkeypatch):
     """These are true end-to-end tests: the real lake/Mathlib workspace must
     be used, so undo the conftest-wide PROVER_LEAN_DIR isolation."""
+    import shutil
+
+    lean_dir = Path(__file__).resolve().parent.parent / "lean"
+    built_support = lean_dir / ".lake" / "build" / "lib" / "lean" / "ProverSupport.olean"
+    if shutil.which("lake") is None or not built_support.exists():
+        pytest.skip("requires installed `lake` and built lean/.lake Mathlib workspace")
     monkeypatch.delenv("PROVER_LEAN_DIR", raising=False)
 
 

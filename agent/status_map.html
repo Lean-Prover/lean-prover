@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@TITLE@: what is proved</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#fff, #0b1020);
+  --card: light-dark(#f5f8ff, #111a31);
+  --ink: light-dark(#0f1a33, #eef3ff);
+  --soft: light-dark(#4a5876, #a9b7d6);
+  --edge: light-dark(#cfdaf2, #2a3a61);
+  --blue: light-dark(#2c5ce6, #83a8ff);
+  --tint: light-dark(#e6eeff, #1a2a57);
+  --red: light-dark(#c22b45, #ff8b9d);
+  --rose: light-dark(#fdeaee, #3a1826);
+  --mono: ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+header, footer, main > :not(.frame) { max-width: 1200px; margin-inline: auto; padding-inline: 24px; }
+header { padding-block: 40px 20px; }
+footer { padding-block: 40px; color: var(--soft); font-size: 14px; }
+h1 { margin: 0; font-size: 34px; letter-spacing: -.02em; }
+h1 em { color: var(--blue); font-style: normal; }
+h2 { margin: 40px auto 12px; font-size: 21px; }
+a { color: var(--blue); }
+button { font: inherit; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+[hidden] { display: none !important; }
+
+progress { width: 100%; height: 8px; margin: 18px 0 14px; appearance: none; border: 0; border-radius: 4px; overflow: hidden; background: var(--tint); }
+progress::-webkit-progress-bar { background: var(--tint); }
+progress::-webkit-progress-value { background: var(--blue); }
+progress::-moz-progress-bar { background: var(--blue); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0; padding: 0; list-style: none; color: var(--soft); }
+.legend b { color: var(--ink); }
+.legend i { display: inline-grid; place-items: center; width: 22px; height: 22px; margin-right: 7px; border: 1.5px solid var(--edge); border-radius: 6px; color: var(--ink); font: 700 12px/1 system-ui, sans-serif; }
+.legend .finished i { border-color: var(--blue); background: var(--tint); color: var(--blue); }
+.legend .gap i { border-color: var(--red); background: var(--rose); color: var(--red); }
+.legend .waits i { border: 1.5px dashed var(--soft); }
+
+.about { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-top: 18px; color: var(--soft); }
+.about p { min-height: 3em; margin: 0; }
+.about b { color: var(--ink); }
+.about button { flex: none; padding: 7px 14px; border: 1px solid var(--edge); border-radius: 8px; background: var(--page); color: var(--ink); font-size: 14px; }
+.about button:hover { border-color: var(--blue); }
+
+.frame { overflow: auto; max-height: 78vh; padding: 28px 24px; border-block: 1px solid var(--edge); background: var(--card); }
+.map { display: block; margin: 0 auto; font: 12px var(--mono); }
+.fit .map { width: 100%; height: auto; }
+.box { cursor: pointer; outline: 0; }
+.box text { fill: var(--ink); }
+.box .sign { fill: var(--soft); font: 700 13px system-ui, sans-serif; text-anchor: middle; }
+.box rect { fill: var(--page); stroke: var(--soft); stroke-width: 1.5; }
+.box.waits rect { stroke-dasharray: 5 4; }
+.box.finished rect { fill: var(--tint); stroke: var(--blue); }
+.box.finished .sign { fill: var(--blue); }
+.box.gap rect { fill: var(--rose); stroke: var(--red); }
+.box.gap .sign { fill: var(--red); }
+.box:hover rect, .box:focus-visible rect, .box.on rect { stroke-width: 3; }
+.line { fill: none; stroke: var(--edge); stroke-width: 1.5; }
+.line.gap, .line.waits { stroke: color-mix(in srgb, var(--red) 55%, var(--card)); }
+.some .box:not(.near), .some .line:not(.near) { opacity: .16; }
+.some .line.near { stroke-width: 2.5; }
+
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 9px 14px 9px 0; border-bottom: 1px solid var(--edge); text-align: left; }
+th { color: var(--soft); font-size: 14px; }
+th:last-child, td:last-child { text-align: right; }
+td button { padding: 0; border: 0; background: none; color: inherit; font: 14px var(--mono); }
+td button:hover { color: var(--blue); }
+</style>
+
+<header>
+  <h1>@TITLE@: <em>@DONE@ of @ALL@</em> theorems are finished</h1>
+  <progress value="@SHARE@" aria-label="Finished theorems"></progress>
+  <ul class="legend">@LEGEND@</ul>
+  <div class="about" @HIDDEN@>
+    <p id="about" aria-live="polite">Every theorem stands to the right of what it uses. Choose one to see what it rests on, and what rests on it.</p>
+    <button id="size" hidden></button>
+  </div>
+</header>
+
+<main>
+  <div class="frame" tabindex="0" role="region" aria-label="Map" @HIDDEN@>
+@MAP@
+  </div>
+  <p>@NOTE@</p>
+  <section @NOROWS@>
+    <h2>Left to prove, the most needed first</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Name</th><th>Place</th><th>Theorems that wait</th></tr></thead>
+      <tbody>@ROWS@</tbody>
+    </table></div>
+  </section>
+</main>
+
+<footer>Read from the compiled project by <code>prover status --map</code>.</footer>
+
+<script type="application/json" id="facts">@FACTS@</script>
+<script type="module">
+const map = document.querySelector(".map");
+if (map) {
+  const about = document.querySelector("#about"), hint = about.textContent;
+  const frame = document.querySelector(".frame"), size = document.querySelector("#size");
+  const facts = JSON.parse(document.querySelector("#facts").textContent);
+  const boxes = new Map([...map.querySelectorAll(".box")].map((box) => [box.dataset.node, box]));
+  const lines = [...map.querySelectorAll(".line")];
+  const gaps = [...document.querySelectorAll("[data-goto]")];
+
+  /** Everything that can be reached from a box, along the lines or against them. */
+  const reach = (start, here, there) => {
+    const found = new Set([start]);
+    for (const id of found) for (const line of lines) if (line.dataset[here] === id) found.add(line.dataset[there]);
+    return found;
+  };
+
+  /** Show what one theorem rests on and what rests on it. Without an id: everything again. */
+  const choose = (id) => {
+    for (const e of map.querySelectorAll(".near, .on")) e.classList.remove("near", "on");
+    map.classList.toggle("some", id !== undefined);
+    if (id === undefined) return void (about.textContent = hint);
+    const below = reach(id, "to", "from"), above = reach(id, "from", "to");
+    for (const other of [...below, ...above]) boxes.get(other).classList.add("near");
+    for (const line of lines) {
+      const { from, to } = line.dataset;
+      line.classList.toggle("near", (below.has(from) && below.has(to)) || (above.has(from) && above.has(to)));
+    }
+    boxes.get(id).classList.add("on");
+    const { name, place, link, state } = facts[id];
+    const bold = Object.assign(document.createElement("b"), { textContent: name });
+    const open = Object.assign(document.createElement("a"), { textContent: place, href: link });
+    about.replaceChildren(bold, `: ${state}, `, open, `. It rests on ${below.size - 1} of these, and ${above.size - 1} rest on it.`);
+  };
+
+  const fit = (all) => {
+    frame.classList.toggle("fit", all);
+    size.textContent = all ? "Actual size" : "Fit to width";
+  };
+
+  /** Bring a box into the middle of the frame. */
+  const show = (id, behavior) => {
+    const box = boxes.get(id).getBoundingClientRect(), area = frame.getBoundingClientRect();
+    frame.scrollBy({ left: box.x + box.width / 2 - area.x - area.width / 2, top: box.y + box.height / 2 - area.y - area.height / 2, behavior });
+  };
+
+  // A map that is a little too wide is made to fit. One that is much too wide begins at the most needed gap.
+  const wide = map.viewBox.baseVal.width / (frame.clientWidth - 48);
+  const most = gaps.find((gap) => boxes.has(gap.dataset.goto))?.dataset.goto;
+  size.hidden = wide <= 1;
+  if (wide > 1) fit(wide < 1.5);
+  if (wide >= 1.5 && most) show(most, "instant");
+
+  size.addEventListener("click", () => fit(!frame.classList.contains("fit")));
+  map.addEventListener("click", (event) => choose(event.target.closest(".box")?.dataset.node));
+  map.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    choose(event.target.closest(".box")?.dataset.node);
+  });
+  addEventListener("keydown", (event) => { if (event.key === "Escape") choose(); });
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  for (const gap of gaps) gap.addEventListener("click", () => {
+    if (!boxes.has(gap.dataset.goto)) return;
+    choose(gap.dataset.goto);
+    frame.scrollIntoView({ block: "nearest", behavior: "instant" });
+    show(gap.dataset.goto, still ? "instant" : "smooth");
+  });
+}
+</script>
+</html>

@@ -35,6 +35,8 @@ except ImportError:
     ModelProvider = object  # type: ignore
     AgentTool = object  # type: ignore
 
+from .folding import Room
+
 EventListener = Callable[[AgentEvent], Awaitable[None] | None]
 QueueMode: TypeAlias = Literal["one_at_a_time", "all"]  # type: ignore[no-redef]
 
@@ -60,6 +62,7 @@ class AgentHarnessConfig:
     session_id: str | None = None
     before_tool_call: Callable | None = None
     after_tool_call: Callable | None = None
+    room: Room | None = None
 
 
 class SimpleCancellationToken:
@@ -132,44 +135,53 @@ class AgentHarness:
 
     def prompt_message(self, message: AgentMessage) -> AsyncIterator[AgentEvent]:  # type: ignore
         self._ensure_not_running()
-        self._running = True
-        return self._run(prompts=(message,))
+        signal = SimpleCancellationToken()
+        self._current_signal = signal
+        return self._run(prompts=(message,), signal=signal)
 
     def prompt(self, content: str) -> AsyncIterator[AgentEvent]:  # type: ignore
         return self.prompt_message(UserMessage(content=content))  # type: ignore
 
-    async def _run(self, *, prompts: Sequence[AgentMessage] = ()) -> AsyncIterator[AgentEvent]:  # type: ignore
-        signal = SimpleCancellationToken()
+    async def _run(
+        self,
+        *,
+        prompts: Sequence[AgentMessage] = (),
+        signal: SimpleCancellationToken | None = None,
+    ) -> AsyncIterator[AgentEvent]:  # type: ignore
+        signal = signal or SimpleCancellationToken()
         self._current_signal = signal
+        self._running = True
         try:
             try:
                 from .loop import run_agent_loop
                 from .tool_history import repair_tool_history
-
-                self._append_interrupted_tool_results()
-                repaired = repair_tool_history(self._messages)
-                if getattr(repaired, "messages", None) is not None:
-                    self._messages = list(repaired.messages)
-                async for event in run_agent_loop(
-                    provider=self._config.provider,
-                    model=self._config.model,
-                    system=self._config.system,
-                    messages=self._messages,
-                    tools=self._config.tools,
-                    prompts=prompts,
-                    max_turns=self._config.max_turns,
-                    signal=signal,
-                    session_id=self._config.session_id,
-                    get_steering_messages=self._drain_steering_messages,
-                    get_follow_up_messages=self._drain_follow_up_messages,
-                    before_tool_call=self._config.before_tool_call,
-                    after_tool_call=self._config.after_tool_call,
-                ):
-                    await self._notify(event)
-                    yield event
             except ImportError:
                 for prompt in prompts:
                     self._messages.append(prompt)
+                return
+
+            self._append_interrupted_tool_results()
+            repaired = repair_tool_history(self._messages)
+            if getattr(repaired, "messages", None) is not None:
+                self._messages = list(repaired.messages)
+            async for event in run_agent_loop(
+                provider=self._config.provider,
+                model=self._config.model,
+                system=self._config.system,
+                messages=self._messages,
+                tools=self._config.tools,
+                prompts=prompts,
+                max_turns=self._config.max_turns,
+                signal=signal,
+                session_id=self._config.session_id,
+                get_steering_messages=self._drain_steering_messages,
+                get_follow_up_messages=self._drain_follow_up_messages,
+                before_tool_call=self._config.before_tool_call,
+                after_tool_call=self._config.after_tool_call,
+                room=self._config.room,
+            ):
+                await self._notify(event)
+                yield event
         finally:
             if self._current_signal is signal:
                 self._current_signal = None
@@ -206,16 +218,25 @@ class AgentHarness:
         return len(self._messages) - before
 
     def _append_interrupted_tool_results(self) -> None:
-        try:
-            returned_ids = {m.tool_call_id for m in self._messages if hasattr(m, "tool_call_id")}  # type: ignore
-            for m in tuple(self._messages):
-                if not hasattr(m, "tool_calls"):
+        returned_ids = {
+            m.tool_call_id for m in self._messages if hasattr(m, "tool_call_id")  # type: ignore[attr-defined]
+        }
+        rebuilt: list[AgentMessage] = []  # type: ignore[valid-type]
+        for m in self._messages:
+            rebuilt.append(m)
+            if not hasattr(m, "tool_calls"):
+                continue
+            for call in getattr(m, "tool_calls", ()) or ():  # type: ignore[attr-defined]
+                cid = getattr(call, "id", "")
+                if not cid or cid in returned_ids:
                     continue
-                for call in getattr(m, "tool_calls", ()):  # type: ignore
-                    cid = getattr(call, "id", "")
-                    if cid in returned_ids:
-                        continue
-                    returned_ids.add(cid)
-                    self._messages.append(ToolResultMessage(tool_call_id=cid, tool_name=getattr(call, "name", ""), content=[TextContent(text="Tool call interrupted by user")], is_error=True))  # type: ignore
-        except Exception:  # noqa: BLE001, S110
-            pass
+                returned_ids.add(cid)
+                rebuilt.append(
+                    ToolResultMessage(  # type: ignore[call-arg]
+                        tool_call_id=cid,
+                        tool_name=getattr(call, "name", ""),
+                        content=[TextContent(text="Tool call interrupted by user")],  # type: ignore[call-arg]
+                        is_error=True,
+                    )
+                )
+        self._messages = rebuilt

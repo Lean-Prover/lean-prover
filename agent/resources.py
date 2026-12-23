@@ -24,13 +24,29 @@ class TauResourcePaths:
     extensions_dirs: tuple[Path, ...] = ()
 
 
+def _dedupe_paths(items: tuple[Path, ...]) -> tuple[Path, ...]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in items:
+        try:
+            key = p.resolve()
+        except OSError:
+            key = p
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return tuple(out)
+
+
 def discover_resources(cwd: Path | None = None) -> TauResourcePaths:
     cwd = cwd or Path.cwd()
     paths = ProverPaths()
     project = cwd / ".prover"
     return TauResourcePaths(
-        skills_dirs=(project / "skills", paths.agents_home / "skills", ProverPaths().config_dir / "skills"),
-        templates_dirs=(project / "prompts", paths.config_dir / "prompts"),
-        themes_dirs=(project / "themes", paths.config_dir / "themes"),
-        extensions_dirs=(project / "extensions", paths.config_dir / "extensions"),
+        skills_dirs=_dedupe_paths(
+            (project / "skills", paths.agents_home / "skills", paths.config_dir / "skills")
+        ),
+        templates_dirs=_dedupe_paths((project / "prompts", paths.config_dir / "prompts")),
+        themes_dirs=_dedupe_paths((project / "themes", paths.config_dir / "themes")),
+        extensions_dirs=_dedupe_paths((project / "extensions", paths.config_dir / "extensions")),
     )

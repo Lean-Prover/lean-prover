@@ -26,13 +26,16 @@ import json
 import sys
 from pathlib import Path
 
-from .prover_loop import SYSTEM_FULL
+from .prover_loop import SYSTEM
 
 
 def _attempt_completions(attempt) -> list[str]:
     """The model's tactic bodies from one attempt's trace (in order)."""
-    bodies = [e.get("body") for e in attempt.trace
-              if e.get("type") == "llm_response" and e.get("body")]
+    bodies = [
+        e.get("body")
+        for e in attempt.trace
+        if (e.get("event") or e.get("type")) == "llm_response" and e.get("body")
+    ]
     return [b for b in bodies if b]
 
 
@@ -56,15 +59,17 @@ def generate(
     for p in problems:
         res = prove_best_of(
             p["statement"],
-            n_attempts=n_attempts,
+            n_attempts=max(1, n_attempts),
             max_steps=max_steps,
             verbose=False,
             problem_id=p.get("id"),
             goal_feedback=goal_feedback,
             record_session=False,
+            skip_hammers=True,
             temperature=temperature,
             temperature_delta=temperature_delta,
             difficulty=p.get("difficulty"),
+            early_stop=False,
         )
         attempts = res.attempts or [res]
         completions: list[str] = []
@@ -79,7 +84,7 @@ def generate(
             continue  # no LLM rollouts (e.g. hammer-only solve) — nothing to train on
         groups.append({
             "id": p.get("id", "?"),
-            "prompt": f"{SYSTEM_FULL}\n\n{p['statement']}",
+            "prompt": f"{SYSTEM}\n\n{p['statement']}",
             "completions": completions,
             "rewards": rewards,
         })
@@ -97,7 +102,7 @@ def write_jsonl(groups: list[dict], out: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    from .problems import load_problems
+    from .problems import active_problems, load_problems
 
     ap = argparse.ArgumentParser(prog="prover rl-data", description=__doc__)
     ap.add_argument("--problems", default="benchmark/problems.json",
@@ -112,11 +117,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="only process first N problems")
     args = ap.parse_args(argv)
 
-    problems = load_problems(args.problems)
+    problems = active_problems(load_problems(args.problems))
     if args.limit is not None:
         problems = problems[: args.limit]
     groups = generate([p.as_dict() for p in problems],
                       n_attempts=args.n_attempts, max_steps=args.max_steps)
+    if not groups:
+        print(f"no rollouts produced; {args.out} left unchanged", file=sys.stderr)
+        return 1
     n = write_jsonl(groups, Path(args.out))
     print(f"wrote {n} GRPO rollout groups to {args.out}")
     solved = sum(1 for g in groups if any(r > 0 for r in g["rewards"]))

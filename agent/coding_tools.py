@@ -10,15 +10,19 @@ in ``agent/prover_loop.py`` semantics via lake; images are shimmed through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import os
+import secrets
 import signal
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
 MAX_READ_BYTES = 50 * 1024
 MAX_READ_LINES = 2000
 HEAD_HISTORY_LINES = 8
+_OUTPUT_TAIL_BYTES = 8 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,12 +42,13 @@ def normalize_path(path: str | Path, cwd: Path | None = None) -> Path:
 
 def format_size(num_bytes: int) -> str:
     """Human-readable size (tau format_size)."""
+    size = float(num_bytes)
     for unit in ("B", "KB", "MB", "GB"):
-        if num_bytes < 1024 or unit == "GB":
+        if size < 1024 or unit == "GB":
             if unit == "B":
-                return f"{num_bytes} {unit}"
-            return f"{num_bytes / 1024:.1f} {unit}"
-        num_bytes /= 1024  # type: ignore[assignment]
+                return f"{int(size)} {unit}"
+            return f"{size:.1f} {unit}"
+        size /= 1024
     return f"{num_bytes} B"
 
 
@@ -51,7 +56,7 @@ def detect_line_ending(text: str) -> str:
     """Detect the dominant line ending of file content (tau detect_line_ending)."""
     crlf = text.count("\r\n")
     cr = text.count("\r") - crlf
-    lf = text.count("\n")
+    lf = text.count("\n") - crlf
     if crlf >= max(cr, lf) and crlf > 0:
         return "\r\n"
     if cr > lf and cr > 0:
@@ -62,20 +67,33 @@ def detect_line_ending(text: str) -> str:
 def truncate_for_read(content: str, *, max_bytes: int = MAX_READ_BYTES, max_lines: int = MAX_READ_LINES) -> tuple[str, bool]:
     """Truncate content for tool display, head-first (tau read truncation).
 
-    Returns the (possibly truncated) text plus a truncated flag.
+    Returns the (possibly truncated) text plus a truncated flag. A cut text
+    holds the first lines, a marker saying what is missing, and the last lines.
     """
-    data = content.encode("utf-8", errors="replace")
-    truncated = False
-    if len(data) > max_bytes:
-        data = data[:max_bytes]
-        content = data.decode("utf-8", errors="replace")
-        truncated = True
     lines = content.splitlines(keepends=True)
-    if len(lines) > max_lines:
-        limit = max_lines - HEAD_HISTORY_LINES
-        content = "".join(lines[:limit]) + f"\n[... {len(lines) - limit} more lines truncated]\n" + "".join(lines[limit:])
-        truncated = True
-    return content, truncated
+    data = content.encode("utf-8", errors="replace")
+    if len(data) <= max_bytes and len(lines) <= max_lines:
+        return content, False
+    tail_count = min(HEAD_HISTORY_LINES, max(1, max_lines // 4)) if max_lines > 1 else 0
+    tail = "".join(lines[-tail_count:]) if tail_count else ""
+    if len(tail.encode("utf-8", errors="replace")) > max_bytes // 4:
+        tail, tail_count = "", 0
+    room = max_bytes - len(tail.encode("utf-8", errors="replace"))
+    head_count = 0
+    head_bytes = 0
+    for line in lines[:max_lines - tail_count]:
+        size = len(line.encode("utf-8", errors="replace"))
+        if head_bytes + size > room:
+            break
+        head_count += 1
+        head_bytes += size
+    if head_count:
+        omitted = f"{len(lines) - head_count - tail_count} more lines truncated after the first {head_count}"
+    else:  # a single line is longer than the limit
+        head_bytes = room
+        omitted = f"{format_size(len(data) - max_bytes)} truncated inside the first line"
+    head = data[:head_bytes].decode("utf-8", errors="ignore")
+    return f"{head}\n[... {omitted}]\n{tail}", True
 
 
 def generate_unified_patch(old: str, new: str, *, path: str = "") -> str:
@@ -160,13 +178,19 @@ def file_lock(path: str | Path) -> asyncio.Lock:
     """Per-path asyncio lock (tau's _file_lock registry) to serialize edits.
 
     Bounded LRU: long-lived sessions that touch many distinct files must not
-    leak one lock per path forever, so the oldest entry is evicted past the cap.
+    leak one lock per path forever, so the oldest unlocked entry is evicted past the cap.
     """
-    key = str(normalize_path(path))
+    try:
+        key = str(normalize_path(path).resolve())
+    except OSError:
+        key = str(normalize_path(path))
     lock = _FILE_LOCKS.get(key)
     if lock is None:
         if len(_FILE_LOCKS) >= _FILE_LOCKS_MAX:
-            _FILE_LOCKS.pop(next(iter(_FILE_LOCKS)))
+            for oldest_key, oldest_lock in list(_FILE_LOCKS.items()):
+                if not oldest_lock.locked():
+                    _FILE_LOCKS.pop(oldest_key, None)
+                    break
         lock = asyncio.Lock()
         _FILE_LOCKS[key] = lock
     else:
@@ -174,6 +198,81 @@ def file_lock(path: str | Path) -> asyncio.Lock:
         _FILE_LOCKS.pop(key)
         _FILE_LOCKS[key] = lock
     return lock
+
+
+_MAX_RAW_READ_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap for read/edit
+
+
+def _resolve_workspace_path(raw_path: str | Path, cwd: Path | None) -> tuple[Path | None, str | None]:
+    """Resolve raw_path and ensure it stays within the session workspace root."""
+    root = (cwd or Path.cwd()).resolve()
+    candidate = normalize_path(raw_path, root)
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        return None, f"invalid path: {exc}"
+    if not resolved.is_relative_to(root):
+        return None, f"path escapes workspace root: {raw_path}"
+    return resolved, None
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Replace the file in one step; keep its permission bits, write line endings as given."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    # 0o666 leaves the mode of a new file to the umask, as any other program does.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            if path.exists():
+                os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+class _CommandOutput(asyncio.Protocol):
+    """The start and the end of what a command printed; the middle of a flood is dropped."""
+
+    def __init__(self) -> None:
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._dropped = 0
+        self.closed = asyncio.Event()
+
+    def data_received(self, data: bytes) -> None:
+        room = MAX_READ_BYTES - _OUTPUT_TAIL_BYTES - len(self._head)
+        self._head += data[:room]
+        self._tail += data[room:]
+        extra = len(self._tail) - _OUTPUT_TAIL_BYTES
+        if extra > 0:
+            del self._tail[:extra]
+            self._dropped += extra
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.closed.set()
+
+    def text(self) -> tuple[str, bool]:
+        """The output for the model, and whether part of it is missing."""
+        if not self._dropped:
+            return truncate_for_read((self._head + self._tail).decode("utf-8", errors="replace"))
+        head = self._head.decode("utf-8", errors="ignore")
+        tail = self._tail.decode("utf-8", errors="ignore")
+        return f"{head}\n[... {format_size(self._dropped)} truncated]\n{tail}", True
+
+
+async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill the shell and everything it started, also when the shell is already gone."""
+    # start_new_session made the shell the leader of a group named after its pid.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=5)
 
 
 def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportState | None = None) -> list[dict]:
@@ -186,9 +285,16 @@ def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportStat
     image_support = image_support or ImageSupportState()
 
     async def read_execute(args: dict) -> dict:
-        path = normalize_path(args.get("path", ""), cwd)
+        path, path_err = _resolve_workspace_path(args.get("path", ""), cwd)
+        if path_err or path is None:
+            return {"is_error": True, "content": f"read failed: {path_err}"}
         try:
-            raw = path.read_bytes()
+            st = path.stat()
+            if not path.is_file():
+                return {"is_error": True, "content": f"read failed: not a regular file: {path}"}
+            if st.st_size > _MAX_RAW_READ_BYTES:
+                return {"is_error": True, "content": f"read failed: file too large ({format_size(st.st_size)})"}
+            raw = await asyncio.to_thread(path.read_bytes)
         except OSError as exc:
             return {"is_error": True, "content": f"read failed: {exc}"}
         from .image_processing import (
@@ -211,9 +317,13 @@ def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportStat
             content = raw.decode("utf-8")
         except UnicodeDecodeError:
             return {"content": f"(binary file, {format_size(len(raw))})"}
-        offset = int(args.get("offset", 0) or 0)
+        try:
+            offset = int(args.get("offset", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            return {"is_error": True, "content": "read failed: offset must be an integer"}
+        offset = max(offset, 0)
         if offset:
-            content = "\n".join(content.splitlines()[offset:])
+            content = "".join(content.splitlines(keepends=True)[offset:])
         text, truncated = truncate_for_read(content)
         result: dict = {"content": text}
         if truncated:
@@ -221,79 +331,121 @@ def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportStat
         return result
 
     async def edit_execute(args: dict) -> dict:
-        path = normalize_path(args.get("path", ""), cwd)
-        edits_raw = args.get("edits") or (
-            [{"old_string": args.get("old_string", ""), "new_string": args.get("new_string", "")}]
-            if args.get("old_string") is not None
-            else []
-        )
-        if not edits_raw:
+        path, path_err = _resolve_workspace_path(args.get("path", ""), cwd)
+        if path_err or path is None:
+            return {"is_error": True, "content": f"edit failed: {path_err}"}
+        edits_raw = args.get("edits") or ([args] if args.get("old_string") is not None else [])
+        if not edits_raw or not isinstance(edits_raw, list):
             return {"is_error": True, "content": "edit requires edits list or old_string"}
+        for e in edits_raw:
+            if not isinstance(e, dict):
+                return {"is_error": True, "content": "each edit must be an object"}
+            if not isinstance(e.get("old_string"), str) or not isinstance(e.get("new_string"), str):
+                return {"is_error": True, "content": "edit failed: old_string and new_string must be strings "
+                                                     "(an empty new_string deletes the text)"}
         async with file_lock(path):
             try:
-                original = path.read_text(encoding="utf-8")
-            except OSError as exc:
+                if not path.is_file():
+                    return {"is_error": True, "content": f"read failed: not a regular file: {path}"}
+                if path.stat().st_size > _MAX_RAW_READ_BYTES:
+                    return {"is_error": True, "content": "read failed: file too large"}
+                # Not read_text: it turns every line ending into LF.
+                original = (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
                 return {"is_error": True, "content": f"read failed: {exc}"}
             line_ending = detect_line_ending(original)
+            if original.replace(line_ending, "\n").replace("\n", line_ending) != original:
+                # Mixed endings: restoring a single one would change untouched lines.
+                line_ending = "\n"
             # apply_edits_to_normalized_content normalizes content to LF and
             # restores line_ending itself, so pass the original content and
             # only normalize the edit strings (which must match LF content).
-            edits = [{"old_string": e.get("old_string", "").replace(line_ending, "\n") if line_ending != "\n" else e.get("old_string", ""), "new_string": e.get("new_string", "").replace(line_ending, "\n") if line_ending != "\n" else e.get("new_string", "")} for e in edits_raw]
+            edits = []
+            for e in edits_raw:
+                old_s, new_s = e["old_string"], e["new_string"]
+                if line_ending != "\n":
+                    old_s = old_s.replace(line_ending, "\n")
+                    new_s = new_s.replace(line_ending, "\n")
+                edits.append({"old_string": old_s, "new_string": new_s})
             new_content, patch, error = apply_edits_to_normalized_content(original, edits, line_ending=line_ending, path=str(path))
             if error:
                 return {"is_error": True, "content": error}
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(new_content, encoding="utf-8")
+                await asyncio.to_thread(_atomic_write_text, path, new_content)
             except OSError as exc:
                 return {"is_error": True, "content": f"write failed: {exc}"}
             return {"content": patch}
 
     async def write_execute(args: dict) -> dict:
-        path = normalize_path(args.get("path", ""), cwd)
-        content = str(args.get("content", ""))
+        path, path_err = _resolve_workspace_path(args.get("path", ""), cwd)
+        if path_err or path is None:
+            return {"is_error": True, "content": f"write failed: {path_err}"}
+        content = args.get("content")
+        if not isinstance(content, str):
+            return {"is_error": True, "content": "write failed: content must be a string"}
         async with file_lock(path):
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content, encoding="utf-8")
+                await asyncio.to_thread(_atomic_write_text, path, content)
             except OSError as exc:
                 return {"is_error": True, "content": f"write failed: {exc}"}
             return {"content": f"wrote {format_size(len(content.encode('utf-8')))} to {path}"}
 
     async def bash_execute(args: dict) -> dict:
-        command = str(args.get("command", "")).strip()
-        if not command:
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
             return {"is_error": True, "content": "bash requires a command"}
-
         try:
+            timeout_s = int(args.get("timeout", 120) or 120)
+        except (TypeError, ValueError, OverflowError):
+            return {"is_error": True, "content": "bash timeout must be an integer"}
+        if timeout_s <= 0:
+            timeout_s = 120
+
+        # Our own pipe, not asyncio's PIPE: with that, waiting for the shell also
+        # waits for every background child that still holds the pipe.
+        output = _CommandOutput()
+        read_fd, write_fd = os.pipe()
+        try:
+            pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: output, os.fdopen(read_fd, "rb", buffering=0))
             proc = await asyncio.create_subprocess_shell(
                 command,
-                stdout=asyncio.subprocess.PIPE,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=write_fd,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=str(cwd or Path.cwd()),
                 start_new_session=True,
             )
-            try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=int(args.get("timeout", 120) or 120))
-            except asyncio.TimeoutError:
-                # Kill the whole process group — killing just the shell would
-                # orphan the command's child processes.
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    proc.kill()
-                proc.returncode = -9
-                return {"is_error": True, "content": "command timed out"}
-            output = stdout.decode("utf-8", errors="replace")
-            text, truncated = truncate_for_read(output)
-            result = {"content": text or f"(exit {proc.returncode})"}
-            if proc.returncode not in (0, None):
-                result["exit_code"] = proc.returncode
-            if truncated:
-                result["truncated"] = True
-            return result
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return {"is_error": True, "content": f"spawn failed: {exc}"}
+        finally:
+            os.close(write_fd)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            await _kill_process_group(proc)
+            pipe.close()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            text = output.text()[0].rstrip("\n")
+            return {"is_error": True, "content": f"{text}\ncommand timed out after {timeout_s} s".lstrip("\n")}
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(output.closed.wait(), timeout=0.5)
+        text, truncated = output.text()
+        notes = ""
+        if proc.returncode or not text:
+            notes += f"\n(exit {proc.returncode})"
+        if not output.closed.is_set():
+            # The pipe stays open and is drained, so the child does not die writing to it.
+            notes += "\n(a background process is still running)"
+        if notes:
+            text = (text.rstrip("\n") + notes).lstrip("\n")
+        result: dict = {"content": text}
+        if proc.returncode:
+            result["exit_code"] = proc.returncode
+        if truncated:
+            result["truncated"] = True
+        return result
 
     return [
         {
@@ -311,14 +463,25 @@ def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportStat
         },
         {
             "name": "edit",
-            "description": "Apply exact-match string edits to a file (batch supported)",
+            "description": (
+                "Replace text in a file. `old_string` must occur exactly once, so give enough of what is around it. "
+                "Several changes to one file go into `edits`; either all are made or none."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
-                    "edits": {"type": "array", "items": {"type": "object"}},
+                    "new_string": {"type": "string", "description": "empty to delete the text"},
+                    "edits": {
+                        "type": "array",
+                        "description": "instead of old_string and new_string",
+                        "items": {
+                            "type": "object",
+                            "properties": {"old_string": {"type": "string"}, "new_string": {"type": "string"}},
+                            "required": ["old_string", "new_string"],
+                        },
+                    },
                 },
                 "required": ["path"],
             },

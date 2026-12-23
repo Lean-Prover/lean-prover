@@ -24,7 +24,10 @@ def render_conversation_json(messages: list[Any], options: RenderOptions | None 
             }
             if options.show_tool_calls and getattr(message, "tool_calls", None):
                 payload["tool_calls"] = [
-                    {"name": tc.name, "arguments": tc.arguments}
+                    {
+                        "name": tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None),
+                        "arguments": tc.get("arguments") if isinstance(tc, dict) else getattr(tc, "arguments", None),
+                    }
                     for tc in message.tool_calls
                 ]
             if getattr(message, "tool_name", None):

@@ -140,6 +140,8 @@ def main() -> None:
         for pid, diff, stmt in P
     ]
     dest = Path(__file__).parent / "problems.json"
+    if dest.exists():
+        out += [p for p in json.loads(dest.read_text(encoding="utf-8")) if p["id"] not in set(ids)]
     dest.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
     counts = {}
     for _, d, _ in P:

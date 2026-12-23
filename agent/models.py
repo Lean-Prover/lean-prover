@@ -17,10 +17,18 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .paths import ProverPaths
+from .provider_config import (
+    NO_KEY,
+    ProviderConfig,
+    load_provider_settings,
+    provider_config_for_url,
+    provider_config_from_name,
+)
+from .settings import keep_damaged_copy
 
 DEFAULT_MODEL = "gpt-4o"
 
@@ -88,36 +96,54 @@ def models_store_path() -> Path:
     return ProverPaths().config_dir / "models.json"
 
 
-def load_profiles() -> list[ModelProfile]:
-    """All configured profiles, in stored order (empty when unset/corrupt)."""
+def _read_store() -> tuple[dict, bool]:
+    """(parsed store, damaged). A missing file is empty, not damaged."""
     path = models_store_path()
     if not path.exists():
-        return []
+        return {}, False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, TypeError):
-        return []
+    except (ValueError, RecursionError, OSError):
+        return {}, True
+    return (data, False) if isinstance(data, dict) else ({}, True)
+
+
+def _parse_profiles() -> tuple[list[ModelProfile], bool]:
+    """(readable profiles, whether part of the file had to be skipped)."""
+    data, damaged = _read_store()
+    entries = data.get("profiles", [])
+    if not isinstance(entries, list):
+        return [], True
     profiles: list[ModelProfile] = []
-    for entry in data.get("profiles", []) if isinstance(data, dict) else []:
-        if not isinstance(entry, dict):
-            continue
+    for entry in entries:
         try:
             profiles.append(ModelProfile.from_dict(entry))
-        except (ValueError, TypeError):
-            continue
-    return profiles
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            damaged = True
+    return profiles, damaged
 
 
-def save_store(active: str = "", profiles: list[ModelProfile] | None = None) -> None:
-    """Persist the active profile name and the profile list."""
+def load_profiles() -> list[ModelProfile]:
+    """All configured profiles, in stored order (empty when unset/corrupt)."""
+    return _parse_profiles()[0]
+
+
+def save_store(active: str = "", profiles: list[ModelProfile] | None = None) -> bool:
+    """Persist the active profile name and the profile list.
+
+    Returns whether it was written. A store that could not be fully read is
+    copied aside first: this rewrite would otherwise drop the unread part.
+    """
     path = models_store_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        if _parse_profiles()[1]:
+            keep_damaged_copy(path)
     except OSError:
-        return
+        return False
     body = {
         "active": active or "",
-        "profiles": [p.to_dict() for p in (profiles or load_profiles())],
+        "profiles": [p.to_dict() for p in (load_profiles() if profiles is None else profiles)],
     }
     # The store may carry api_key values, so write it like every other
     # credential path: 0600 + atomic replace (never world-readable).
@@ -137,18 +163,12 @@ def save_store(active: str = "", profiles: list[ModelProfile] | None = None) -> 
                 pass
             raise
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _stored_active() -> str:
-    path = models_store_path()
-    if not path.exists():
-        return ""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, TypeError):
-        return ""
-    return str(data.get("active") or "") if isinstance(data, dict) else ""
+    return str(_read_store()[0].get("active") or "")
 
 
 def resolved_model_name() -> str:
@@ -162,71 +182,74 @@ def resolved_model_name() -> str:
     return DEFAULT_MODEL
 
 
+# Model families that belong to one provider. Open-weight families (qwen,
+# deepseek, mistral, ...) are served by many, so they go to the env endpoint.
 _MODEL_PROVIDER_HINTS = (
     ("gpt", "openai"),
     ("claude", "anthropic"),
-    ("qwen", "openai_compatible"),
-    ("deepseek", "openai_compatible"),
-    ("mistral", "openai_compatible"),
     ("glm", "particle"),
 )
 
 
 def profile_for(name: str) -> ModelProfile | None:
-    """The profile whose name equals ``name``, or None.
+    """The stored profile called ``name``, with its key resolved, or None.
 
-    Resolution: persisted profiles first; when absent, a matching
-    ``ProviderConfig`` (providers.json / builtins) is folded into a profile
-    so ``llm.model()``/``active_profile()`` read ProviderSettings
-    (Phase 13 exit criterion: providers.json supersedes legacy models.json).
-    Exact provider names win; otherwise a model-prefix hint (gpt→openai,
-    claude→anthropic, …) maps the model name onto a provider (tau parity:
-    model choice resolves its provider config).
+    Without a stored one, a matching ``ProviderConfig`` (providers.json /
+    builtins) is folded into a profile so ``llm.model()``/``active_profile()``
+    read ProviderSettings (Phase 13 exit criterion: providers.json supersedes
+    legacy models.json).
     """
-    for profile in load_profiles():
-        if profile.name == name:
-            return profile
-    pc = _provider_config_for_model(name)
-    if pc is not None:
-        return ModelProfile(
-            name=pc.name,
-            base_url=pc.base_url,
-            api_key=pc.api_key or "",
-            context_window=pc.max_context_window,
-        )
-    return None
-
-
-def _provider_config_for_model(name: str):
-    try:
-        from .provider_config import load_provider_settings, provider_config_from_name
-    except Exception:  # noqa: BLE001 — provider store is optional
+    provider = provider_for_model(name)
+    if provider is None:
         return None
-    # Exact provider-name match across persisted + built-in configs.
-    pc = provider_config_from_name(name)
-    if pc is not None:
-        return pc
-    # Model-family hints resolve through USER persisted settings only, so
-    # built-in defaults never override an env OPENAI_BASE_URL endpoint.
-    lowered = name.lower()
-    for prefix, kind in _MODEL_PROVIDER_HINTS:
-        if lowered.startswith(prefix):
-            # A named provider hint (e.g. glm->particle) resolves across both
-            # persisted and built-in provider configs; kind hints ("openai",
-            # "openai_compatible", "anthropic") stay restricted to user-persisted
-            # configs so built-ins never shadow an env OPENAI_BASE_URL endpoint.
-            if kind not in ("openai", "openai_compatible", "anthropic"):
-                from .provider_config import provider_config_from_name
+    profile = _stored_profile(name) or ModelProfile(
+        name=provider.name, context_window=provider.max_context_window)
+    # NO_KEY rather than "": nothing downstream may then substitute a key
+    # that belongs to another host.
+    return replace(profile, base_url=provider.base_url,
+                   api_key=provider.effective_api_key or NO_KEY)
 
-                pc = provider_config_from_name(kind)
-                return pc
-            for cfg in load_provider_settings():
-                if (kind == "anthropic" and cfg.kind == "anthropic") or (
-                    kind == "openai_compatible" and cfg.kind != "anthropic"
-                ):
-                    return cfg
-            break
-    return None
+
+def provider_for_model(name: str) -> ProviderConfig | None:
+    """Endpoint, key and API dialect for a model; None means the env endpoint.
+
+    A stored profile wins, then a provider of that name, then the provider the
+    model family belongs to (gpt→openai, claude→anthropic, glm→particle).
+    """
+    stored = _stored_profile(name)
+    if stored is not None:
+        # "/model x@provider" stores the provider's address without its key, so
+        # look that provider up again. At any other address a missing key means
+        # OPENAI_API_KEY (documented in the README).
+        home = provider_config_for_url(stored.base_url) if stored.base_url else _family_provider(name)
+        base = home or ProviderConfig(name=name, env_key="OPENAI_API_KEY")
+        return replace(base, name=name, base_url=stored.base_url or base.base_url,
+                       api_key=stored.api_key or base.api_key,
+                       max_context_window=stored.context_window)
+    return provider_config_from_name(name) or _family_provider(name)
+
+
+def _family_provider(name: str) -> ProviderConfig | None:
+    """The provider the model family belongs to, unless that is the env endpoint."""
+    hint = next((provider for prefix, provider in _MODEL_PROVIDER_HINTS
+                 if name.lower().startswith(prefix)), None)
+    if hint is None:
+        return None
+    for cfg in load_provider_settings():
+        if hint in (cfg.name, cfg.kind):
+            return cfg
+    if hint == "openai":
+        return None
+    # A built-in provider never outranks an endpoint the user set by env.
+    builtin = provider_config_from_name(hint)
+    env_url = os.environ.get("OPENAI_BASE_URL")
+    if builtin is None or (env_url and env_url.rstrip("/") != builtin.base_url.rstrip("/")):
+        return None
+    return builtin
+
+
+def _stored_profile(name: str) -> ModelProfile | None:
+    return next((p for p in load_profiles() if p.name == name), None)
 
 
 def active_profile() -> ModelProfile | None:

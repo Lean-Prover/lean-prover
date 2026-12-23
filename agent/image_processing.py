@@ -45,17 +45,24 @@ def detect_image_kind(data: bytes) -> str | None:
     """Classify image bytes by magic header (PNG/JPEG/WebP/BMP)."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return _PNG_KIND
-    if data.startswith(b"\xff\xd8"):
+    if data.startswith(b"\xff\xd8\xff"):
         return _JPEG_KIND
-    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return _WEBP_KIND
-    if data.startswith(b"BM"):
-        return "bmp"
+    # BMP: 14-byte file header ("BM", file size, 4 reserved zero bytes, pixel offset)
+    # plus valid DIB header size (12, 40, 52, 56, 108, or 124). Avoids treating
+    # plain text starting with "BM" (e.g. "BM25 ...") as an image.
+    if len(data) >= 18 and data.startswith(b"BM") and data[6:10] == b"\x00\x00\x00\x00":
+        dib_size = int.from_bytes(data[14:18], "little")
+        if dib_size in (12, 40, 52, 56, 108, 124):
+            return "bmp"
     return None
 
 
 def process_image(data: bytes, *, max_source_bytes: int = DEFAULT_MAX_SOURCE_IMAGE_BYTES) -> ImageProcessingResult | ImageProcessingFailure:
     """Normalize image bytes to a bounded PNG/JPEG/WebP (Tau process_image)."""
+    import io
+
     kind = detect_image_kind(data)
     if kind is None:
         return ImageProcessingFailure("unrecognized image format")
@@ -64,29 +71,35 @@ def process_image(data: bytes, *, max_source_bytes: int = DEFAULT_MAX_SOURCE_IMA
     if not _PIL_AVAILABLE:
         return ImageProcessingFailure("Pillow not installed")
     try:
-        image = _PILImage.open(__import__("io").BytesIO(data))
-        image.load()
+        with _PILImage.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            # Check pixel budget BEFORE image.load() so decompression bombs are
+            # rejected before pixel buffers are allocated.
+            if width * height > DEFAULT_MAX_SOURCE_IMAGE_PIXELS:
+                return ImageProcessingFailure("image exceeds the maximum pixel limit")
+            image.load()
+            long_side = max(width, height)
+            if long_side > DEFAULT_TARGET_LONG_SIDE:
+                scale = DEFAULT_TARGET_LONG_SIDE / long_side
+                new_width = max(1, round(width * scale))
+                new_height = max(1, round(height * scale))
+                image = image.resize((new_width, new_height), _PILImage.LANCZOS)
+                width, height = image.size
+            output = io.BytesIO()
+            if kind == _PNG_KIND:
+                output_kind = _PNG_KIND
+                image.save(output, format="PNG")
+            elif kind == _WEBP_KIND:
+                output_kind = _WEBP_KIND
+                image.save(output, format="WEBP")
+            else:
+                output_kind = _JPEG_KIND
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                image.save(output, format="JPEG")
     except Exception as exc:  # noqa: BLE001
         return ImageProcessingFailure(f"failed to decode image: {exc}")
-    width, height = image.size
-    if width * height > DEFAULT_MAX_SOURCE_IMAGE_PIXELS:
-        return ImageProcessingFailure("image exceeds the maximum pixel limit")
-    long_side = max(width, height)
-    if long_side > DEFAULT_TARGET_LONG_SIDE:
-        scale = DEFAULT_TARGET_LONG_SIDE / long_side
-        new_width = max(1, round(width * scale))
-        new_height = max(1, round(height * scale))
-        image = image.resize((new_width, new_height), _PILImage.LANCZOS)
-    output = __import__("io").BytesIO()
-    if kind == _PNG_KIND:
-        image.save(output, format="PNG")
-    elif kind == _WEBP_KIND:
-        image.save(output, format="WEBP")
-    else:
-        if image.mode not in ("RGB", "L"):
-            image = image.convert("RGB")
-        image.save(output, format="JPEG")
     encoded = output.getvalue()
     if len(encoded) > DEFAULT_MAX_INLINE_IMAGE_BYTES:
         return ImageProcessingFailure("processed image exceeds the inline size limit")
-    return ImageProcessingResult(kind=kind, data=encoded, width=width, height=height)
+    return ImageProcessingResult(kind=output_kind, data=encoded, width=width, height=height)

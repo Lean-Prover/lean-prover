@@ -35,7 +35,33 @@ def test_builtin_themes_present() -> None:
 
 
 def test_high_contrast_bright_accent() -> None:
-    assert themes.get_tui_theme("high-contrast").prompt_border == "#00ff66"
+    assert themes.get_tui_theme("high-contrast").prompt_border == "#7cc4ff"
+
+
+def _luminance(color: str) -> float:
+    channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+@pytest.mark.parametrize("name", ["prover-dark", "prover-light", "high-contrast"])
+def test_theme_text_colors_are_readable(name: str) -> None:
+    """WCAG AA (4.5:1) for every text color on every background of the theme."""
+    theme = themes.get_tui_theme(name)
+    for role in ("screen_text", "chrome_text", "muted_text", "accent", "success", "error", "warn"):
+        for ground in ("screen_background", "chrome_background", "sidebar_background"):
+            light, dark = sorted((_luminance(getattr(theme, role)),
+                                  _luminance(getattr(theme, ground))), reverse=True)
+            assert (light + 0.05) / (dark + 0.05) >= 4.5, f"{role} on {ground}"
+
+
+def test_log_colors_follow_the_theme() -> None:
+    for name in ("prover-dark", "prover-light"):
+        theme = themes.get_tui_theme(name)
+        colors = themes.ansi_colors(theme).ansi_colors
+        assert colors[1].hex == theme.error
+        assert colors[2].hex == theme.success
+        assert colors[4].hex == theme.accent
 
 
 def test_unknown_theme_raises() -> None:
@@ -100,9 +126,9 @@ async def test_tui_falls_back_to_dark_on_unknown_theme() -> None:
 
 
 def test_terminal_title_mark_when_idle() -> None:
-    assert tt.build_terminal_title(None) == tt.TAU_TITLE_MARK
-    assert tt.build_terminal_title("") == tt.TAU_TITLE_MARK
-    assert tt.build_terminal_title("sq_nonneg") == "τ | sq_nonneg"
+    assert tt.build_terminal_title(None) == tt.TITLE_MARK
+    assert tt.build_terminal_title("") == tt.TITLE_MARK
+    assert tt.build_terminal_title("sq_nonneg") == "Prover | sq_nonneg"
 
 
 def test_terminal_title_braille_frame_when_running() -> None:

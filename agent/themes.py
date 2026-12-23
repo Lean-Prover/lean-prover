@@ -12,6 +12,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from rich.terminal_theme import TerminalTheme
+
 
 @dataclass(frozen=True, slots=True)
 class TuiTheme:
@@ -35,24 +37,26 @@ class TuiTheme:
     warn: str
 
 
+# Same blue and white as the website (lean-prover-web, src/styles/global.css).
+# Text colors keep at least 4.5:1 contrast on every background of their theme.
 _PROVER_DARK_JSON = """{
   "name": "prover-dark",
   "dark": true,
   "colors": {
-    "screen_background": "#12141c",
-    "screen_text": "#e6e8ee",
-    "chrome_background": "#1b1e2a",
-    "chrome_text": "#a9b0c0",
-    "muted_text": "#6f7689",
-    "sidebar_background": "#161925",
-    "border": "#2d3142",
-    "prompt_background": "#1b1e2a",
-    "prompt_text": "#e6e8ee",
-    "prompt_border": "#3f6cff",
-    "accent": "#3f6cff",
-    "success": "#34d178",
-    "error": "#ff5f87",
-    "warn": "#ffbb44"
+    "screen_background": "#0b1120",
+    "screen_text": "#eaf0fd",
+    "chrome_background": "#111b33",
+    "chrome_text": "#aebbd6",
+    "muted_text": "#93a1c0",
+    "sidebar_background": "#0f172b",
+    "border": "#3d5288",
+    "prompt_background": "#111b33",
+    "prompt_text": "#eaf0fd",
+    "prompt_border": "#83a8ff",
+    "accent": "#83a8ff",
+    "success": "#4ed494",
+    "error": "#ff8fa3",
+    "warn": "#f5b26b"
   }
 }"""
 
@@ -60,20 +64,20 @@ _PROVER_LIGHT_JSON = """{
   "name": "prover-light",
   "dark": false,
   "colors": {
-    "screen_background": "#fdfdfd",
-    "screen_text": "#1a1d29",
-    "chrome_background": "#eef0f6",
-    "chrome_text": "#535a6e",
-    "muted_text": "#8b91a3",
-    "sidebar_background": "#f4f5fa",
-    "border": "#cfd3e0",
-    "prompt_background": "#eef0f6",
-    "prompt_text": "#1a1d29",
+    "screen_background": "#ffffff",
+    "screen_text": "#101b33",
+    "chrome_background": "#f3f6fd",
+    "chrome_text": "#45516a",
+    "muted_text": "#5b6780",
+    "sidebar_background": "#f3f6fd",
+    "border": "#a9b9dc",
+    "prompt_background": "#ffffff",
+    "prompt_text": "#101b33",
     "prompt_border": "#2c5ce6",
     "accent": "#2c5ce6",
-    "success": "#0e9a55",
-    "error": "#d6294f",
-    "warn": "#c47b00"
+    "success": "#0b7a45",
+    "error": "#b8234a",
+    "warn": "#9a5f00"
   }
 }"""
 
@@ -90,11 +94,11 @@ _HIGH_CONTRAST_JSON = """{
     "border": "#ffffff",
     "prompt_background": "#101010",
     "prompt_text": "#ffffff",
-    "prompt_border": "#00ff66",
-    "accent": "#00ff66",
+    "prompt_border": "#7cc4ff",
+    "accent": "#7cc4ff",
     "success": "#00ff66",
-    "error": "#ff3333",
-    "warn": "#ffff00"
+    "error": "#ff6b6b",
+    "warn": "#ffb84d"
   }
 }"""
 
@@ -191,4 +195,30 @@ def textual_theme_variables(theme: TuiTheme) -> dict[str, str]:
         "error": theme.error,
         "warning": theme.warn,
         "success": theme.success,
+        # The marked row of a list is a tint: status and tier colors stay readable.
+        "block-cursor-background": f"{theme.accent} 28%",
+        "block-cursor-foreground": theme.screen_text,
+        "block-cursor-blurred-background": f"{theme.accent} 14%",
+        "scrollbar": theme.border,
+        "scrollbar-hover": theme.accent,
+        "scrollbar-active": theme.accent,
+        "scrollbar-background": theme.screen_background,
+        "scrollbar-background-hover": theme.screen_background,
+        "scrollbar-background-active": theme.screen_background,
+        "scrollbar-corner-color": theme.screen_background,
     }
+
+
+def ansi_colors(theme: TuiTheme) -> TerminalTheme:
+    """What `cyan`, `green` and the other terminal color names in log lines look like."""
+    from textual.color import Color
+
+    cyan, magenta = ("#6cc7ff", "#b3a1ff") if theme.dark else ("#0b6fb8", "#6b46c8")
+    background, text, *normal = (
+        Color.parse(value).rgb for value in (
+            theme.screen_background, theme.screen_text,
+            theme.border, theme.error, theme.success, theme.warn,
+            theme.accent, magenta, cyan, theme.screen_text,
+        )
+    )
+    return TerminalTheme(background, text, normal)

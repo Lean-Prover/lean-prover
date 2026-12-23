@@ -69,8 +69,6 @@ def load_extensions(
 
     if pairs and not _warned_trusted:
         _warned_trusted.add(True)
-        import sys
-
         print("[extensions warn] loading extensions — these are fully trusted "
               "arbitrary Python executed with your privileges. Only load "
               "extensions you wrote or audited.", file=sys.stderr)
@@ -84,9 +82,17 @@ def load_extensions(
         result = _import_extension(name, path)
         if result is None:
             failures.append((path, f"failed to import extension {name}"))
+        elif result.setup_error is not None:
+            failures.append((path, result.setup_error))
         else:
             loaded.append(result)
     return loaded, failures
+
+
+def _purge_module_tree(module_name: str) -> None:
+    prefix = f"{module_name}."
+    for key in [k for k in sys.modules if k == module_name or k.startswith(prefix)]:
+        sys.modules.pop(key, None)
 
 
 def _import_extension(name: str, path: Path) -> LoadedExtension | None:
@@ -101,13 +107,13 @@ def _import_extension(name: str, path: Path) -> LoadedExtension | None:
         spec.loader.exec_module(module)
         return LoadedExtension(name=name, path=path, module=module)
     except ImportError as exc:
-        sys.modules.pop(module_name, None)
+        _purge_module_tree(module_name)
         return LoadedExtension(
             name=name, path=path, setup_error=f"import failed: {exc}"
         )
-    except Exception:  # noqa: BLE001 — extension isolation boundary
+    except (Exception, SystemExit):  # noqa: BLE001 — extension isolation boundary
         tb = traceback.format_exc(limit=5)
-        sys.modules.pop(module_name, None)
+        _purge_module_tree(module_name)
         return LoadedExtension(name=name, path=path, setup_error=tb[-300:])
 
 
@@ -122,7 +128,7 @@ def _call_setup(extension: LoadedExtension, tau: Any) -> None:
     try:
         setup(tau)
         extension.registered.append("setup")
-    except Exception:  # noqa: BLE001
+    except (Exception, SystemExit):  # noqa: BLE001
         extension.setup_error = traceback.format_exc(limit=5)[-300:]
 
 

@@ -69,11 +69,10 @@ async def test_load_composes_tools_and_system_prompt(hermetic) -> None:
 
 
 @pytest.mark.anyio
-async def test_load_binds_lean_tools_when_lean_dir_exists(hermetic) -> None:
-    (hermetic / "lean").mkdir()
+async def test_load_binds_the_lean_tools(hermetic) -> None:
     session = await _load(hermetic, FakeProvider("hi"))
     names = [d["name"] for d in (session.config.resolved_tools or [])]
-    assert {"lean_check", "lsp_goals", "retrieval_search"} <= set(names)
+    assert {"project_status", "fill_gaps", "try_proofs", "check_file", "disprove", "find_lemmas"} <= set(names)
 
 
 @pytest.mark.anyio
@@ -279,43 +278,43 @@ def test_provider_config_legacy_models_migration(tmp_path, monkeypatch) -> None:
 # ------------------------------------------------------- provider kind routing
 
 
-def test_provider_from_config_routes_by_kind(monkeypatch) -> None:
+def test_make_provider_routes_by_kind(monkeypatch) -> None:
     """ProviderConfig.kind must select a real per-backend adapter, not always
     OpenAICompatibleProvider."""
-    from agent import coding_session
     from agent.provider_config import ProviderConfig
+    from agent.providers import make_provider
     from agent.providers.anthropic import AnthropicProvider
     from agent.providers.openai_compatible import OpenAICompatibleProvider
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
-    anthropic = coding_session._provider_from_config(
+    anthropic = make_provider(
         ProviderConfig(name="claude", kind="anthropic",
                        base_url="https://api.anthropic.com"))
     assert isinstance(anthropic, AnthropicProvider)
     assert anthropic.api_key is None  # resolved lazily at request time
 
-    oai = coding_session._provider_from_config(
+    oai = make_provider(
         ProviderConfig(name="local", kind="openai_compatible",
                        base_url="http://localhost/v1"))
     assert isinstance(oai, OpenAICompatibleProvider)
 
-    codex = coding_session._provider_from_config(
+    codex = make_provider(
         ProviderConfig(name="codex", kind="openai_codex"))
     assert isinstance(codex, OpenAICompatibleProvider)
     assert codex.base_url == "https://api.openai.com/v1"
 
-    none_provider = coding_session._provider_from_config(None)
+    none_provider = make_provider(None)
     assert isinstance(none_provider, OpenAICompatibleProvider)
 
 
-def test_provider_from_config_forwards_compat_and_headers() -> None:
-    from agent import coding_session
+def test_make_provider_forwards_compat_and_headers() -> None:
     from agent.provider_config import OpenAICompatibleConfig, ProviderConfig
+    from agent.providers import make_provider
     from agent.providers.openai_compatible import OpenAICompatibleProvider
 
-    p = coding_session._provider_from_config(ProviderConfig(
+    p = make_provider(ProviderConfig(
         name="qwen-local",
         kind="openai_compatible",
         base_url="http://localhost/v1",

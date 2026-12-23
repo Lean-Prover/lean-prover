@@ -43,7 +43,8 @@ def render_conversation_transcript(
                 out.append(f"## Assistant\n\n{text}\n")
             if options.show_tool_calls and _attr(message, "tool_calls"):
                 for tc in _attr(message, "tool_calls") or ():
-                    out.append(f"- tool call: **{tc.name}**")
+                    tc_name = _attr(tc, "name") or "?"
+                    out.append(f"- tool call: **{tc_name}**")
                 out.append("")
         elif role == "compactionSummary":
             out.append(f"## Compaction\n\n{_attr(message, 'summary') or text}\n")
@@ -68,8 +69,15 @@ def _attr(message: Any, name: str) -> Any:
 
 def _text_of(message: Any) -> str:
     if isinstance(message, dict):
-        return str(message.get("content", ""))
-    return str(getattr(message, "text", "") or "")
+        val = message.get("content")
+        if val is None:
+            val = message.get("text", message.get("output", message.get("summary", "")))
+        return str(val or "")
+    for attr in ("text", "output", "summary", "content"):
+        val = getattr(message, attr, None)
+        if val is not None:
+            return str(val)
+    return ""
 
 
 def _indent_preview(text: str, max_chars: int) -> str:

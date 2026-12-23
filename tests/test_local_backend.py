@@ -159,6 +159,7 @@ async def test_local_slash_opens_screen(monkeypatch, tmp_path) -> None:
     from agent.tui.app import ProverApp
 
     monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr(LlamaCppBackend, "probe", lambda self: [])
     app = ProverApp()
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()

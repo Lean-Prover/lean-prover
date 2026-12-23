@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,8 @@ class TuiSettings:
 
     @classmethod
     def from_json(cls, data: dict) -> TuiSettings:
+        if not isinstance(data, dict):
+            return cls()
         base = cls()
         from .thinking import normalize_thinking_level
 
@@ -57,9 +60,21 @@ class TuiSettings:
         notif = str(data.get("notification") or base.notification)
         if notif not in ("auto", "bell", "off"):
             notif = base.notification
-        pane = int(data.get("problem_pane_width") or base.problem_pane_width)
+        raw_pane = data.get("problem_pane_width")
+        try:
+            pane = int(raw_pane) if raw_pane is not None and not isinstance(raw_pane, bool) else base.problem_pane_width
+        except (TypeError, ValueError):
+            pane = base.problem_pane_width
         pane = min(max(pane, PANE_MIN_WIDTH), PANE_MAX_WIDTH)
-        threshold = int(data.get("large_paste_threshold") or base.large_paste_threshold)
+        raw_threshold = data.get("large_paste_threshold")
+        try:
+            threshold = (
+                int(raw_threshold)
+                if raw_threshold is not None and not isinstance(raw_threshold, bool)
+                else base.large_paste_threshold
+            )
+        except (TypeError, ValueError):
+            threshold = base.large_paste_threshold
         threshold = max(200, threshold)
         return cls(
             auto_copy_selection=bool(data.get("auto_copy_selection", base.auto_copy_selection)),
@@ -102,16 +117,34 @@ def load_tui_settings() -> TuiSettings:
     if not path.exists():
         return TuiSettings()
     try:
-        return TuiSettings.from_json(json.loads(path.read_text(encoding="utf-8")))
-    except (json.JSONDecodeError, OSError, TypeError):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return TuiSettings.from_json(raw)
+    except (json.JSONDecodeError, OSError, TypeError, ValueError, AttributeError):
         return TuiSettings()
 
 
 def save_tui_settings(settings: TuiSettings) -> None:
-    """Persist TUI preferences as JSON (tau's save_tui_settings)."""
+    """Persist TUI preferences atomically as JSON (tau's save_tui_settings)."""
     path = tui_settings_path()
+    fd = -1
+    tmp: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(settings.to_json(), indent=2) + "\n", encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tui-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(json.dumps(settings.to_json(), indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
     except OSError:
-        pass
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass

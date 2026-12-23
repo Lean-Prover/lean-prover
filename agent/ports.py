@@ -108,6 +108,8 @@ class DefaultLeanRunner:
     def check_file(self, lean_file, lean_dir, timeout=60):
         from . import lean
 
+        if timeout != 60:
+            return lean.check_file(lean_file, lean_dir, timeout=timeout)
         return lean.check_file(lean_file, lean_dir)
 
     def parse_diagnostics(self, output):

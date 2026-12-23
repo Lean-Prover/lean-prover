@@ -10,6 +10,12 @@ from __future__ import annotations
 
 from typing import Any
 
+PROMPT = """You help with Lean 4 projects: stating theorems, proving them, and finding out what is wrong.
+
+Only Lean decides what is proved. Say that something is proved after `fill_gaps` or `check_file` has confirmed it, and \
+never change a statement to make it provable without saying so. Lemma names differ between versions of Mathlib, so look \
+them up with `find_lemmas`. When a statement may be false, `disprove` looks for a counterexample."""
+
 
 def build_system_prompt(
     tools: list | None = None,
@@ -25,7 +31,7 @@ def build_system_prompt(
     if custom_prompt:
         parts.append(custom_prompt)
     else:
-        parts.append("You are a helpful coding agent.")
+        parts.append(PROMPT)
 
     if context_files:
         for file in context_files:
@@ -35,7 +41,9 @@ def build_system_prompt(
                 parts.append(f"<context file=\"{path}\">\n{content}\n</context>")
 
     if skills:
-        parts.append(format_skills_for_prompt(skills))
+        formatted_skills = format_skills_for_prompt(skills)
+        if formatted_skills:
+            parts.append(formatted_skills)
 
     if extra_guidelines:
         parts.append(extra_guidelines)
@@ -48,8 +56,11 @@ def build_system_prompt(
 
 def format_skills_for_prompt(skills: list[Any]) -> str:
     """Format discovered skills for the system prompt (tau format_skills_for_prompt)."""
+    visible = [s for s in skills if not getattr(s, "disable_model_invocation", False)]
+    if not visible:
+        return ""
     lines = ["## Available Skills"]
-    for skill in skills:
+    for skill in visible:
         name = getattr(skill, "name", str(skill))
         desc = getattr(skill, "description", "")
         lines.append(f"- **{name}**: {desc}")

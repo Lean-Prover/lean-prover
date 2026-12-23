@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -19,6 +20,9 @@ from pathlib import Path
 from typing import Self
 from urllib.parse import quote
 
+from .lean import sandbox_cmd
+
+_THEOREM_RE = re.compile(r"(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|nonrec)\s+)*(?:theorem|lemma|example)\b")
 LSP_TIMEOUT = float(os.environ.get("PROVER_LSP_TIMEOUT", "90"))
 
 
@@ -38,6 +42,11 @@ def _tt_str(tt) -> str:
         if "group" in tt:
             return _tt_str(tt["group"])
     return ""
+
+
+def _width(line: str) -> int:
+    """The length of a line as the protocol counts it: `𝕜` is two units."""
+    return len(line.encode("utf-16-le")) // 2
 
 
 def format_goals(result: dict) -> str | None:
@@ -92,7 +101,8 @@ class LeanLSP:
                 msg = self._read_msg()
                 if msg is None:
                     return None
-                if msg.get("id") == rid:
+                # The server sends requests too, numbered 0, 1, 2… like ours.
+                if msg.get("id") == rid and "method" not in msg:
                     return msg
         finally:
             deadline.cancel()
@@ -138,9 +148,19 @@ class LeanLSP:
         """
         if self._proc and self._proc.poll() is None:
             try:
-                os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                pgid = os.getpgid(self._proc.pid)
+                # Guard against pgid <= 0 (killpg(0, ...) nukes our own group!)
+                # and against killing our own process group if start_new_session
+                # wasn't in effect or a PID was recycled.
+                if pgid > 0 and pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    self._proc.kill()
             except OSError:
-                self._proc.kill()
+                try:
+                    self._proc.kill()
+                except OSError:
+                    pass
         # The server is gone: the next one must see didOpen again.
         self._opened = False
 
@@ -149,7 +169,7 @@ class LeanLSP:
             return True
         try:
             self._proc = subprocess.Popen(
-                ["lake", "env", "lean", "--server"],
+                sandbox_cmd(["lake", "env", "lean", "--server"], self.lean_dir),
                 cwd=self.lean_dir,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -262,67 +282,18 @@ class LeanLSP:
 
         candidates = []
         if idx >= 0:
-            candidates.append((idx, len(lines[idx])))
-        for i, ln in enumerate(lines):
+            candidates.append((idx, _width(lines[idx])))
+        # Helper lemmas above the theorem have goals too: start at the theorem.
+        starts = [i for i, ln in enumerate(lines) if _THEOREM_RE.match(ln)]
+        first = starts[-1] if starts else 0
+        for i, ln in enumerate(lines[first:], first):
             if ":=" in ln and "by" in ln:
-                candidates.append((i, len(ln)))
+                candidates.append((i, _width(ln)))
         for line, char in candidates:
             goals = self.goals(line, char)
             if goals:
                 return goals
         return None
-
-    def run_tactic(
-        self,
-        text: str,
-        tactic: str,
-        line: int | None = None,
-        character: int | None = None,
-    ) -> str | None:
-        """Apply `tactic` virtually and return the resulting goal state.
-
-        Uses the Lean infoview's ``Lean.Widget.runTactic`` RPC: the tactic is
-        run against a snapshot of the goal at the given position (default: end
-        of the last non-empty line) without modifying the file. Returns the
-        formatted goals, or None on any failure — callers must treat it as
-        best-effort, exactly like `goal_at_end`.
-
-        NOTE: this RPC only exists in Lean ≥ v4.22. It is available on our
-        pinned v4.33.0 toolchain; it returns None on any failure.
-        """
-        with self._lock:
-            if not self.open_file():
-                return None
-            self.update(text)
-            lines = text.splitlines()
-            if line is None:
-                line = len(lines) - 1
-                while line >= 0 and not lines[line].strip():
-                    line -= 1
-            line = max(line, 0)
-            if character is None:
-                character = len(lines[line]) if line < len(lines) else 0
-
-            pos = {"line": line, "character": character}
-            td = {"uri": self.uri}
-            resp = self._request("$/lean/rpc/connect", {"uri": self.uri})
-            if resp is None or "error" in resp:
-                return None
-            sid = resp.get("result", {}).get("sessionId")
-            params = {"textDocument": td, "position": pos, "tactic": tactic}
-            resp = self._request(
-                "$/lean/rpc/call",
-                {
-                    "sessionId": sid,
-                    "method": "Lean.Widget.runTactic",
-                    "textDocument": td,
-                    "position": pos,
-                    "params": params,
-                },
-            )
-            if resp is None or "error" in resp or resp.get("result") is None:
-                return None
-            return format_goals(resp["result"])
 
     def close(self) -> None:
         with self._lock:

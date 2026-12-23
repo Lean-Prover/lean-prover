@@ -45,7 +45,7 @@ def _events(pid: str) -> list[dict]:
         {"event": "llm_request", "step": 1},
         {"event": "llm_response", "step": 1, "tokens": 10, "body": "  trivial"},
         {"event": "result", "proved": True, "steps": 1, "seconds": 0.5,
-         "tokens": 10, "cost": 0.0, "session_id": None, "stopped": False},
+         "tokens": 10, "cost_usd": 0.0125, "session_id": None, "stopped": False},
     ]
 
 
@@ -100,6 +100,7 @@ async def test_prove_selected_streams_events_into_panels() -> None:
         await pilot.pause()  # flush the queued _finish_row on the UI thread
         await pilot.pause()
         assert app.counts["proved"] == 1
+        assert app._live_cost == pytest.approx(0.0125)
         assert not app._run_active
         assert "PROVED" in _text(app.query_one("#log", SelectableRichLog))
 

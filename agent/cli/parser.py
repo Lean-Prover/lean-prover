@@ -8,8 +8,10 @@ so tests that monkeypatch ``agent.main.cmd_tui`` etc. keep working.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
+from ..cli_coding import add_chat_options
 from .common import _lazy_main
 
 _m = _lazy_main()
@@ -21,7 +23,16 @@ def cli(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     if args.cmd is None:
         return _m.cmd_tui(argparse.Namespace(parallel=1))
-    sys.exit(args.fn(args))
+    try:
+        rc = args.fn(args)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # `prover usage | head`
+        rc = 0
+    except (OSError, ValueError) as exc:      # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        print(f"prover {args.cmd}: {exc}", file=sys.stderr)
+        rc = 2
+    sys.exit(rc)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -59,6 +70,12 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="disable JSONL session recording")
     p.add_argument("--output", choices=["text", "json", "transcript"], default="text",
                    help="output mode: text (default summary), json event stream, or transcript")
+    p.add_argument("--hint", default="", help="advice for the model, such as 'use induction on n'")
+    p.add_argument("--context", action="append", metavar="FILE",
+                   help="file the model should read first, such as a paper proof (repeatable)")
+    p.add_argument("--models", default=None, metavar="A,B",
+                   help="use this model; with several, all of them work at once and the first proof wins")
+    p.add_argument("--link", action="store_true", help="also print a link that opens the proof in Lean's web editor")
     p.set_defaults(fn=_m.cmd_prove)
 
     a = sub.add_parser("ask", help="single theorem request, JSON on stdout (script-friendly)")
@@ -68,7 +85,63 @@ def _build_parser() -> argparse.ArgumentParser:
     a.add_argument("--adaptive", action="store_true")
     a.add_argument("--no-goal-feedback", action="store_true")
     a.add_argument("--no-record", action="store_true")
+    a.add_argument("--hint", default="", help="advice for the model, such as 'use induction on n'")
+    a.add_argument("--context", action="append", metavar="FILE",
+                   help="file the model should read first, such as a paper proof (repeatable)")
+    a.add_argument("--models", default=None, metavar="A,B",
+                   help="use this model; with several, all of them work at once and the first proof wins")
     a.set_defaults(fn=_m.cmd_ask)
+
+    fl = sub.add_parser("fill", help="fill the `sorry` gaps in a Lean file of your own project")
+    fl.add_argument("target", help="File.lean, File.lean:theorem or File.lean:LINE")
+    fl.add_argument("--no-model", action="store_true", help="use Lean's own automation only (free)")
+    fl.add_argument("--model", default=None, help="model to use (default: PROVER_MODEL)")
+    fl.add_argument("--max-steps", type=int, default=8, help="model attempts per gap (default 8)")
+    fl.add_argument("--hint", default="", help="advice for the model, such as 'use induction on n'")
+    fl.add_argument("--context", action="append", metavar="FILE",
+                    help="file the model should read first, such as a paper proof (repeatable)")
+    fl.add_argument("-p", "--parallel", type=int, default=4, help="gaps to work on at once (default 4)")
+    fl.add_argument("--dry-run", action="store_true", help="show the change without writing it")
+    fl.add_argument("-o", "--output", default=None, metavar="FILE", help="write the result to another file")
+    fl.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    fl.set_defaults(fn=_m.cmd_fill)
+
+    ck = sub.add_parser("check", help="verify a finished Lean file: no gaps, no added axioms, same statements")
+    ck.add_argument("files", nargs="+", metavar="File.lean")
+    ck.add_argument("--against", default=None, metavar="Spec.lean",
+                    help="file with the statements that must be proved, each ending in `sorry`")
+    ck.add_argument("--no-replay", action="store_true", help="skip the second run through Lean's kernel")
+    ck.add_argument("--timeout", type=int, default=600, help="seconds per step (default 600)")
+    ck.add_argument("--github", action="store_true", help="print GitHub Actions annotations")
+    ck.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    ck.set_defaults(fn=_m.cmd_check)
+
+    dp = sub.add_parser("disprove", help="look for a counterexample to a statement")
+    dp.add_argument("target", help="a Lean statement, or File.lean[:theorem|:LINE] to test its gaps")
+    dp.add_argument("--cases", type=int, default=2000, help="how many cases to test (default 2000)")
+    dp.add_argument("--max-steps", type=int, default=0,
+                    help="if no counterexample turns up, let the model try to prove the opposite")
+    dp.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    dp.set_defaults(fn=_m.cmd_disprove)
+
+    sh = sub.add_parser("shorten", help="shorten the proofs in a Lean file")
+    sh.add_argument("target", help="File.lean or File.lean:theorem")
+    sh.add_argument("--seconds", type=int, default=300, help="time to spend looking (default 300)")
+    sh.add_argument("--dry-run", action="store_true", help="show the change without writing it")
+    sh.add_argument("-o", "--output", default=None, metavar="FILE", help="write the result to another file")
+    sh.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    sh.set_defaults(fn=_m.cmd_shorten)
+
+    st = sub.add_parser("status", help="what a project still has to prove, the most needed gaps first")
+    st.add_argument("path", nargs="?", default=".", help="the project, or a file in it (default: this folder)")
+    st.add_argument("--map", default=None, metavar="FILE.html", help="draw a map: what is proved, what is missing, what waits for it")
+    st.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    st.set_defaults(fn=_m.cmd_status)
+
+    wt = sub.add_parser("steps", help="show what is left to prove after every line of a proof")
+    wt.add_argument("target", help="File.lean, File.lean:theorem or File.lean:LINE")
+    wt.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    wt.set_defaults(fn=_m.cmd_steps)
 
     b = sub.add_parser("bench", help="run the benchmark suite")
     b.add_argument("--problems", default="benchmark/problems.json")
@@ -122,16 +195,28 @@ def _build_parser() -> argparse.ArgumentParser:
     sy.set_defaults(fn=_m.cmd_synth)
 
     lbn = sub.add_parser("lean-baseline",
-                         help="no-LLM baseline: how many problems Lean itself solves "
-                              "(one `lake env lean` per problem)")
+                         help="no-LLM baseline: how many problems need no model")
     lbn.add_argument("--problems", default="benchmark/problems.json")
-    lbn.add_argument("--out", default="benchmark/lean_baseline.json")
-    lbn.add_argument("--tactic", default="prover_finish",
-                     help="native tactic: prover_finish (hammers) | prover_search (bounded search)")
+    lbn.add_argument("--out", default=None,
+                     help="JSON report (default benchmark/automation_baseline.json, or "
+                          "benchmark/lean_baseline.json for the native tactics)")
+    lbn.add_argument("--tactic", default="automation",
+                     help="automation (what `prove` tries before it asks a model, default) | "
+                          "prover_finish (hammers of ProverSupport) | prover_search (its bounded search)")
+    lbn.add_argument("--parallel", type=int, default=1,
+                     help="problems at the same time (each needs about 4 GB with Mathlib)")
     lbn.add_argument("--timeout", type=int, default=120)
+    lbn.add_argument("--search-budget", type=int, default=1000,
+                     help="prover_search node budget (default 1000)")
+    lbn.add_argument("--search-depth", type=int, default=3,
+                     help="prover_search depth (default 3)")
     lbn.add_argument("--start", type=int, default=1, help="resume from problem N (1-indexed)")
+    lbn.add_argument("--resume", action="store_true", help="try only the problems that the report does not have yet")
+    lbn.add_argument("--results", default=None, metavar="FILE", help="also write a short version for the website")
+    lbn.add_argument("--report-only", metavar="REPORT_JSON", default=None,
+                     help="load a finished report and print summary/breakdown")
     lbn.add_argument("--validate", action="store_true",
-                     help="Comparator validation after baseline (axiom injection check)")
+                     help="kept for old scripts: every result is audited now")
     lbn.set_defaults(fn=_m.cmd_lean_baseline)
 
     sl = sub.add_parser("synth-lean",
@@ -170,8 +255,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sr = sub.add_parser("search",
                         help="beam/tree search over the repair loop (progress-pruned frontier)")
     sr.add_argument("--problems", default="benchmark/problems.json")
-    sr.add_argument("--beam", type=int, default=3, help="beam width (frontier size)")
-    sr.add_argument("--max-steps", type=int, default=20)
+    sr.add_argument("--beam", type=int, default=3, help="attempts kept, and model replies per round")
+    sr.add_argument("--max-steps", type=int, default=20, help="rounds")
     sr.add_argument("--limit", type=int, default=None)
     sr.add_argument("--out", default="benchmark/search_report.json")
     sr.set_defaults(fn=_m.cmd_search)
@@ -179,6 +264,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ft = sub.add_parser("finetune",
                         help="LoRA data prep (--prepare, default) or Lean fidelity "
                              "certification of training data (--fidelity)")
+    ft.add_argument("--prepare", action="store_true",
+                    help="normalize SFT JSONL to chat format + LoRA launcher (default)")
     ft.add_argument("--fidelity", action="store_true",
                     help="re-prove every training entry with real Lean; "
                          "write certified subset + report")
@@ -213,12 +300,8 @@ def _build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("rpc", help="run the native RPC JSONL stdio loop")
     rp.set_defaults(fn=_m.cmd_rpc)
 
-    ch = sub.add_parser("chat", help="open a CodingSession REPL (Tau chat parity)")
-    ch.add_argument("--model", default=None,
-                    help="model name (default: resolved PROVER_MODEL / TUI-active)")
-    ch.add_argument("--provider", default="")
-    ch.add_argument("--cwd", default=None)
-    ch.add_argument("--session-id", default=None)
+    ch = sub.add_parser("chat", help="talk with a model that can read, prove and change files of a Lean project")
+    add_chat_options(ch)
     ch.set_defaults(fn=_m.cmd_chat)
 
     ex = sub.add_parser("export", help="export a recorded session transcript")

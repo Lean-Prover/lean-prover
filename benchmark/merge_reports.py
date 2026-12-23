@@ -8,8 +8,33 @@ Usage: python3 benchmark/merge_reports.py [retry_report.json] [main report.json]
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> int:
@@ -19,11 +44,14 @@ def main() -> int:
     if not retry_path.exists():
         print(f"retry report not found: {retry_path}", file=sys.stderr)
         return 1
+    if not main_path.exists():
+        print(f"main report not found: {main_path}", file=sys.stderr)
+        return 1
 
-    main = json.loads(main_path.read_text())
-    retry = json.loads(retry_path.read_text())
+    main_report = json.loads(main_path.read_text(encoding="utf-8"))
+    retry = json.loads(retry_path.read_text(encoding="utf-8"))
 
-    by_id = {r["id"]: r for r in main["results"]}
+    by_id = {r["id"]: r for r in main_report["results"]}
     flips = []
     unchanged = 0
     for r in retry["results"]:
@@ -37,17 +65,20 @@ def main() -> int:
             unchanged += 1
 
     # Rebuild the results in the original order with the merged entries.
-    order = [x["id"] for x in main["results"]]
-    main["results"] = [by_id[i] for i in order]
+    order = [x["id"] for x in main_report["results"]]
+    main_report["results"] = [by_id[i] for i in order]
 
-    solved = sum(1 for r in main["results"] if r["proved"])
-    main["score"] = solved
-    main["total_tokens"] = sum(r.get("tokens", 0) for r in main["results"])
-    main["total_cost_usd"] = round(sum(r.get("cost_usd", 0.0) for r in main["results"]), 6)
+    solved = sum(1 for r in main_report["results"] if r["proved"])
+    main_report["score"] = solved
+    main_report["total"] = len(main_report["results"])
+    main_report["total_tokens"] = sum(r.get("tokens", 0) for r in main_report["results"])
+    main_report["total_cost_usd"] = round(
+        sum(r.get("cost_usd", 0.0) for r in main_report["results"]), 6
+    )
 
-    main_path.write_text(json.dumps(main, indent=2))
+    _atomic_write_text(main_path, json.dumps(main_report, indent=2, ensure_ascii=False))
     print(f"merged {len(retry['results'])} retry results into {main_path}")
-    print(f"new score: {solved}/{main['total']}")
+    print(f"new score: {solved}/{main_report['total']}")
     if flips:
         print(f"flips ({len(flips)}): {', '.join(flips)}")
     else:

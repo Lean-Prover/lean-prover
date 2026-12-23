@@ -13,7 +13,9 @@ get the generic ``PROVER_MODEL``.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 
 from . import llm
 
@@ -23,9 +25,10 @@ def _float_env(name: str) -> float | None:
     if raw is None:
         return None
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         return None
+    return val if math.isfinite(val) and val >= 0.0 else None
 
 
 def _int_env(name: str) -> int | None:
@@ -33,9 +36,10 @@ def _int_env(name: str) -> int | None:
     if raw is None:
         return None
     try:
-        return int(raw)
+        val = int(raw)
     except ValueError:
         return None
+    return val if val >= 1 else None
 
 
 def select(
@@ -51,10 +55,10 @@ def select(
     are only present when an env override exists (callers fall back to their
     own defaults otherwise).
     """
-    tier = difficulty.upper() if difficulty else ""
+    tier = re.sub(r"\W+", "_", difficulty.strip()).strip("_").upper() if difficulty else ""
     cfg: dict = {}
     model_name = (
-        os.getenv(f"PROVER_MODEL_{tier}")
+        (os.getenv(f"PROVER_MODEL_{tier}") if tier else None)
         or model
         or llm.model()
     )

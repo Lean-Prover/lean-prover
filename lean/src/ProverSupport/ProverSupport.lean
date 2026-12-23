@@ -30,23 +30,23 @@ def hammerNames : List String :=
   ["grind", "simp", "ring", "omega", "linarith", "nlinarith", "norm_num",
    "decide", "tauto", "aesop", "positivity", "bv_decide", "trivial"]
 
-/-- Try one hammer; goals are untouched when it fails or is unknown. -/
-def tryHammer (name : String) : TacticM Unit := do
-  let stx := Lean.Parser.runParserCategory (← getEnv) `tactic name
-  match stx with
-  | .ok s => try evalTactic s catch _ => pure ()
-  | .error _ => pure ()
+/-- Try one hammer; goals are untouched when it fails, is unknown, or runs out of
+heartbeats or stack. With `fresh` it has heartbeats of its own. -/
+def tryHammer (name : String) (fresh : Bool) : TacticM Unit := do
+  let .ok stx := Lean.Parser.runParserCategory (← getEnv) `tactic s!"all_goals (try {name})" | return
+  let saved ← saveState
+  let run := evalTactic stx
+  tryCatchRuntimeEx (if fresh then withCurrHeartbeats run else run) fun _ => saved.restore
+
+/-- The hammer chain, until all goals are closed (or the chain is spent). -/
+def hammer (fresh : Bool) : TacticM Unit := do
+  for name in hammerNames do
+    if (← getGoals).isEmpty then
+      return
+    tryHammer name fresh
 
 /-- Run the hammer chain until all goals are closed (or the chain is spent). -/
-elab "prover_finish" : tactic => do
-  for name in hammerNames do
-    let goals ← getGoals
-    if goals.isEmpty then
-      return
-    tryHammer name
-    let goals' ← getGoals
-    if goals'.isEmpty then
-      return
+elab "prover_finish" : tactic => hammer (fresh := true)
 
 /-- Are there no unsolved goals left? -/
 def noGoals : TacticM Bool := do
@@ -70,7 +70,7 @@ def localVarIds : TacticM (List (Ident × Bool)) := do
   let mut props : List (Ident × Bool) := []
   let mut data : List (Ident × Bool) := []
   for l in decl.lctx do
-    if l.isLet then
+    if l.isLet || l.isImplementationDetail then
       continue
     let isP ← isProp l.type
     let id := mkIdent l.userName
@@ -93,12 +93,13 @@ variables, then `subst`, then `use` witnesses for existential goals, then
 `simp_all` — every branch with full backtracking, depth-capped.
 `budget` bounds the total number of search nodes so the tactic always
 terminates regardless of the heartbeat limit. -/
-partial def proverSearchDepth (budget : Nat) (depth : Nat) : TacticM Unit := do
-  if budget == 0 then
+partial def proverSearchDepth (budget : IO.Ref Nat) (depth : Nat) : TacticM Unit := do
+  if (← budget.get) == 0 then
     throwError "prover_search: budget exhausted"
+  budget.modify (· - 1)
   if ← noGoals then
     return
-  if ← closeWith (evalTactic (← `(tactic| prover_finish))) then
+  if ← closeWith (hammer (fresh := false)) then      -- all nodes share the heartbeats
     return
   if depth == 0 then
     throwError "prover_search: depth exhausted"
@@ -109,20 +110,20 @@ partial def proverSearchDepth (budget : Nat) (depth : Nat) : TacticM Unit := do
     let et := elimTargetOf id
     if ← closeWith do
       evalTactic (← `(tactic| cases $et:elimTarget))
-      proverSearchDepth (budget - 1) (depth - 1) then
+      proverSearchDepth budget (depth - 1) then
       return
   -- B3: induction on data variables
   for id in ← dataVarIds do
     let et := elimTargetOf id
     if ← closeWith do
       evalTactic (← `(tactic| induction $et:elimTarget))
-      proverSearchDepth (budget - 1) (depth - 1) then
+      proverSearchDepth budget (depth - 1) then
       return
   -- B4: substitute along loop equations `x = t` / `t = x` with `x` a local var
   for (id, _) in ← localVarIds do
     let ok ← closeWith do
       evalTactic (← `(tactic| subst $id))
-      proverSearchDepth (budget - 1) (depth - 1)
+      proverSearchDepth budget (depth - 1)
     if ok then
       return
   -- B5: witness search for existential goals (`use v`, `use v * w`, `use v + w`,
@@ -144,12 +145,12 @@ partial def proverSearchDepth (budget : Nat) (depth : Nat) : TacticM Unit := do
     for t in candidates do
       if ← closeWith do
         evalTactic t
-        proverSearchDepth (budget - 1) (depth - 1) then
+        proverSearchDepth budget (depth - 1) then
         return
   -- B6: simplifier over the whole context, then recurse
   if ← closeWith do
     evalTactic (← `(tactic| simp_all))
-    proverSearchDepth (budget - 1) (depth - 1) then
+    proverSearchDepth budget (depth - 1) then
     return
   throwError "prover_search: nothing closed at depth {depth}"
 
@@ -170,6 +171,6 @@ elab "prover_search" n:(num)? : tactic => do
   let depth := match n with
     | some s => s.getNat
     | none => 3
-  proverSearchDepth budget depth
+  proverSearchDepth (← IO.mkRef budget) depth
 
 end ProverSupport

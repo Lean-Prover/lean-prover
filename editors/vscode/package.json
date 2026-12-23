@@ -1,0 +1,54 @@
+{
+  "name": "lean-prover",
+  "displayName": "Prover for Lean 4",
+  "description": "Fill gaps, look for counterexamples, check and shorten Lean 4 proofs.",
+  "publisher": "lean-prover",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Other"],
+  "keywords": ["lean", "lean4", "theorem proving", "sorry"],
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onLanguage:lean4", "onLanguage:lean"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "Checking a Lean file can run code from it." },
+    "virtualWorkspaces": { "supported": false, "description": "Lean needs the files on disk." }
+  },
+  "contributes": {
+    "commands": [
+      { "command": "prover.fill", "title": "Fill the gap at the cursor", "category": "Prover" },
+      { "command": "prover.fillFile", "title": "Fill all gaps in this file", "category": "Prover" },
+      { "command": "prover.disprove", "title": "Look for a counterexample at the cursor", "category": "Prover" },
+      { "command": "prover.check", "title": "Check this file", "category": "Prover" },
+      { "command": "prover.shorten", "title": "Shorten the proof at the cursor", "category": "Prover" },
+      { "command": "prover.status", "title": "Show a map of what this project still has to prove", "category": "Prover" }
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "prover.fill", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.fillFile", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.disprove", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.check", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.shorten", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.status", "when": "editorLangId =~ /^lean4?$/" }
+      ]
+    },
+    "configuration": {
+      "title": "Prover",
+      "properties": {
+        "prover.command": {
+          "type": "string",
+          "default": "prover",
+          "scope": "machine",
+          "description": "How to start Prover. Give the full path if it is not on your PATH, such as /home/me/lean-prover/.venv/bin/prover."
+        },
+        "prover.useModel": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask the model when Lean's own automation does not fill a gap. Without a key only automation is used."
+        }
+      }
+    }
+  }
+}

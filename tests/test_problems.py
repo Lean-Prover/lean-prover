@@ -115,7 +115,6 @@ def test_dir_digest_stable_and_content_sensitive(tmp_path: Path) -> None:
 def test_benchmark_corpus_consistent() -> None:
     """The committed eval corpus stays internally consistent (no contamination)."""
     import json as _json
-
     import tomllib
 
     from agent.problems import (

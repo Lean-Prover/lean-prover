@@ -92,3 +92,40 @@ def test_transcript_renderer_marks_failed_finish() -> None:
     r = TranscriptRenderer()
     r.render(_rec("result", proved=False, steps=1, seconds=1.0))
     assert r.finish() is False
+
+
+REFUTED = {"values": [["n", "4"]], "proof": "by decide", "lean": "example : ¬ (4 : Nat) < 4 := by decide"}
+
+
+def test_text_renderer_prints_the_whole_proof_not_the_sketch(capsys) -> None:
+    r = FinalTextRenderer()
+    r.render(_rec("llm_response", step=1, body="  have h : 1 = 1 := sorry\n  exact h"))
+    r.render(_rec("result", proved=True, steps=2, seconds=1.0, proof="theorem t : 1 = 1 := by\n  exact rfl"))
+    assert r.finish() is True
+    assert capsys.readouterr().out == "theorem t : 1 = 1 := by\n  exact rfl\n"
+
+
+def test_text_renderer_says_why_a_statement_is_false(capsys) -> None:
+    r = FinalTextRenderer()
+    r.render(_rec("result", proved=False, steps=0, seconds=1.0, refutation=REFUTED))
+    assert r.finish() is False
+    assert "counterexample n = 4" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("record", "expected"), [
+    ({"proved": True, "proof": "theorem t : True := by\n  trivial\n"}, [("Proof", "theorem t : True := by\n  trivial")]),
+    ({"proved": False, "refutation": REFUTED}, [("Refutation", REFUTED["lean"])]),
+    ({"proved": False, "best_attempt": "  simp", "open_goals": "⊢ a = b"}, [("Best attempt", "  simp"), ("Still open", "⊢ a = b")]),
+    ({"proved": False, "error": "the statement does not compile"}, [("Problem", "the statement does not compile")]),
+    ({"proved": False}, []),
+])
+def test_findings(record, expected) -> None:
+    assert events.findings(record) == expected
+
+
+def test_lines_for_people() -> None:
+    assert "counterexample n = 4" in events.format(_rec("refuted", values=[["n", "4"]], proof="by decide"))
+    assert events.format(_rec("hammer", i=1, total=1, tactic="automation", ok=False)) == \
+        "  Lean's automation alone does not prove it"
+    assert events.format(_rec("hammer", i=1, total=1, tactic="intro x\n  simp", ok=True)) == "  [hammer 1/1] `intro x; simp` ✓"
+    assert events.format(_rec("extend", from_steps=4, to_steps=6, reason="")) == "  still making progress: 2 more steps"

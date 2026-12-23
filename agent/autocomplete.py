@@ -73,7 +73,7 @@ def build_completion_state(
     """
     state = CompletionState()
     stripped = text.strip()
-    if stripped.startswith(("/resume ", "/fork ", "/branch ")):
+    if stripped.startswith(("/resume ", "/fork ", "/branch ", "/usage ")):
         _, _, partial = stripped.partition(" ")
         partial = partial.strip().lower()
         matches = [s for s in session_ids if s.lower().startswith(partial)]
@@ -104,20 +104,24 @@ def command_completions(
     by_search: list[tuple[str, str]] = []
     seen: set[str] = set()
     for command in registry.list_commands():
-        for display, description in _alias_completions(command):
+        names = _alias_completions(command)
+        if not prefix:  # the full list names every command once
+            names = [(f"/{command.name}", command.description)]
+        for display, description in names:
             if display not in seen and display.removeprefix("/").lower().startswith(prefix):
                 direct.append((display, description))
                 seen.add(display)
         for term in command.search_terms:
             if (
-                term.lower().startswith(prefix)
+                prefix
+                and term.lower().startswith(prefix)
                 and f"/{command.name}" not in seen
             ):
                 by_search.append((f"/{command.name}", f"{command.description} [{term}]"))
                 seen.add(f"/{command.name}")
     direct.sort(key=lambda item: item[0])
     by_search.sort(key=lambda item: item[0])
-    return (*direct, *by_search)[:max_items]
+    return list((*direct, *by_search)[:max_items])
 
 
 def _alias_completions(command: SlashCommand) -> list[tuple[str, str]]:

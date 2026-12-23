@@ -8,6 +8,7 @@ wheel with loader quirks).
 from __future__ import annotations
 
 import re
+from importlib import metadata
 from pathlib import Path
 
 _FALLBACK_VERSION = "0.1.0"
@@ -22,4 +23,7 @@ def current_version() -> str:
             return match.group(1)
     except OSError:
         pass
-    return _FALLBACK_VERSION
+    try:
+        return metadata.version("lean-prover")
+    except metadata.PackageNotFoundError:
+        return _FALLBACK_VERSION

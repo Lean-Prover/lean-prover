@@ -16,24 +16,39 @@ import sys
 from pathlib import Path
 
 
+def _toml_basic_string(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)
+
+
 def toml_quote(s: str) -> str:
-    return '"""' + s.replace("\\", "\\\\").replace('"""', '\\"""') + '"""'
+    if "\n" not in s:
+        return _toml_basic_string(s)
+    escaped = s.replace("\\", "\\\\").replace('"""', '\\"""')
+    if escaped.endswith('"'):
+        escaped = escaped[:-1] + '\\"'
+    return '"""\n' + escaped + '"""'
+
+
+def _safe_filename(name: str, label: str) -> str:
+    if not name or "/" in name or "\\" in name or ".." in name:
+        raise ValueError(f"unsafe {label}: {name!r}")
+    return name
 
 
 def problem_to_toml(p: dict) -> str:
     lines = [
-        f"id = {toml_quote(p['id'])}",
-        f"difficulty = {toml_quote(p['difficulty'])}",
+        f"id = {_toml_basic_string(p['id'])}",
+        f"difficulty = {_toml_basic_string(p['difficulty'])}",
         f"statement_revision = {int(p.get('statement_revision', 1))}",
     ]
     if p.get("tags"):
-        lines.append("tags = [" + ", ".join(toml_quote(t) for t in p["tags"]) + "]")
+        lines.append("tags = [" + ", ".join(_toml_basic_string(t) for t in p["tags"]) + "]")
     if p.get("source"):
-        lines.append(f"source = {toml_quote(p['source'])}")
+        lines.append(f"source = {_toml_basic_string(p['source'])}")
     if not p.get("visible", True):
         lines.append("visible = false")
     if p.get("status", "active") != "active":
-        lines.append(f"status = {toml_quote(p['status'])}")
+        lines.append(f"status = {_toml_basic_string(p['status'])}")
     # statement LAST: multi-line literal keeps the trailing `sorry` readable.
     lines.append(f"statement = {toml_quote(p['statement'])}")
     return "\n".join(lines) + "\n"
@@ -47,28 +62,31 @@ def main(argv: list[str] | None = None) -> int:
                     help="also write a frozen set manifest sets/<name>.toml")
     args = ap.parse_args(argv)
 
-    problems = json.loads(Path(args.json_path).read_text())
+    problems = json.loads(Path(args.json_path).read_text(encoding="utf-8"))
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     for p in problems:
-        (out / f"{p['id']}.toml").write_text(problem_to_toml(p))
+        pid = _safe_filename(str(p["id"]), "problem id")
+        (out / f"{pid}.toml").write_text(problem_to_toml(p), encoding="utf-8")
     print(f"wrote {len(problems)} manifests to {out}")
 
     if args.set_name:
+        set_name = _safe_filename(args.set_name, "set name")
         sets_dir = out.parent / "sets"
         sets_dir.mkdir(exist_ok=True)
         entries = "\n".join(
-            f"{{ id = \"{p['id']}\", revision = {int(p.get('statement_revision', 1))} }},"
+            f"{{ id = {_toml_basic_string(str(p['id']))}, revision = {int(p.get('statement_revision', 1))} }},"
             for p in problems
         )
-        (sets_dir / f"{args.set_name}.toml").write_text(
+        (sets_dir / f"{set_name}.toml").write_text(
             "# Frozen eval set: append-only once published. A revision here that\n"
             "# no longer matches its problem invalidates old scores loudly.\n"
-            f"name = \"{args.set_name}\"\n"
+            f"name = {_toml_basic_string(set_name)}\n"
             "frozen = true\n"
-            "problems = [\n" + entries + "\n]\n"
+            "problems = [\n" + entries + "\n]\n",
+            encoding="utf-8",
         )
-        print(f"frozen set: {sets_dir / (args.set_name + '.toml')}")
+        print(f"frozen set: {sets_dir / (set_name + '.toml')}")
     return 0
 
 

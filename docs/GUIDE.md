@@ -1,360 +1,530 @@
-# lean-prover — Full Guide
+# Guide
 
-An agent that writes Lean 4 proofs. Give it a theorem; it loops
-(LLM draft → `lake build` → parse errors → patch) until the proof
-type-checks. Nothing counts as proved until Lean's kernel accepts it.
+The README says what Prover is and how to start. This page goes through it
+slowly: setup, a first proof, your own project, the terminal app, benchmarks,
+settings, and what to do when something fails.
+
+1. [Setup](#1-setup)
+2. [A first proof](#2-a-first-proof)
+3. [Your own Lean project](#3-your-own-lean-project)
+4. [Working with a model](#4-working-with-a-model)
+5. [The terminal app](#5-the-terminal-app)
+6. [Benchmarks](#6-benchmarks)
+7. [Training data](#7-training-data)
+8. [Settings and files](#8-settings-and-files)
+9. [When something fails](#9-when-something-fails)
 
 ---
 
-## 1. Install prerequisites
+## 1. Setup
 
-### Lean 4 toolchain (elan + lake)
+### Lean and Mathlib
 
 ```bash
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
-source ~/.bashrc        # or restart your shell
-lean --version
-lake --version
-```
+source ~/.bashrc                # or open a new shell
 
-### Mathlib (the math library — needed for ring/linarith/norm_num/Even/∑)
-
-```bash
-cd ~/Code/lean-prover/lean
-lake update             # fetches mathlib (pinned to v4.33.0 in lakefile.toml)
-lake exe cache get      # downloads prebuilt oleans (~10 min first time)
-lake build              # verify it compiles
+cd lean
+lake update                     # fetches Mathlib v4.33.0
+lake exe cache get              # downloads it compiled: about 10 minutes, once
+lake build
 cd ..
 ```
 
-> After this, each agent step compiles in seconds. Without the cache,
-> every build would recompile Mathlib from source (~1 hour).
+Without `lake exe cache get`, Lean compiles all of Mathlib itself, which takes
+an hour or more. If you already have a Lean project with Mathlib, you can use
+that one instead: `export PROVER_LEAN_DIR=/path/to/project`.
 
-### Python agent
+### Prover
 
 ```bash
-cd ~/Code/lean-prover
-pip install -e .        # installs the `prover` CLI
+pip install -e ".[tui]"         # without [tui]: no terminal app
+prover version
 ```
+
+### A model
+
+Without a model, `prover` still proves whatever Lean's automation can do, and
+`status`, `fill`, `check`, `disprove`, `shorten` and `steps` work too. With one,
+set two or three variables:
+
+| Endpoint | `OPENAI_BASE_URL` | `PROVER_MODEL` |
+|---|---|---|
+| OpenAI | (leave it out) | `gpt-4o`, … |
+| Claude | (leave it out; set `ANTHROPIC_API_KEY`) | `claude-opus-5-6` |
+| OpenCode Zen | `https://opencode.ai/zen/v1` | `big-pickle` |
+| TokenRouter | `https://api.tokenrouter.com/v1` | `qwen/qwen3.8-max-free` |
+| Particle AI | `https://api.particle.ai/v1` | `glm-5.3-flash` |
+| Hugging Face endpoint | `https://<your-endpoint>.endpoints.huggingface.cloud/v1` | `Qwen/Qwen3.8-27B` |
+| Ollama | `http://localhost:11434/v1` | the name you pulled |
+| llama.cpp | see [local models](#local-models) | |
+
+The key goes into `OPENAI_API_KEY` (any text for servers that want none). Put
+the lines into `~/.bashrc`, or keep several endpoints as profiles: `m` in the
+terminal app.
+
+Claude Opus 5.6 is only available to organizations that keep data for 30 days;
+with zero data retention, use `claude-opus-5-5`.
+
+### Local models
+
+Prover talks to a llama.cpp server that you start yourself:
+
+```bash
+llama-server --models-max 1 --parallel 1 --flash-attn auto
+
+prover local configure --url http://127.0.0.1:8080
+prover local                    # is it there, which models does it have?
+prover local doctor             # one real request
+prover local use --model <id>   # prove with it from now on
+prover local reset              # forget these settings; the server is not touched
+```
+
+`--url` wins over the saved address, which wins over `LLAMA_BASE_URL`. A key is
+read from the saved settings, then from `LLAMA_API_KEY`.
 
 ---
 
-## 2. Configure the LLM
-
-The agent speaks the OpenAI-compatible API. Free Qwen options (tested):
-
-**TokenRouter (primary):**
-```bash
-export OPENAI_BASE_URL=https://api.tokenrouter.com/v1
-export OPENAI_API_KEY=<your tokenrouter key>
-export PROVER_MODEL=qwen/qwen3.8-max-free
-```
-
-**HuggingFace endpoint (backup):**
-```bash
-export OPENAI_BASE_URL=https://g9hnto0u7lvbu837.us-east-2.aws.endpoints.huggingface.cloud/v1
-export OPENAI_API_KEY=not-needed
-export PROVER_MODEL=Qwen/Qwen3.8-27B
-```
-
-**Particle AI:**
-```bash
-export OPENAI_BASE_URL=https://api.particle.ai/v1
-export OPENAI_API_KEY=<your particle key>
-export PROVER_MODEL=glm-5.3-flash
-```
-
-Put these in `~/.bashrc` or a `.env` you source. Any OpenAI-compatible
-endpoint works (DashScope, OpenRouter, Groq, Particle AI, local Ollama/vLLM).
-
----
-
-## 3. First proof
+## 2. A first proof
 
 ```bash
-prover prove "theorem sq_nonneg (x : ℤ) : 0 ≤ x ^ 2 := by sorry"
+prover prove "theorem t (a b : ℤ) (h : a + b = 0) : a ^ 2 = b ^ 2" --link
 ```
 
-What happens:
-1. The statement is written to `lean/src/Prover.lean` (with `import Mathlib` + `import ProverSupport` prepended)
-2. `lake env lean --check` runs → fails on `sorry`
-3. Diagnostics are parsed (file:line:col + surrounding source)
-4. The LLM gets the errors and returns a corrected file
-5. Repeat until `lake build` succeeds → **PROVED ∎**
+This one needs no model. After the log (`` [hammer 1/1] `grind` ✓ ``, `PROVED ∎`)
+comes the finished file, and with `--link` a link that opens it in Lean's web
+editor:
 
-Expected output:
-```
-Proving:
-theorem sq_nonneg (x : ℤ) : 0 ≤ x ^ 2 := by sorry
-
-  [step 1] 1 diagnostics
-  [step 2] PROVED ∎
-
-proved=True steps=2 time=14.3s
-
+```lean
 import Mathlib
 
 open BigOperators Nat Finset
 
-theorem sq_nonneg (x : ℤ) : 0 ≤ x ^ 2 := by
-  exact sq_nonneg x
+theorem t (a b : ℤ) (h : a + b = 0) : a ^ 2 = b ^ 2 := by
+  grind
 ```
+
+A false statement ends the run at once, whatever the model would have said:
+
+```
+$ prover prove "theorem small (n : ℕ) : n * n < 20"
+  FALSE: counterexample n = 5
+Lean accepts this refutation:
+
+example : ¬ (∀ (n : ℕ), n * n < 20) :=
+  fun h => absurd (@h 5) (by decide)
+```
+
+If neither happens, the model gets the statement, the open goals and what
+automation has tried, and the log shows each of its attempts with Lean's
+answer. `--max-steps` (20) says how many it has.
+
+A proof is accepted when Lean has compiled the finished file, the statement in
+it means the same as yours, and it rests on nothing but Lean's three standard
+axioms. `sorry`, new axioms, `native_decide` and code that runs during
+compilation are rejected.
+
+Statements may be written the way you like: with or without `:= by sorry`, as
+`theorem`, `lemma` or `example`. A name that neither Lean nor Mathlib knows is an
+error. Lean alone would take it for a variable, and prove something else than you
+meant.
 
 ---
 
-## 4. Run the benchmark
+## 3. Your own Lean project
 
-100 graded theorems in `benchmark/problems.json`:
+`status`, `fill`, `check`, `disprove`, `shorten` and `steps` work on any Lean 4
+project. They use its Lean version, its imports, its notation and its lemmas.
+The project has to be built once (`lake build`), because a file can only be read
+after the files it imports.
 
-| Tier | Count | Flavor |
-|---|---|---|
-| trivial | 20 | `add_comm`, `n - n = 0`, injectivity |
-| easy | 30 | algebra identities, parity, gcd, lists |
-| medium | 30 | Gauss sum, Pascal's rule, Bezout, mod arithmetic |
-| hard | 20 | `30 ∣ n⁵−n`, Cauchy–Schwarz, four squares, Fermat two-squares |
+### See what is left
 
 ```bash
-# Full run (~1–3 hours depending on model speed)
-prover bench --max-steps 20 --report report.json
-
-# Just the trivial tier while you validate the loop:
-python3 -c "
-import json
-ps = json.load(open('benchmark/problems.json'))
-json.dump([p for p in ps if p['difficulty']=='trivial'],
-          open('benchmark/trivial.json','w'), indent=2)
-"
-prover bench --problems benchmark/trivial.json --report report-trivial.json
+prover status                       # in the folder of the project, or with its path
 ```
 
-`report.json` contains per-problem `{id, proved, steps, seconds}` plus the
-score. That score is your leaderboard entry.
+```
+irrational: 1 of 6 theorems are finished.
 
-To also emit a compact, web-friendly per-problem results file (what the org
-site's benchmark page consumes — no `trace`/`attempts` bloat), pass
-`--results`:
+Left to prove, the most needed first:
+  Demo/Parity.lean:4    even_or_odd       holds up even_of_even_sq, even_sq_iff
+  Demo/Squares.lean:10  sq_ne_two_mul_sq  holds up sqrt_two_irrational
+```
+
+A proof that uses an unfinished lemma is not finished. So the gaps come first
+that most theorems wait for: `prover fill Demo/Parity.lean:even_or_odd` is the
+next step. Axioms of the project, proofs that trust compiled code
+(`native_decide`) and files edited since the last build are listed too. It reads
+compiled files and loads no imports, so it takes seconds also with Mathlib. The
+exit code is 0 when nothing is left.
+
+`prover status --map map.html` also draws a map. Every theorem stands to the right
+of what it uses, and one sees what is proved, what is missing and what waits for
+it. Choose a theorem to follow it in both directions; its link opens the place in
+VS Code. The page is one file that needs no network, so it can be sent to others or
+put on the site of a project. Of a large project it shows what is unfinished.
+
+### Fill gaps
 
 ```bash
-prover bench --max-steps 20 --report report.json --results benchmark-results.json
-# leaderboard runs can emit it too:
-prover leaderboard --run --results benchmark-results.json
+prover fill src/Demo/Main.lean --no-model     # leave out --no-model once a model is set up
 ```
 
-The file is a single JSON document
-`{schema_version, model, solver, max_steps, date, provenance, results:[...]}`
-with one entry per problem (`id`, `difficulty`, `statement`, `proved`, `steps`,
-`seconds`, `tokens`). `lean-prover-web` symlinks it in at build time (falling
-back to a seed) to render the `/benchmarks` page.
+First comes the change as a diff, then one line per gap:
 
-### Standard benchmarks (MiniF2F)
+```
+  line 5   square      filled  nlinarith [sq_nonneg (x - 3)]
+  line 8   small       false   counterexample: n = 5
+  line 11  odd_square  filled  simp only [odd'] at * ...
+  line 15  two_facts   filled  grind
+  line 16  two_facts   filled  grind
 
-MiniF2F statements are imported + type-checked once, then bench runs on them
-like any other problems file:
+4 of 5 filled. Wrote src/Demo/Main.lean.
+Checked: same statements, standard axioms only.
+```
+
+The exit code is 0 when every gap was filled and 1 when one is left, as here:
+`small` is false, so nobody can fill it. `--dry-run` shows the same and writes
+nothing; `-o Other.lean` writes a copy.
+
+A target is a file, `File.lean:theorem_name`, or `File.lean:42`. Nothing is
+written unless the new file passes the check below against the old one. Gaps
+that stay open are left as they are, and the rest is still filled.
+
+What you have proved helps with what is left. Tactics that closed a similar goal
+elsewhere in the file come first, and whole proofs are tried with other names: the
+one of `add_left` for `add_right`, or that of a similar theorem in your imports. In
+a family of lemmas it pays to prove one by hand and leave the others to Prover.
+
+A comment next to a gap is read by the model as an instruction:
+
+```lean
+theorem main (n : ℕ) : f n ≤ n ^ 2 := by
+  -- induction on n; `f_succ` gives the step
+  sorry
+```
+
+`--hint "…"` and `--context paper.md` do the same for the whole run.
+
+### In VS Code
+
+`editors/vscode` is an extension that does this at the cursor. Open the command
+palette, choose **Developer: Install Extension from Location...** and take that
+folder. Every `sorry` then has a lightbulb: *Fill this gap with Prover* and *Look
+for a counterexample with Prover*. The proof appears as one change that you can
+undo, and a false statement is underlined with its counterexample. The palette has
+the rest under "Prover": fill the whole file, check it, shorten a proof, show the
+map of the project.
+
+If `prover` is not on the PATH of VS Code, set `prover.command` to its full path.
+
+### Check a finished file
 
 ```bash
-# Import the Lean4 MiniF2F port (needs the checkout) and verify all statements
-# compile against the pinned Mathlib (244/244 pass on v4.33.0, 2026-08-19).
-python benchmark/import_standard.py minif2f --src /path/to/miniF2F-lean4 \
-    --split test --verify            # writes benchmark/minif2f_test.json
-prover bench --problems benchmark/minif2f_test.json
+prover check src/Main.lean
+prover check Solution.lean --against Challenge.lean
 ```
 
-The importer never silently drops problems: non-compiling statements are kept
-and flagged `"compiles": false` with their first diagnostics.
+```
+verified: src/Demo/Done.lean (3 theorems)
+  square
+  odd_square
+  two_facts
+  axioms: Classical.choice, Quot.sound, propext
+  statements: same as src/Demo/Spec.lean
+  kernel: every declaration checked again
+  with: leanprover/lean4:v4.33.0, mathlib db584cd6d46c
+```
 
-### Search & assistance layers (all opt-in)
+With `--against`, every statement of the second file must be proved in the
+first with the same meaning. What counts is what Lean understood, so a changed
+definition, instance or notation is found even when the text looks the same.
+Exit code 0 means proved, 1 means not proved, 2 means that it could not be
+checked. In a GitHub workflow:
 
-- `prover prove "..." --n-attempts 3` / `prover bench --n-attempts N` —
-  best-of-N: independent trajectories at a temperature ramp; first proof wins.
-- `PROVER_RETRIEVE=1` — inject top-5 local Mathlib lemma signatures into the
-  prompt (keyword index built once over the pinned mathlib checkout).
-- `PROVER_LEMMA_PLAN=1` — propose ≤3 helper lemmas, prove them first, prepend
-  only proven ones above the main theorem.
-- `PROVER_MODEL_TRIVIAL/EASY/MEDIUM/HARD` (+ `PROVER_TEMP_*`, `PROVER_STEPS_*`)
-  — per-difficulty model/temperature/step routing; fall back to `PROVER_MODEL`.
-- `prover formalize "<NL statement>"` — autoformalize to a compilable Lean
-  theorem (retries on diagnostics).
-- `prover synth-data --count 20 --out synth.jsonl` — synthetic corpus; the
-  `_train` file contains only proven (statement, proof) pairs.
+```yaml
+- run: prover check src/*.lean --github
+```
 
-All of these default **off** and are best-effort: a failure never breaks the
-core loop.
+`--json` adds a receipt: the hash of the file, the Lean version, and the exact
+revision of every package.
+
+### Look for counterexamples
+
+```bash
+prover disprove "n * n < 20"
+prover disprove src/Main.lean             # every gap of a file; also File.lean:theorem
+```
+
+```
+false. Counterexample: n = 5
+
+Lean accepts this refutation:
+
+example : ¬ (∀ {n : ℕ}, n * n < 20) :=
+  fun h => absurd (@h 5) (by decide)
+```
+
+It tries small numbers, truth values, short lists and finite types, and gives
+up after `--cases` (2000). "No counterexample found" says nothing about whether
+a statement is true. With `--max-steps 10`, a model then tries to prove the
+opposite. The exit code is 0 when something was refuted.
+
+### Shorten proofs
+
+```bash
+prover shorten src/Main.lean:my_lemma --seconds 120 --dry-run
+```
+
+Leaves out steps that are not needed and replaces blocks by single tactics.
+The result is checked like any other.
+
+### Watch a proof
+
+```bash
+prover steps src/Main.lean:two_facts      # also a whole file, or File.lean:42
+```
+
+```
+theorem two_facts (a b : ℤ) (h : a + b = 0) : a ^ 2 = b ^ 2 ∧ a ^ 3 = -b ^ 3 := by
+      | a b : ℤ
+      | h : a + b = 0
+      | ⊢ a ^ 2 = b ^ 2 ∧ a ^ 3 = -b ^ 3
+  constructor
+      | case left
+      | ⊢ a ^ 2 = b ^ 2
+      | then: ⊢ a ^ 3 = -b ^ 3
+  · grind
+      | case right
+      | ⊢ a ^ 3 = -b ^ 3
+  · grind
+      | no goals
+```
+
+After every line: what is new, and what is left to prove. Errors stand below the
+line that causes them, so it also shows where an unfinished proof goes wrong.
+The exit code is 0 when all proofs shown are finished.
 
 ---
 
-## 5. How the loop works (and why it works)
+## 4. Working with a model
 
-```
-statement ──► LLM drafts proof ──► lake env lean --check ──► type-checks? ──► PROVED ∎
-                    ▲                                │ no
-                    └── parsed diagnostics ◄─────────┘
-                        (error + source context)
-```
+The model comes second. By the time it is asked, automation has tried the goal,
+looked for a counterexample, searched for lemmas that say something similar and
+taken the goal apart. It is told all of that.
 
-The key insight: **Lean's compiler errors are machine-readable and precise.**
-The LLM doesn't need to "know" it's right — it just needs to fix the exact
-error Lean reports. This turns hallucination-prone generation into a
-convergent repair loop. On top of that, the agent also feeds the model the
-**open goal states** (via the Lean language server's `getInteractiveGoals`
-RPC), so the model sees actual hypotheses + targets, not just error text.
+It may answer with a sketch:
 
-Files:
-- `agent/prover_loop.py` — the proof engine (hammer pre-pass, LLM repair, resume/branch); `agent/loop.py` is the generic provider loop + thin `prove` re-export facade
-- `agent/events.py` — event protocol: one record stream fans out to trace/session/TUI
-- `agent/session/` — durable JSONL sessions (`~/.prover/sessions/`, `prover sessions`)
-- `agent/session_manager.py` — session index (`index.jsonl`), resume history rebuild
-- `agent/compaction.py` — folds old attempts into a failed-attempts summary
-- `agent/lean.py` — `lake build` / `lake env lean` + diagnostic regex + source-context
-- `agent/llm.py` — OpenAI-compatible client, ```lean block extraction, cost tracking
-- `agent/lsp.py` — Lean language server client (goal-state feedback)
-- `agent/mcp.py` — MCP server (expose `prove_theorem` to any agent)
-- `agent/commands.py` — slash-command registry (`/help` `/branch` `/theme` `/models` `/new` `/compact` `/name`, …)
-- `agent/autocomplete.py` — slash-command completions
-- `agent/themes.py` — TUI themes (`/theme`, custom in `~/.prover/themes/*.json`)
-- `agent/terminal_title.py` — terminal tab title + braille spinner while running
-- `agent/terminal_notification.py` — OSC 9/99 desktop notification on run end
-- `agent/session_stats.py` — per-session token/step/cost totals
-- `agent/tui/` — Textual TUI package (`app.py`, `screens.py`, `handlers.py`, `.tcss`)
-- `agent/main.py` — CLI entry facade; `agent/cli/` holds the command registry
-  (`prove` / `bench` / `tui` / `mcp` / `sessions` / `leaderboard`)
-
-## 5b. The TUI
-
-`prover tui` (add `-p 4` for parallel workers). Panel layout: problem list,
-log, goals, errors, proof. Keymap: `p` prove selected · `c` custom theorem ·
-`enter` inspect the selected problem · `y` copy its statement · `r` run
-remaining · `w` workers · `s` stop · `v` sessions · `l` leaderboard ·
-`ctrl+k` command palette · `ctrl+e` edit last queued prompt · `ctrl+r` reload ·
-`q` quit · `?` hotkeys overlay. The status bar shows the active model.
-The prompt bar recalls your last submissions with `up`/`down` (history
-persists across restarts). The sessions browser (`v`), prompts picker
-(`/prompts`) and models manager (`/models`) each have a filter box, and the
-leaderboard (`l`) reloads with `r`. In the prompts picker `a` creates a new
-template, `e` edits one in place, `d` deletes one (confirmed); in the
-sessions browser `ctrl+a` deletes all sessions (confirmed). `/usage models`
-shows a per-model token/cost summary across all sessions.
-
-While a run is active, plain text typed in the prompt bar is queued and
-proved automatically when the run finishes (ctrl+e pulls the last queued one
-back for editing). On completion, a desktop notification is attempted
-(`PROVER_NOTIFICATION=auto|bell|off`; OSC 9/99 for kitty/ghostty/iTerm).
-
-Slash commands in the prompt bar (complete with `ctrl+space`):
-
-```
-/help /status /clear /stop /run /new /compact /quit
-/usage [session|all|models]   token + cost dashboard (per-session, all, or by model)
-/prove [<statement>]        prove a custom theorem (editor modal or inline)
- /workers <n>                parallel proof workers
- /resume                     browse sessions (picker) · replay one
- /branch <session> [turn]    re-run a theorem from an earlier turn (model summarizes
-                             the old branch first; PROVER_BRANCH_SUMMARY=0 disables)
- /reload                     reload problems/themes/prompts + log before→after summary
- /name <new name>            rename the most recent session
- /export <path>              save the session transcript (html/jsonl by suffix)
-/prompts                    pick a markdown prompt template to apply
-/theme [name]               prover-dark / prover-light / high-contrast
-/model /models /system /hotkeys     show model / manage model profiles / loop system prompt / keymap
-/settings                   open the settings screen (theme, notification, thinking,
-                            auto-copy, window title, terminal bell, paste threshold)
+```lean
+theorem t (n : ℕ) : 30 ∣ n ^ 5 - n := by
+  have two : 2 ∣ n ^ 5 - n := by sorry
+  have three : 3 ∣ n ^ 5 - n := by sorry
+  have five : 5 ∣ n ^ 5 - n := by sorry
+  omega
 ```
 
-Prompt templates are markdown files in `~/.prover/prompts/` or
-`<project>/.prover/prompts/` (project wins, `PROVER_PROMPTS_DIR` overrides).
-Typing `/name args` for an unknown command expands the template; `{{ args }}`
-or `{{ arguments }}` receives the arguments. Templates named `prompts`,
-`skills`, `tools`, `reload` are reserved.
+Each `sorry` goes back to automation. Finished steps stay finished, false steps
+are named with the values that break them, and only the rest is asked again.
 
-Selecting text in any panel copies it (auto-copy in session replay with
-OSC-52 via pyperclip/terminal when available). Sessions are durable under
-`~/.prover/sessions/`; resuming one seeds the repair loop with the old
-attempts so it doesn't repeat the same dead ends.
+What helps when a proof does not come:
 
----
+- `--hint`: one sentence about the idea of the proof is worth many steps.
+- `--context notes.md`: a proof on paper, or a file with definitions.
+- `--max-steps 40`, or `--adaptive`, which adds steps while there is progress.
+- `--n-attempts 3`: independent tries at rising temperature.
+- `--models a,b`: several models at once. The first proof ends the run.
+- `--full-file`: the model may write helper lemmas above the theorem.
 
-## 6. Tuning
+`prover formalize "The sum of two odd numbers is even"` turns words into a Lean
+statement, and says so when Lean finds the statement false or its assumptions
+impossible: a sign that something was lost in translation.
 
-- `--max-steps N` — iteration budget per theorem (default 20). Weak models
-  need more; strong models usually finish in ≤5.
-- `PROVER_MODEL` — bigger model = fewer steps, higher quality. For
-  proof-writing, 235B-class >> 27B-class >> 7B-class.
-- History is compacted (not truncated): once it passes 18 turns, old attempts are folded into a failed-attempts summary so the model stops re-trying dead ends (last 12 turns stay verbatim). Auto-compaction also triggers at 70% of the model's context window (`PROVER_CONTEXT_WINDOW` overrides; `context_window.py`).
-- Temperature defaults to 0.2 in `agent/llm.py` (proofs want determinism);
-  `prove --n-attempts` ramps it per attempt for search diversity.
-
----
-
-## 6b. Local inference with llama.cpp
-
-Tau `/local` parity (lean-adapted): a built-in llama.cpp backend over its
-OpenAI-compatible HTTP API. lean-prover never installs/starts/stops the server;
-it probes one configured endpoint and lists the models the server reports.
-
-Start llama.cpp yourself (router mode recommended):
+### Talk about a project
 
 ```bash
-llama-server --models-max 1 --parallel 1 --flash-attn auto
+cd MyProject
+prover chat
+prover chat --continue        # go on with the last one in this folder
 ```
 
-Configure and probe from the CLI:
+A conversation with the model in the terminal. It can read and change files, run
+commands, and use what this page describes: see what is left, fill gaps, try
+several proofs at once, look for counterexamples, search lemmas, check a file.
+`Ctrl-C` stops an answer, `Ctrl-D` ends the chat.
 
-```bash
-prover local configure --url http://127.0.0.1:8080 --key <optional>
-prover local              # status + discovered model ids
-prover local doctor       # reachability + discovery + streaming
-prover local use --model <model-id>   # register a profile so prove targets it
-prover local reset        # remove lean-prover's settings (server untouched)
+Before it runs a command or changes a file, it shows you all of it and asks:
+
+```
+[tool] edit Work.lean
+  Work.lean
+  - sorry
+  + unfold Demo.twice; omega
+Allow edit? [y]es, [a]ll in this chat, [N]o:
 ```
 
-Endpoint precedence: `--url` > saved snapshot > `LLAMA_BASE_URL` > default
-`http://127.0.0.1:8080`. API key: stored credential > `LLAMA_API_KEY`. In the
-TUI, `/local` opens a screen with the same status/configure/doctor/use actions.
+Rules spare you the question: `/permissions remember allow bash lake build` in
+the terminal app, or `PROVER_PERMISSION_MODE=auto` for everything that no rule
+forbids.
+
+Chats are kept in `~/.prover/chats/`, one file each; delete a file to forget the
+chat. When one gets too long for the model, its older part is folded into a
+summary: what was said stays, and of every tool call one line.
 
 ---
 
-## 7. Troubleshooting
+## 5. The terminal app
 
-| Symptom | Fix |
+`prover` opens it; `prover tui -p 4` proves four problems at once. The list of
+problems is on the left. On the right are the log, open goals, errors and the
+proof.
+
+| In the list | |
 |---|---|
-| `lake: command not found` | `source ~/.bashrc` after elan install |
-| Build takes forever | You skipped `lake exe cache get` |
-| `unknown identifier 'Even'` etc. | Mathlib import missing — check `HEADER` in `agent/prover_loop.py` |
-| LLM returns prose, no code block | Model too weak; or check `extract_lean_code` output |
-| API 429 / overloaded | Free tiers rate-limit; switch provider or add backoff |
-| Proof uses `sorry` and "passes" | Can't happen — `lake build` fails on `sorry` by default |
+| `j` `k`, `0` `G` | move, first, last |
+| `enter`, `y` | show the statement and last proof, copy the statement |
+| `p`, `space` | prove it; during a run, `space` puts it in the queue |
+| `r` | run everything not proved yet (asks first) |
+| `c` | write a theorem of your own |
+| `s` | stop after the current step |
+| `v`, `l`, `m`, `w` | sessions, leaderboard, models, workers |
+| `/`, `ctrl+k`, `?` | search, commands, all keys |
+
+Text typed at the bottom is a statement to prove; if a run is going on, it
+waits its turn, and `ctrl+e` takes the last one back. Text starting with `/`
+is a command. `tab` completes, `up` and `down` recall what you typed before.
+
+```
+/prove [statement]   /steps   /run   /stop   /workers N   /new   /status
+/resume   /branch SESSION [turn]   /tree   /fork   /name TITLE   /export FILE
+/model   /models   /thinking [level]   /local   /login   /logout
+/usage [session|all|models]   /stats   /leaderboard
+/prompts   /skills   /contexts   /tools   /permissions   /system
+/theme [name]   /settings   /hotkeys   /reload   /update   /clear   /quit
+```
+
+`/steps` goes through the last proof and shows, in the Goals tab, what was left
+to prove after every line.
+`/branch` goes back to an earlier turn of a session and tries again from there,
+with a summary of what the first attempt learned. Selecting text copies it.
+When a run ends, the terminal is asked to notify you (`PROVER_NOTIFICATION`:
+`auto`, `bell` or `off`).
+
+A markdown file `~/.prover/prompts/induction.md` becomes the command
+`/induction`; `{{ args }}` in it is replaced by what follows. Themes are JSON
+files in `~/.prover/themes/`.
 
 ---
 
-## 8. Roadmap
+## 6. Benchmarks
 
-- [x] Core loop + error parsing with source context
-- [x] 100-problem graded benchmark
-- [x] Mathlib wiring
-- [x] Hammer pre-pass (`ring`/`omega`/`linarith`/… before spending LLM tokens)
-- [x] Proof-trace logging + token/cost tracking per problem
-- [x] Per-problem file isolation → parallel benchmark runs (`--parallel N`)
-- [x] Goal-state feedback (not just errors) via Lean LSP (`getInteractiveGoals`)
-- [x] MCP server wrapper (`prover mcp` — tools: prove_theorem, benchmark_score, problems)
-- [x] Local leaderboard (`prover leaderboard --run --show`)
-- [x] TUI: custom prove, session replay, parallel workers, Errors panel
-- [x] Clipboard (tau port: pyperclip + OSC-52 fallback, selection-aware)
-- [x] Slash commands (`/help` `/prove` `/branch <id> [turn]` …, tau pattern)
-- [x] Session resume + branching (index.jsonl, prove --resume from, branch_at)
-- [x] History compaction (failed-attempts summary, tau memory model)
-- [x] Live leaderboard (http://100.96.13.61:8899, self-hosted from lean-prover-web / leaderboard.json)
+```bash
+prover lean-baseline --parallel 2                 # automation only: free
+prover bench --max-steps 20 --report report.json
+prover leaderboard --run --name my-model          # run and record
+prover leaderboard --show
+```
 
-For the full feature list (best-of-N, beam search, retrieval, routing,
-autoformalization, lemma planning, synthetic data, MiniF2F import, runTactic,
-full-file mode, adaptive budget) see README Roadmap — this guide lists the
-core loop only.
+| Problems | File | |
+|---|---|---|
+| Curated | `benchmark/problems.json` | 108: 20 trivial, 30 easy, 30 medium, 28 hard |
+| Physics | `benchmark/physics.json`, `…_hard.json` | 16 + 16 |
+| MiniF2F | `benchmark/minif2f_test.json`, `…_valid.json` | 244 + 244 |
+| PutnamBench | `benchmark/putnam.json` | 672 |
+| FormalQual | `benchmark/formalqual.json`, `…_test.json` | 23 + 23 |
 
+Lean has compared every imported statement with its original: they compile and
+mean the same, except one FormalQual theorem, which uses a name that this Mathlib
+does not have. Statements that do not compile, or that nobody can prove because
+they leave their own answer open, stay in a file but do not count.
+`prover bench --validate` lists them.
+
+`--report` has everything: attempts, times, tokens. `--results FILE` writes a
+short version for the website, one entry per problem (`id`, `difficulty`,
+`statement`, `proved`, `steps`, `seconds`, `tokens`). A run can go on where it
+stopped with `--start N`. `prover search --beam 3` works through a problem file
+in another way: it keeps the three most promising attempts at every step.
+
+If the model does not answer, a problem counts as not tried. When none could be
+tried, the run ends with exit code 2 and nothing is recorded.
+
+Import a benchmark yourself:
+
+```bash
+python benchmark/import_standard.py minif2f --src ~/miniF2F-lean4 --split test --verify
+python benchmark/import_standard.py putnam --src ~/PutnamBench --verify --parallel 2
+```
+
+The importer fills in the official answers of PutnamBench. Where our header would
+give a name another meaning (`range`, in a problem that opens `Set`), it writes
+out the full one, and Lean compares the result with the original.
+
+Do not tune on the test sets. `minif2f_valid.json` is there for that.
 
 ---
 
-## 10. The play after it works
+## 7. Training data
 
-1. Run the trivial tier → post the score publicly (X/HN/Lean Zulip)
-2. Iterate the loop, climb the tiers in public
-3. At ~60–70/100 you have a credible result → talk to FutureHouse,
-   Harmonic, Sakana, frontier-lab math teams
-4. Branch: job offer, seed round, or productize (proof-checking API)
+| Command | Writes |
+|---|---|
+| `prover synth-lean` | statements from templates that Lean itself proved |
+| `prover synth-data` | variations a model invented, with proofs |
+| `prover datagen` | pairs of goal and tactic from finished reports |
+| `prover rl-data` | several attempts per problem, with Lean's verdict as the reward |
+| `prover finetune` | chat-format data and a script to train a LoRA adapter |
+
+`datagen` leaves out statements that occur in the test sets.
+
+---
+
+## 8. Settings and files
+
+`~/.prover/settings.json`, or `.prover/settings.json` in a project (the project
+wins, the environment wins over both: `PROVER_MAX_STEPS=30`):
+
+| Key | Default | |
+|---|---|---|
+| `max_steps` | 20 | replies of the model per theorem |
+| `max_tokens` | 4096 | longest reply |
+| `workers` | 1 | proofs at once |
+| `thinking` | off | `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `context_window` | 0 | 0: known from the model's name |
+| `permission_mode` | ask | `auto`, `yolo`; only in your own file |
+| `quiet` | false | |
+
+| In `~/.prover/` | |
+|---|---|
+| `models.json` | endpoints, keys, prices |
+| `sessions/` | one file per run (`prover sessions`) |
+| `prompts/`, `themes/`, `skills/`, `extensions/` | your additions |
+| `permissions.json` | which tools may change files or run commands |
+| `cache/` | the compiled Lean helper; can be deleted |
+
+A project can bring its own `prompts/`, `skills/` and so on in `.prover/`. You
+are asked once whether you trust it. The index for lemma search is in the
+project's `.lake/prover/`: about 50 MB with Mathlib, and it can be deleted too.
+
+`PROVER_SANDBOX=auto` runs Lean inside `bwrap` or `landrun` if one of them is
+installed. Compiling a Lean file can run code, so use this when you check files
+from people you do not know.
+
+Prices are needed for the cost column; unknown models show tokens only.
+
+---
+
+## 9. When something fails
+
+| What you see | What to do |
+|---|---|
+| `lake: command not found` | `source ~/.bashrc`, or open a new shell |
+| the first proof takes minutes | Lean is loading Mathlib and Prover is indexing its lemmas, once |
+| Lean compiles Mathlib for an hour | stop it, run `lake exe cache get` |
+| `… is imported but not built` | `lake build` in that project |
+| `no API key for …` | set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or choose your own endpoint |
+| `LLM error: …` | check `OPENAI_BASE_URL`, the key, and the model's name; `PROVER_LLM_TIMEOUT` for slow ones |
+| the model writes prose | it is too weak for Lean, or `max_tokens` cuts it off |
+| Lean is killed, or the machine swaps | fewer workers: each needs about 4 GB with Mathlib |
+| a proof passes in the editor and not in `check` | it probably uses `native_decide` or an axiom: the report says which |
+| something is stuck in `~/.prover/cache` | delete the folder |
+
+`prover sessions <id>` shows a run step by step, with everything Lean said.

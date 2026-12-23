@@ -66,14 +66,8 @@ TEMPLATES: list[tuple[str, str, str]] = [
     ("tpl_factorial_pos", "easy", "theorem prover_tpl_factorial_pos (n : \u2115) : 0 < n.factorial := by\n  sorry"),
     ("tpl_choose_self", "easy", "theorem prover_tpl_choose_self (n : \u2115) : n.choose n = 1 := by\n  sorry"),
     ("tpl_pow_two_add_comm", "easy", "theorem prover_tpl_pow_two_add_comm (a b : \u2124) : a ^ 2 + b ^ 2 = b ^ 2 + a ^ 2 := by\n  sorry"),
-    ("tpl_nat_sub_add", "medium", "theorem prover_tpl_nat_sub_add (n m : \u2115) : n - m + m = n := by\n  sorry"),
+    ("tpl_nat_sub_add", "medium", "theorem prover_tpl_nat_sub_add (n m : \u2115) (h : m \u2264 n) : n - m + m = n := by\n  sorry"),
 ]
-
-
-def _sig(statement: str) -> str:
-    from .lean import split_signature
-
-    return split_signature(statement)
 
 
 def generate_templates(
@@ -91,8 +85,11 @@ def generate_templates(
     t0 = time.time()
     for i, (tid, difficulty, statement) in enumerate(TEMPLATES, 1):
         f = tmp_dir / f"Tpl_{tid}.lean"
-        f.write_text(build_lean_file(statement), encoding="utf-8")
-        ok, _ = check_file(f, lean_dir, timeout=timeout)
+        try:
+            f.write_text(build_lean_file(statement), encoding="utf-8")
+            ok, _ = check_file(f, lean_dir, timeout=timeout)
+        finally:
+            f.unlink(missing_ok=True)
         if ok:
             proven.append({
                 "id": tid,
@@ -113,22 +110,31 @@ def load_report(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def native_tactic(report: dict) -> str:
+    """The tactic text a baseline report was proved with, search depth and budget included."""
+    tactic = report.get("tactic") or "prover_finish"
+    if tactic != "prover_search":
+        return tactic
+    tactic = f"prover_search {report.get('search_depth') or 3}"
+    budget = report.get("search_budget") or 1000
+    return tactic if budget == 1000 else f"set_option prover_search.budget {budget}\n{tactic}"
+
+
 def corpus_lines(report: dict) -> list[dict]:
-    tactic = report.get("tactic", "prover_finish")
+    tactic = native_tactic(report)
     return [
         {
             "id": s.get("id", f"p{i}"),
             "difficulty": s.get("difficulty", "unknown"),
             "statement": s["statement"],
-            "tactic": tactic,
+            "tactic": s.get("tactic") or tactic,         # automation: every proof is different
         }
         for i, s in enumerate(report.get("solved_ids", []), 1)
     ]
 
 
 def write_corpus(report: dict, out: Path) -> int:
-    entries = corpus_lines(report)
-    return write_lines(entries, out)
+    return append_lines(corpus_lines(report), out)
 
 
 def write_lines(entries: list[dict], out: Path) -> int:
@@ -141,10 +147,28 @@ def write_lines(entries: list[dict], out: Path) -> int:
 
 def append_lines(entries: list[dict], out: Path) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    if out.exists():
+        for line in out.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and obj.get("id"):
+                    seen.add(str(obj["id"]))
+            except json.JSONDecodeError:
+                continue
+    added = 0
     with out.open("a", encoding="utf-8") as f:
         for e in entries:
+            eid = str(e.get("id", ""))
+            if eid and eid in seen:
+                continue
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    return len(entries)
+            if eid:
+                seen.add(eid)
+            added += 1
+    return added
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -162,9 +186,10 @@ def main(argv: list[str] | None = None) -> int:
 
     out = Path(args.out)
     if args.templates:
-        from .loop import LEAN_DIR
+        from .prover_loop import _resolve_lean_dir
 
-        proven, failed = generate_templates(LEAN_DIR, LEAN_DIR / "tmp",
+        lean_dir = _resolve_lean_dir()
+        proven, failed = generate_templates(lean_dir, lean_dir / "tmp",
                                             timeout=args.timeout)
         n = append_lines(proven, out)
         print(f"corpus: {n} template entries appended to {out}",

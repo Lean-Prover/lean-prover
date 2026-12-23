@@ -9,12 +9,15 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-from datetime import datetime, timezone
+import os
+import sys
+import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
+from .. import lean
+from ..events import counterexample, result_summary
 from .common import _lazy_main, _warn_model_mismatch
-
-_m = _lazy_main()
 from .leaderboard import (
     LEADERBOARD_SOLVER,
     SCHEMA_VERSION,
@@ -23,6 +26,31 @@ from .leaderboard import (
     _resolve_set_name,
     provenance,
 )
+
+_m = _lazy_main()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _prove_one(p: dict, max_steps: int, idx: int, total: int, goal_feedback: bool = True,
@@ -52,15 +80,47 @@ def _prove_one(p: dict, max_steps: int, idx: int, total: int, goal_feedback: boo
         "completion_tokens": r.total_completion_tokens,
         "cost_usd": round(r.estimated_cost_usd, 6),
         "session": r.session_path,
+        "lean_file": getattr(r, "lean_file", None),
         "trace": r.trace,
         "attempts": len(r.attempts),
+        **({"proof": proof} if r.proved and (proof := getattr(r, "proof", "")) else {}),
+        **({"false": counterexample(refutation)} if (refutation := getattr(r, "refutation", None)) else {}),
+        **({"error": error} if (error := getattr(r, "error", "")) else {}),
     }
     cost_str = f" cost≈${r.estimated_cost_usd:.6f}" if r.total_tokens else ""
     if not quiet:
-        print(f"    -> {'PROVED' if r.proved else 'FAILED'} in {r.steps} steps ({r.total_tokens} tokens{cost_str})")
+        said = next((e for e in reversed(r.trace) if e.get("event") == "result"), {"proved": r.proved, "steps": r.steps})
+        print(f"    -> {result_summary(said)} ({r.total_tokens} tokens{cost_str})")
     return result, r.total_tokens, r.estimated_cost_usd
 
 
+def _print_breakdown(results: list[dict]) -> None:
+    """What the score is made of."""
+    alone = sum(1 for r in results if r["proved"] and not r["tokens"])
+    print(f"Proved without a model: {alone}")
+    for key, what in (("false", "Statements that are false"), ("error", "Problems that could not be tried")):
+        some = [r for r in results if r.get(key)]
+        if some:
+            print(f"{what}: {len(some)}")
+            for r in some[:10]:
+                print(f"  {r['id']}: {str(r[key]).splitlines()[0][:160]}")
+
+
+class RunInterrupted(KeyboardInterrupt):
+    """Ctrl-C during a run; args = (results so far, tokens, cost)."""
+
+
+def _error_result(p: dict, exc: Exception) -> dict:
+    from ..problems import statement_hash
+
+    print(f"    -> ERROR {p['id']}: {exc}", file=sys.stderr)
+    return {"id": p["id"], "difficulty": p.get("difficulty"), "statement": p["statement"],
+            "statement_hash": statement_hash(p["statement"]), "proved": False, "steps": 0, "seconds": 0.0,
+            "tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0,
+            "session": None, "trace": [], "attempts": 0, "error": str(exc)}
+
+
+@lean.patient()
 def _run_problems(
     problems: list[dict],
     max_steps: int,
@@ -82,25 +142,42 @@ def _run_problems(
     total_tokens = 0
     total_cost = 0.0
 
+    total_display = start - 1 + len(problems)
+
     def _run(i: int, p: dict) -> tuple[dict, int, float]:
-        return _m._prove_one(p, max_steps, i, len(problems), goal_feedback, record,
+        return _m._prove_one(p, max_steps, i, total_display, goal_feedback, record,
                              no_hammers, n_attempts, full_file, adaptive, quiet)
 
+    interrupted = False
     if parallel and parallel > 1:
         print(f"Running {len(problems)} problems in parallel (workers={parallel})...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as executor:
-            futures = [
-                executor.submit(_run, i, p)
-                for i, p in enumerate(problems, start)
-            ]
-            for fut in concurrent.futures.as_completed(futures):
-                result, tokens, cost = fut.result()
+            futures = {executor.submit(_run, i, p): p for i, p in enumerate(problems, start)}
+            pending = iter(concurrent.futures.as_completed(futures))
+            while True:
+                try:
+                    fut = next(pending, None)
+                    if fut is None:
+                        break
+                    result, tokens, cost = fut.result()
+                except KeyboardInterrupt:
+                    interrupted = True
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    break
+                except Exception as exc:  # noqa: BLE001 — isolate worker crash
+                    result, tokens, cost = _error_result(futures[fut], exc), 0, 0.0
                 results.append(result)
                 total_tokens += tokens
                 total_cost += cost
     else:
         for i, p in enumerate(problems, start):
-            result, tokens, cost = _run(i, p)
+            try:
+                result, tokens, cost = _run(i, p)
+            except KeyboardInterrupt:
+                interrupted = True
+                break
+            except Exception as exc:  # noqa: BLE001 — same isolation as the parallel path
+                result, tokens, cost = _error_result(p, exc), 0, 0.0
             results.append(result)
             total_tokens += tokens
             total_cost += cost
@@ -108,6 +185,8 @@ def _run_problems(
     # Sort results by original problem order.
     id_order = {p["id"]: i for i, p in enumerate(problems)}
     results.sort(key=lambda r: id_order.get(r["id"], 0))
+    if interrupted:
+        raise RunInterrupted(results, total_tokens, total_cost)
     return results, total_tokens, total_cost
 
 
@@ -122,6 +201,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         if drifted:
             _report_drift(drifted, set_name)
             return 1
+    if args.start < 1:
+        print(f"--start must be >= 1 (got {args.start})", file=sys.stderr)
+        return 2
     start = args.start - 1  # 1-indexed for humans
     problems = [p.as_dict() for p in active_problems(problems_all)[start:]]
 
@@ -131,28 +213,54 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     quiet = bool(settings.get("quiet"))
 
-    results, total_tokens, total_cost = _run_problems(
-        problems, args.max_steps,
-        start=start + 1, goal_feedback=goal_feedback, record=not args.no_record,
-        no_hammers=args.no_hammers, n_attempts=args.n_attempts,
-        full_file=args.full_file, adaptive=args.adaptive, quiet=quiet,
-        parallel=args.parallel,
-    )
+    if not problems:
+        print(f"--start {args.start}: past the last problem", file=sys.stderr)
+        return 2
+    prov = provenance(args.problems)
+    earlier: list[dict] = []
+    if start and args.report and Path(args.report).exists():
+        prior = json.loads(Path(args.report).read_text(encoding="utf-8"))
+        if (prior.get("problems_sha256"), prior.get("max_steps")) != (prov["problems_sha256"], args.max_steps):
+            print(f"{args.report} is from a different problem set or step budget; pass another --report",
+                  file=sys.stderr)
+            return 2
+        todo = {p["id"] for p in problems}
+        earlier = [r for r in prior["results"] if r["id"] not in todo]
+    interrupted = False
+    try:
+        results, total_tokens, total_cost = _run_problems(
+            problems, args.max_steps,
+            start=start + 1, goal_feedback=goal_feedback, record=not args.no_record,
+            no_hammers=args.no_hammers, n_attempts=args.n_attempts,
+            full_file=args.full_file, adaptive=args.adaptive, quiet=quiet,
+            parallel=args.parallel,
+        )
+    except RunInterrupted as stop:
+        results, total_tokens, total_cost = stop.args
+        interrupted = True
+        print(f"\ninterrupted: {len(results)}/{len(problems)} problems finished", file=sys.stderr)
+    if earlier:
+        results = earlier + results
+        total_tokens = sum(r["tokens"] for r in results)
+        total_cost = sum(r["cost_usd"] for r in results)
 
     solved = sum(1 for r in results if r["proved"])
     print(f"\nScore: {solved}/{len(results)}")
     print(f"Total tokens: {total_tokens}, estimated cost: ${total_cost:.6f}")
+    _print_breakdown(results)
     if getattr(args, "validate", False):
-        from ..prover_loop import _resolve_lean_dir
+        from ..prover_loop import _get_lean_file, _resolve_lean_dir
         from ..validate import validate_file
 
         lean_dir = _resolve_lean_dir()
         validated = 0
         for r in results:
             if r["proved"]:
-                lf = lean_dir / "tmp" / f"Prover_{r['id']}.lean"
+                lf = Path(r.get("lean_file") or _get_lean_file(r["id"], lean_dir))
                 if not lf.exists():
-                    lf = lean_dir / "src" / "Prover.lean"
+                    print(f"  validate fail {r['id']}: proof file missing ({lf})", file=sys.stderr)
+                    r["proved"] = False
+                    continue
                 vr = validate_file(lf, lean_dir, expected_signature=r.get("statement", ""))
                 if vr.ok:
                     validated += 1
@@ -162,35 +270,47 @@ def cmd_bench(args: argparse.Namespace) -> int:
         print(f"Validated: {validated}/{solved} (comparator)")
         solved = sum(1 for r in results if r["proved"])
         print(f"Validated score: {solved}/{len(results)}")
-    if args.report:
-        Path(args.report).write_text(json.dumps({
-            "score": solved, "total": len(results),
-            "total_tokens": total_tokens, "total_cost_usd": round(total_cost, 6),
-            "max_steps": args.max_steps, "solver": LEADERBOARD_SOLVER,
-            "schema_version": SCHEMA_VERSION,
-            "results": results, **provenance(args.problems),
-        }, indent=2))
-        print(f"Report written to {args.report}")
+    report = Path(args.report) if args.report else None
+    if report and interrupted:
+        report = report.with_name(f"{report.stem}.partial{report.suffix}")
+    if report:
+        _atomic_write_text(
+            report,
+            json.dumps({
+                "score": solved, "total": len(results),
+                "total_tokens": total_tokens, "total_cost_usd": round(total_cost, 6),
+                "max_steps": args.max_steps, "solver": LEADERBOARD_SOLVER,
+                "schema_version": SCHEMA_VERSION, "complete": not interrupted,
+                "results": results, **prov,
+            }, indent=2),
+        )
+        print(f"Report written to {report}")
     results_path = getattr(args, "results", None)
-    if results_path:
-        write_results(results_path, results, args, provenance(args.problems))
-    return 0
+    if results_path and not interrupted:
+        write_results(results_path, results, args, prov)
+    if interrupted:
+        return 130
+    # Nothing could be tried: that is a broken setup, not a score.
+    return 2 if all(r.get("error") for r in results) else 0
 
 
 def write_results(path: str, results: list[dict], args: argparse.Namespace,
-                  prov: dict | None = None) -> None:
+                  prov: dict | None = None, solver: str = LEADERBOARD_SOLVER) -> None:
     """Write a compact, web-friendly per-problem results document.
 
     Leaner than ``--report``: per-problem entries carry only the fields the
-    site's benchmark page renders (no ``trace``/``attempts`` bloat), wrapped
-    with run provenance so the page can attribute scores to a model + commit.
+    site's benchmark page renders (the proof, but no ``trace``/``attempts``),
+    wrapped with run provenance so the page can attribute scores to a model +
+    commit.
     """
     from .. import llm
 
-    try:
-        model = llm.model()
-    except Exception:  # noqa: BLE001 — model name is best-effort metadata
-        model = None
+    model = getattr(args, "name", None)
+    if not model:
+        try:
+            model = llm.model()
+        except Exception:  # noqa: BLE001 — model name is best-effort metadata
+            model = None
     compact = [
         {
             "id": r["id"],
@@ -200,16 +320,20 @@ def write_results(path: str, results: list[dict], args: argparse.Namespace,
             "steps": r["steps"],
             "seconds": r["seconds"],
             "tokens": r["tokens"],
+            **({"proof": r["proof"]} if r["proved"] and r.get("proof") else {}),
         }
         for r in results
     ]
-    Path(path).write_text(json.dumps({
-        "schema_version": 1,
-        "model": model,
-        "solver": LEADERBOARD_SOLVER,
-        "max_steps": args.max_steps,
-        "date": datetime.now(timezone.utc).date().isoformat(),
-        "provenance": prov or {},
-        "results": compact,
-    }, indent=2))
+    _atomic_write_text(
+        Path(path),
+        json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "model": model,
+            "solver": solver,
+            "max_steps": args.max_steps,
+            "date": datetime.now(UTC).date().isoformat(),
+            "provenance": prov or {},
+            "results": compact,
+        }, indent=2),
+    )
     print(f"Results written to {path}")

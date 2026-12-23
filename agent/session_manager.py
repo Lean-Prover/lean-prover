@@ -19,11 +19,37 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
-from dataclasses import asdict, dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from . import session as sess
+
+_INDEX_LOCK = threading.Lock()
+
+
+def _safe_session_path(sessions_dir: Path, session_id: str) -> Path | None:
+    """Resolve a session transcript path strictly inside sessions_dir, never index.jsonl."""
+    if not session_id or session_id == "index":
+        return None
+    if "/" in session_id or "\\" in session_id or ".." in session_id or "\x00" in session_id:
+        return None
+    candidate = sessions_dir / f"{session_id}.jsonl"
+    try:
+        resolved_dir = sessions_dir.resolve()
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_dir) or resolved.parent != resolved_dir:
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+def _read_lines(path: Path) -> list[str]:
+    with path.open("r", encoding="utf-8", errors="replace", newline="\n") as fh:
+        return [ln.rstrip("\r\n") for ln in fh]
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,12 +68,15 @@ class SessionRecord:
     updated_at: float = 0.0
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False)
+        line = json.dumps(asdict(self), ensure_ascii=False)
+        return line.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\u0085", "\\u0085")
 
     @classmethod
     def from_json(cls, line: str) -> SessionRecord:
         data = json.loads(line)
-        allowed = {f for f in cls.__dataclass_fields__}
+        if not isinstance(data, dict):
+            raise TypeError("session index record must be a JSON object")
+        allowed = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in data.items() if k in allowed})
 
 
@@ -78,23 +107,53 @@ class SessionManager:
                 pass
             raise
 
+    @contextmanager
+    def _locked_index(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        lock_file = self.dir / ".index.lock"
+        with _INDEX_LOCK:
+            fh = lock_file.open("a+b")
+            locked = False
+            try:
+                if os.name != "nt":
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                yield
+            finally:
+                if locked and os.name != "nt":
+                    import fcntl
+
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                fh.close()
+
     def upsert(self, record: SessionRecord) -> None:
         """Insert or replace one session's index record (tau's _upsert).
 
-        Written atomically (temp file + rename) so a crash or concurrent
-        reader never observes a truncated/partial index.
+        Written atomically under an advisory lock so concurrent processes
+        never drop each other's updates or observe a truncated index.
         """
-        self.dir.mkdir(parents=True, exist_ok=True)
+        with self._locked_index():
+            self._upsert_locked(record)
+
+    def _upsert_locked(self, record: SessionRecord) -> None:
         lines: list[str] = []
         if self.index_path.exists():
-            for line in self.index_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
+            for line in _read_lines(self.index_path):
                 try:
-                    if json.loads(line).get("id") != record.id:
-                        lines.append(line)
+                    parsed = json.loads(line) if line.strip() else None
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(parsed, dict):
+                    continue
+                if parsed.get("id") != record.id:
+                    lines.append(line)
+                elif record.title is None and parsed.get("title"):
+                    record = replace(record, title=parsed["title"])     # finish() must not drop a rename
         lines.append(record.to_json())
         self._write_index_atomic(lines)
 
@@ -105,15 +164,17 @@ class SessionManager:
         never corrupt the index by rewriting ``id``/``path``/``created_at``
         (which would break the upsert-by-id contract).
         """
-        record = self.get(session_id)
-        if record is None:
-            return None
+        only_if = fields.pop("_only_if", None)
         mutable = ("title", "status", "proved", "steps")
-        data = asdict(record)
-        data.update({k: v for k, v in fields.items() if k in mutable})
-        data["updated_at"] = time.time()
-        updated = SessionRecord(**data)
-        self.upsert(updated)
+        with self._locked_index():               # read and write under one lock
+            record = self.get(session_id)
+            if record is None or (only_if is not None and record.status != only_if):
+                return None
+            data = asdict(record)
+            data.update({k: v for k, v in fields.items() if k in mutable})
+            data["updated_at"] = time.time()
+            updated = SessionRecord(**data)
+            self._upsert_locked(updated)
         return updated
 
     def list_sessions(self) -> list[SessionRecord]:
@@ -121,27 +182,31 @@ class SessionManager:
         falling back to on-disk transcripts for unindexed sessions."""
         seen: dict[str, SessionRecord] = {}
         if self.index_path.exists():
-            for line in self.index_path.read_text(encoding="utf-8").splitlines():
+            for line in _read_lines(self.index_path):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     rec = SessionRecord.from_json(line)
-                except (json.JSONDecodeError, TypeError):
+                except (json.JSONDecodeError, TypeError, ValueError):
                     continue
                 prev = seen.get(rec.id)
                 if prev is None or rec.updated_at >= prev.updated_at:
                     seen[rec.id] = rec
         # Pick up transcripts that predate the index.
-        for sp in sorted(self.dir.glob("*.jsonl"), reverse=True):
-            if sp.name == "index.jsonl":
-                continue
-            if sp.stem not in seen:
-                mtime = sp.stat().st_mtime
-                seen[sp.stem] = SessionRecord(
-                    id=sp.stem, path=str(sp), problem_id=self._problem_id_of(sp),
-                    model="?", status=None, created_at=mtime, updated_at=mtime,
-                )
+        if self.dir.exists():
+            for sp in sorted(self.dir.glob("*.jsonl"), reverse=True):
+                if sp.name == "index.jsonl" or sp.name.endswith(".export.jsonl"):
+                    continue
+                if sp.stem not in seen:
+                    try:
+                        mtime = sp.stat().st_mtime
+                    except OSError:
+                        continue
+                    seen[sp.stem] = SessionRecord(
+                        id=sp.stem, path=str(sp), problem_id=self._problem_id_of(sp),
+                        model="?", status=None, created_at=mtime, updated_at=mtime,
+                    )
         return sorted(seen.values(), key=lambda r: r.updated_at, reverse=True)
 
     def get(self, session_id: str) -> SessionRecord | None:
@@ -156,8 +221,8 @@ class SessionManager:
         if updated is not None:
             return updated
         # Not indexed yet: create a record from the transcript so the rename sticks.
-        path = self.dir / f"{session_id}.jsonl"
-        if not path.exists():
+        path = _safe_session_path(self.dir, session_id)
+        if path is None or not path.exists():
             return None
         record = SessionRecord(
             id=session_id, path=str(path), problem_id=self._problem_id_of(path),
@@ -172,30 +237,33 @@ class SessionManager:
         anything was removed (missing sessions return False, so callers can
         report "not found" without clobbering real state)."""
         removed = False
-        path = self.dir / f"{session_id}.jsonl"
-        if path.exists():
+        path = _safe_session_path(self.dir, session_id)
+        if path is not None and path.exists():
             try:
                 path.unlink()
+                removed = True
             except OSError:
                 pass
-            removed = True
         if self.index_path.exists():
-            lines: list[str] = []
-            dropped = False
-            for line in self.index_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    keep = json.loads(line).get("id") != session_id
-                except json.JSONDecodeError:
-                    keep = True
-                if not keep:
-                    dropped = True
-                    continue
-                lines.append(line)
-            if dropped:
-                self._write_index_atomic(lines)
-                removed = True
+            with self._locked_index():
+                if self.index_path.exists():
+                    lines: list[str] = []
+                    dropped = False
+                    for line in _read_lines(self.index_path):
+                        if not line.strip():
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                            keep = (not isinstance(parsed, dict)) or parsed.get("id") != session_id
+                        except json.JSONDecodeError:
+                            keep = True
+                        if not keep:
+                            dropped = True
+                            continue
+                        lines.append(line)
+                    if dropped:
+                        self._write_index_atomic(lines)
+                        removed = True
         return removed
 
     def recover_interrupted(self) -> int:
@@ -218,8 +286,12 @@ class SessionManager:
                 )
             if has_result:
                 continue
-            self.touch(rec.id, status="failed")
-            recovered += 1
+            if path.exists():
+                with path.open("rb") as fh:
+                    if not sess.flat._lock_live(fh):
+                        continue  # another process is still writing it
+            if self.touch(rec.id, status="failed", _only_if="running") is not None:
+                recovered += 1
         return recovered
 
     @staticmethod

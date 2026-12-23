@@ -3,7 +3,7 @@
 Full AuthorizationCode + PKCE flow for ChatGPT Codex subscriptions:
 
 1. generate code_verifier/code_challenge (S256)
-2. open the authorization URL in the browser via a callback prompt
+2. show the authorization URL (callback prompt) and open it in the browser
 3. spin up a local redirect server capturing the ``?code=`` response
 4. exchange code + verifier at the token endpoint
 5. persist the credential to ``FileCredentialStore``
@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import os
 import secrets
+import sys
 import time
 import urllib.parse
 import webbrowser
@@ -59,11 +61,15 @@ def _local_platform_server(expected_state: str, timeout: float = 300.0) -> Autho
     the provider (changing it would break the token exchange); the handler is
     hardened to only accept the exact callback path with the expected state.
     """
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     result: dict[str, str] = {}
 
     class _Handler(BaseHTTPRequestHandler):
+        # Browsers open spare connections and send nothing on them: one thread
+        # per connection keeps those from blocking the redirect.
+        timeout = 5
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             # Only the exact OAuth callback path is accepted; anything else is
@@ -75,9 +81,16 @@ def _local_platform_server(expected_state: str, timeout: float = 300.0) -> Autho
             params = dict(urllib.parse.parse_qsl(parsed.query))
             # Validate state BEFORE recording any code, so a request without
             # the expected state can never satisfy the flow.
-            if expected_state and params.get("state") != expected_state:
+            if not expected_state or not secrets.compare_digest(params.get("state", ""), expected_state):
                 self.send_response(400)
                 self.end_headers()
+                return
+            if params.get("error"):
+                result["error"] = params["error"]
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>Sign-in failed or denied. You may close this tab.</body></html>")
                 return
             result["code"] = params.get("code", "")
             result["state"] = params.get("state", "")
@@ -91,18 +104,23 @@ def _local_platform_server(expected_state: str, timeout: float = 300.0) -> Autho
 
     server = None
     try:
-        server = HTTPServer(("127.0.0.1", LOCAL_PORT), _Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", LOCAL_PORT), _Handler)
     except OSError:
         # Port busy (another login, or the real Codex CLI): fail the flow
         # instead of crashing the caller.
         return None
-    server.timeout = timeout
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        server.handle_request()
-        if result.get("code"):
-            break
-    server.server_close()
+    try:
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            server.timeout = min(remaining, 1.0)
+            server.handle_request()
+            if result.get("code") or result.get("error"):
+                break
+    finally:
+        server.server_close()
     if not result.get("code"):
         return None
     return AuthorizationCode(code=result["code"], state=result.get("state", ""))
@@ -140,29 +158,47 @@ def refresh_codex(refresh_token: str,
     return token if token.get("access_token") else None
 
 
+def _open_browser(url: str) -> None:
+    """Best effort, and only for a graphical one: a text browser would take over the terminal."""
+    if sys.platform in ("darwin", "win32") or any(
+            os.environ.get(name) for name in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER")):
+        try:
+            webbrowser.open(url)
+        except (webbrowser.Error, OSError):
+            pass  # the URL has been shown
+
+
 class AuthorizationFlow:
     """Drives one PKCE login round-trip (tau AuthorizationFlow)."""
 
     def __init__(self, callback: Callable[[OAuthPrompt], Any] | None = None) -> None:
         self.callback = callback
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._opened_browser = False
 
     def _prompt(self, prompt: OAuthPrompt) -> None:
-        if self.callback is not None:
+        if self.callback is None:
+            print(prompt.text, prompt.url or "", file=sys.stderr, flush=True)
+        else:
             import inspect
 
             result = self.callback(prompt)
             if inspect.isawaitable(result):
+                running_here = False
+                try:
+                    running_here = asyncio.get_running_loop() is self._loop
+                except RuntimeError:
+                    running_here = False
                 if self._loop is not None and self._loop.is_running():
-                    # Called from the loop's thread we'd deadlock on .result();
-                    # this flow is sync-driven, so only cross-thread dispatch.
-                    asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=30)
+                    if running_here:
+                        # Avoid self-deadlock on the event loop thread: schedule
+                        # the prompt coroutine on the active loop without blocking it.
+                        self._loop.create_task(result)  # type: ignore[arg-type]
+                    else:
+                        asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=30)
                 else:
                     asyncio.run(result)  # type: ignore[arg-type]
-        elif prompt.url and not self._opened_browser:
-            webbrowser.open(prompt.url)
-            self._opened_browser = True
+        if prompt.url:
+            _open_browser(prompt.url)
 
 
 def login_openai_codex(
@@ -186,17 +222,17 @@ def login_openai_codex(
 
     verifier, challenge = create_pkce_pair()
     state = secrets.token_urlsafe(32)
-    auth_url = (
-        f"{OPENAI_CODEX_AUTH_BASE_URL}/oauth/authorize"
-        f"?client_id={urllib.parse.quote(client_id)}"
-        f"&response_type=code"
-        f"&redirect_uri={urllib.parse.quote(OPENAI_CODEX_REDIRECT_URI)}"
-        f"&scope={urllib.parse.quote(OPENAI_CODEX_SCOPE)}"
-        f"&state={state}"
-        f"&code_challenge={urllib.parse.quote(challenge)}"
-        f"&code_challenge_method=S256"
-        f"&prompt=login"
-    )
+    query = urllib.parse.urlencode({
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": OPENAI_CODEX_REDIRECT_URI,
+        "scope": OPENAI_CODEX_SCOPE,
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "prompt": "login",
+    })
+    auth_url = f"{OPENAI_CODEX_AUTH_BASE_URL}/oauth/authorize?{query}"
     flow._prompt(OAuthPrompt(kind="url", text="Open this URL to sign in", url=auth_url))
     flow._prompt(OAuthPrompt(kind="wait", text="Waiting for sign-in to complete..."))
 

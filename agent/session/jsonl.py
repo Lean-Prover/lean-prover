@@ -14,7 +14,8 @@ from .entries import SessionEntry
 
 def entry_to_json_line(entry: SessionEntry) -> str:
     """Serialize one entry as a single JSONL line."""
-    return json.dumps(entry.to_dict(), ensure_ascii=False)
+    line = json.dumps(entry.to_dict(), ensure_ascii=False, default=str)
+    return line.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\u0085", "\\u0085")
 
 
 def entries_from_json_lines(lines: Iterable[str]) -> list[SessionEntry]:
@@ -26,8 +27,8 @@ def entries_from_json_lines(lines: Iterable[str]) -> list[SessionEntry]:
             continue
         try:
             data = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+            if isinstance(data, dict):
+                entries.append(SessionEntry.from_dict(data))
+        except (json.JSONDecodeError, TypeError, ValueError):
             continue
-        if isinstance(data, dict):
-            entries.append(SessionEntry.from_dict(data))
     return entries

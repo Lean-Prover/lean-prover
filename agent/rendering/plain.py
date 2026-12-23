@@ -11,34 +11,49 @@ from typing import Any
 from .base import RenderOptions
 
 
+def _attr(obj: Any, name: str) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
 def render_conversation_plain(messages: list[Any], options: RenderOptions | None = None) -> str:
     options = options or RenderOptions()
     out: list[str] = []
     for message in messages:
-        role = getattr(message, "role", "message") if not isinstance(message, dict) else message.get("role", "message")
+        role = _attr(message, "role") or "message"
         text = _text_of(message)
         if role == "toolResult":
             if not options.show_tool_results:
                 continue
-            tool_name = getattr(message, "tool_name", None) if not isinstance(message, dict) else message.get("tool_name")
+            tool_name = _attr(message, "tool_name")
             if options.max_result_lines is not None:
                 text = _limit_lines(text, options.max_result_lines)
             out.append(f"[tool:{tool_name or '?'}] {text}")
             continue
-        if not text and not getattr(message, "tool_calls", None):
+        tool_calls = _attr(message, "tool_calls") or ()
+        if not text and not tool_calls:
             continue
         if text:
             out.append(f"{role}: {text}")
-        if options.show_tool_calls and getattr(message, "tool_calls", None):
-            for tc in message.tool_calls:
-                out.append(f"  -> tool call: {tc.name}")
+        if options.show_tool_calls and tool_calls:
+            for tc in tool_calls:
+                tc_name = _attr(tc, "name") or "?"
+                out.append(f"  -> tool call: {tc_name}")
     return "\n".join(out) + ("\n" if out else "")
 
 
 def _text_of(message: Any) -> str:
     if isinstance(message, dict):
-        return str(message.get("content", ""))
-    return str(getattr(message, "text", "") or "")
+        val = message.get("content")
+        if val is None:
+            val = message.get("text", message.get("output", message.get("summary", "")))
+        return str(val or "")
+    for attr in ("text", "output", "summary", "content"):
+        val = getattr(message, attr, None)
+        if val is not None:
+            return str(val)
+    return ""
 
 
 def _limit_lines(text: str, limit: int) -> str:

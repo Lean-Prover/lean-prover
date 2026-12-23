@@ -13,11 +13,12 @@ All widget access goes through ``call_from_thread`` (these methods run on
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
-import threading
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 from rich.markup import escape
 from textual import events, on, work
@@ -27,6 +28,20 @@ from agent import session as sess
 from agent.loop import prove
 from agent.tui.screens import ProofDiffScreen, ReplayScreen
 from agent.tui_render import ProblemRow, render_event
+
+# `theorem name (x : T) : ...` or `example : ...`, with optional attributes and
+# modifiers, anywhere at the start of a line. A sentence such as "theorem about
+# primes: ..." does not match: after the name comes a binder or the colon.
+_LEAN_STATEMENT = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|nonrec)\s+)*"
+    r"(?:(?:theorem|lemma)\s+[^\s:({\[⦃]+|example)\s*[:({\[⦃]",
+    re.MULTILINE,
+)
+
+
+def is_lean_statement(text: str) -> bool:
+    """Whether text declares a theorem, lemma or example that can be proved."""
+    return _LEAN_STATEMENT.search(text) is not None
 
 
 class ProverRunMixin:
@@ -44,26 +59,39 @@ class ProverRunMixin:
 
     @work(group="prove")
     async def _run_problems(self, problems: list[dict], workers: int) -> None:
-        """Run problems — one Textual thread-worker per problem, bounded by a
-        semaphore so at most ``workers`` prove concurrently."""
-        sem = threading.BoundedSemaphore(max(1, workers))
-        pending = [self._pool_prove(problem, sem) for problem in problems]
-        for worker in pending:
-            await worker.wait()
+        """Run problems bounded to at most ``workers`` concurrent OS threads."""
+        sem = asyncio.Semaphore(max(1, workers))
+
+        async def _run_one(problem: dict) -> None:
+            async with sem:
+                if self._stop_flag:
+                    return
+                worker = self._pool_prove(problem)
+                await worker.wait()
+
+        await asyncio.gather(*(_run_one(problem) for problem in problems))
         if self._stop_flag:
             self._mark_pending_skipped(problems)
         self._run_done()
 
     @work(thread=True, group="prove", exit_on_error=False)
-    def _pool_prove(self, problem: dict, sem: threading.BoundedSemaphore) -> None:
-        """Run one problem on a Textual thread worker (semaphore-bounded)."""
+    def _pool_prove(self, problem: dict) -> None:
+        """Run one problem on a Textual thread worker."""
         if self._stop_flag:
             return
         try:
-            with sem:
-                self._prove_one(problem)
+            self._prove_one(problem)
         except Exception as exc:  # noqa: BLE001 — a single failure must not kill the TUI
-            self.call_from_thread(self._log, f"[red]prove {problem['id']} failed: {exc}[/red]")
+            pid = str(problem.get("id", "?"))
+            self.call_from_thread(
+                self._log, f"[red]prove {escape(pid)} failed: {escape(str(exc))}[/red]"
+            )
+            self.call_from_thread(
+                self._finish_row,
+                pid,
+                "failed",
+                SimpleNamespace(proved=False, proof=""),
+            )
 
     def _mark_pending_skipped(self, problems: list[dict]) -> None:
         """Mark rows that were still pending when a run stopped as skipped."""
@@ -71,7 +99,7 @@ class ProverRunMixin:
             row = self._row_by_id(problem["id"])
             if row is not None and row.status == "pending":
                 row.set_status("stopped")
-                self.counts["stopped"] = self.counts.get("stopped", 0) + 1
+                self.outcomes[problem["id"]] = "stopped"
         self._refresh_status()
 
     def _prove_one(self, problem: dict) -> None:
@@ -116,7 +144,7 @@ class ProverRunMixin:
             if isinstance(tokens, (int, float)):
                 self._live_tokens += int(tokens)
         elif ev.get("event") == "result":
-            cost = ev.get("cost", 0.0)
+            cost = ev.get("cost_usd", ev.get("cost", 0.0))
             if isinstance(cost, (int, float)):
                 self._live_cost += float(cost)
         # Auto-compact warning: check context window usage
@@ -146,11 +174,11 @@ class ProverRunMixin:
             row.set_status(status)
 
     def _finish_row(self, problem_id: str, status: str, result) -> None:
-        self._set_row_status(problem_id, status)
-        if status == "proved":
-            self._proved_ids.add(problem_id)
-        self.counts[status] = self.counts.get(status, 0) + 1
+        if self.outcomes.get(problem_id) != "proved":  # a proof stays a proof
+            self.outcomes[problem_id] = status
+        self._set_row_status(problem_id, self.outcomes[problem_id])
         proof = result.proof if result.proved else ""
+        self._last_proof = proof or self._last_proof
         if proof and self.n_workers <= 1:
             panel = self.query_one("#proof", RichLog)
             panel.clear()
@@ -159,10 +187,9 @@ class ProverRunMixin:
 
     def _finish_custom_row(self, problem_id: str, status: str, result) -> None:
         """Finish handler for runs not backed by a ProblemRow (branch/custom)."""
-        if status == "proved":
-            self._proved_ids.add(problem_id)
-        self.counts[status] = self.counts.get(status, 0) + 1
+        self.outcomes[problem_id] = status
         proof = result.proof if result.proved else ""
+        self._last_proof = proof or self._last_proof
         if proof:
             panel = self.query_one("#proof", RichLog)
             panel.clear()
@@ -197,7 +224,7 @@ class ProverRunMixin:
         if not self._queued_prompts:
             return
         text = self._queued_prompts.pop(0)
-        self._log(f"[dim]applying queued:[/dim] {text[:60]}")
+        self._log(f"[dim]applying queued:[/dim] {escape(text[:60])}")
         self._prove_statement(text)
 
     def _prove_statement(self, statement: str) -> None:
@@ -210,7 +237,7 @@ class ProverRunMixin:
             "statement": statement,
             "difficulty": "custom",
         }
-        self._log(f"\n[bold magenta]custom: {problem['id']}[/bold magenta]")
+        self._log(f"\n[bold magenta]custom: {escape(problem['id'])}[/bold magenta]")
         self._start_run([problem])
 
     def _replay_by_id(self, session_id: str) -> None:
@@ -243,7 +270,7 @@ class ProverRunMixin:
         self._run_active = True
         self._sync_text_selection_state()
         self._refresh_status()
-        self._log(f"\n[bold]── branch {session_id}"
+        self._log(f"\n[bold]── branch {escape(session_id)}"
                   f"{' @ turn ' + str(branch_at) if branch_at is not None else ''}[/bold]")
         self._branch_worker(session_id, branch_at, statement, pid, records)
 
@@ -252,71 +279,92 @@ class ProverRunMixin:
         self, session_id: str, branch_at: int | None, statement: str, pid: str, records: list
     ) -> None:
         """Prove a resumed/branched session on a Textual thread worker."""
-        summary = None
-        if branch_at is not None and os.environ.get("PROVER_BRANCH_SUMMARY", "1") != "0":
-            from agent.branch_summary import summarize_branch_with_model
+        status = "failed"
+        result = SimpleNamespace(proved=False, stopped=False, proof="")
+        try:
+            summary = None
+            if branch_at is not None and os.environ.get("PROVER_BRANCH_SUMMARY", "1") != "0":
+                from agent.branch_summary import summarize_branch_with_model
 
-            summary = summarize_branch_with_model(records)
-            if summary:
-                self.call_from_thread(
-                    self._log, "[dim]branch summary generated[/dim]")
-            else:
-                self.call_from_thread(
-                    self._log,
-                    "[dim]branch summary unavailable — continuing with "
-                    "recorded history only[/dim]")
-        result = prove(
-            statement, max_steps=20, verbose=False,
-            problem_id=pid, goal_feedback=True,
-            on_event=lambda ev: self._probe_event(pid, ev),
-            should_stop=lambda: self._stop_flag,
-            resume_from=session_id, branch_at=branch_at,
-            branch_summary=summary,
-        )
-        status = ("proved" if result.proved
-                  else "stopped" if result.stopped else "failed")
-        self.call_from_thread(self._finish_custom_row, pid, status, result)
+                summary = summarize_branch_with_model(records)
+                if summary:
+                    self.call_from_thread(
+                        self._log, "[dim]branch summary generated[/dim]")
+                else:
+                    self.call_from_thread(
+                        self._log,
+                        "[dim]branch summary unavailable — continuing with "
+                        "recorded history only[/dim]")
+            result = prove(
+                statement, max_steps=20, verbose=False,
+                problem_id=pid, goal_feedback=True,
+                on_event=lambda ev: self._probe_event(pid, ev),
+                should_stop=lambda: self._stop_flag,
+                resume_from=session_id, branch_at=branch_at,
+                branch_summary=summary,
+            )
+            status = ("proved" if result.proved
+                      else "stopped" if result.stopped else "failed")
+        except Exception as exc:  # noqa: BLE001 — never leave _run_active stuck True
+            self.call_from_thread(
+                self._log, f"[red]branch {escape(session_id)} failed: {escape(str(exc))}[/red]"
+            )
+        finally:
+            self.call_from_thread(self._finish_custom_row, pid, status, result)
 
     # ---------------------------------------------------------------- diff
 
     def _show_proof_diff(self, problem_id: str, body: str) -> None:
-        """Show a diff view of the proof when full-file mode writes a new file.
+        """Show what changed when full-file mode answers with a new proof file.
+
+        It compares recorded answers and never looks for the Lean file: a second
+        run of the same problem writes to a file of its own, and that name is
+        only known once the run ends (Result.lean_file).
 
         Only one diff modal is shown at a time: accepted llm_responses can
         arrive mid-run across problems, and stacking a modal per response
         would bury the live run behind a pile of diffs.
         """
         try:
-            import agent.tui as _tui
-
-            target = _tui.REPO / "lean" / "tmp" / f"Prover_{problem_id}.lean"
-            if not target.exists():
-                return
             if any(isinstance(s, ProofDiffScreen) for s in self.screen_stack):
                 return
             old = self._get_last_proof_body(problem_id) or ""
+            if old == body and (recorded := self._proof_bodies(problem_id)):
+                # This answer is on record already: compare with the one before it.
+                old = next((earlier for earlier in recorded if earlier != body), "")
             diff = self._compute_diff(old, body)
             if diff:
                 self.push_screen(ProofDiffScreen(problem_id, diff))
-                self._log(f"[dim]diff for {problem_id}: {len(diff.splitlines())} lines[/dim]")
+                self._log(f"[dim]diff for {escape(problem_id)}: {len(diff.splitlines())} lines[/dim]")
         except Exception as exc:  # noqa: BLE001 — diff is best-effort
-            self._log(f"[dim]diff failed: {exc}[/dim]")
+            self._log(f"[dim]diff failed: {escape(str(exc))}[/dim]")
+
+    def _proof_bodies(self, problem_id: str) -> list[str]:
+        """Recorded proofs of a problem, newest first, over all its sessions.
+
+        Session files are named after the time they started, so the problem is
+        found through the id recorded in them.
+        """
+        from agent.session_manager import SessionManager
+
+        bodies: list[str] = []
+        try:
+            for record in SessionManager().list_sessions():
+                if record.problem_id != problem_id:
+                    continue
+                for event in reversed(sess.read_session(Path(record.path))):
+                    kind = event.get("event")
+                    if kind == "llm_response" and event.get("body"):
+                        bodies.append(str(event["body"]))
+                    elif kind == "hammer" and event.get("ok") and event.get("tactic"):
+                        bodies.append(str(event["tactic"]))
+        except Exception as exc:  # noqa: BLE001 — earlier proofs are extra information
+            self._log(f"[dim]failed to read earlier proofs: {escape(str(exc))}[/dim]")
+        return bodies
 
     def _get_last_proof_body(self, problem_id: str) -> str | None:
-        """Get the last proof body for a problem from its session."""
-        try:
-            from agent import session as sess_mod
-
-            sessions = list(sess_mod.list_sessions())
-            for sp in sessions:
-                if sp.stem == problem_id:
-                    records = sess_mod.read_session(sp)
-                    for rec in reversed(records):
-                        if rec.get("event") == "llm_response" and rec.get("body"):
-                            return rec["body"]
-        except Exception as exc:  # noqa: BLE001
-            self._log(f"[dim]failed to get last proof body: {exc}[/dim]")
-        return None
+        """The last proof recorded for a problem."""
+        return next(iter(self._proof_bodies(problem_id)), None)
 
     @staticmethod
     def _compute_diff(old: str, new: str) -> str:
@@ -334,12 +382,15 @@ class ProverRunMixin:
         """Reflect run state in the terminal tab title (tau parity)."""
         if not self.tui_settings.window_title_updates:
             return
-        title = f"{len(self.problems)} problems · proved {self.counts.get('proved', 0)}"
+        title = f"{len(self.problems)} problems · proved {self.counts['proved']}"
         self._terminal_title.update(title, running=self._run_active)
 
     def _sync_text_selection_state(self) -> None:
-        """Disable native text selection while the transcript is mutating (tau parity)."""
+        """Follow the run state: text selection is off while the transcript is
+        mutating (tau parity), and the footer offers "Stop" only then."""
         type(self).ALLOW_SELECT = not self._run_active
+        if self.screen_stack:
+            self.refresh_bindings()
         if self._run_active and self.screen_stack:
             with suppress(Exception):
                 self.screen.clear_selection()

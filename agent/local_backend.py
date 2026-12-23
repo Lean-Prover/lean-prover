@@ -12,11 +12,13 @@ API key: stored credential (provider ``llama.cpp``) > ``LLAMA_API_KEY``.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +30,17 @@ BACKEND_ID = "llama.cpp"
 DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
 _SNAPSHOT_VERSION = 1
 _DEFAULT_TIMEOUT = 10.0
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+def _normalize_endpoint(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"endpoint must be an http(s) URL, got {url!r}")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3].rstrip("/")
+    return cleaned
 
 
 class LocalBackend(Protocol):
@@ -75,15 +88,23 @@ class LlamaCppBackend:
     # ------------------------------------------------------------- resolution
 
     def effective_endpoint(self) -> str:
+        raw: str | None = None
         if self.endpoint:
-            return self.endpoint.rstrip("/")
-        snap = self._load_snapshot()
-        if snap and snap.get("endpoint"):
-            return str(snap["endpoint"]).rstrip("/")
-        env = os.environ.get("LLAMA_BASE_URL")
-        if env:
-            return env.rstrip("/")
-        return DEFAULT_ENDPOINT
+            raw = self.endpoint
+        else:
+            snap = self._load_snapshot()
+            if snap and snap.get("endpoint"):
+                raw = str(snap["endpoint"])
+            else:
+                env = os.environ.get("LLAMA_BASE_URL")
+                if env:
+                    raw = env
+        if not raw:
+            return DEFAULT_ENDPOINT
+        cleaned = raw.strip().rstrip("/")
+        if cleaned.endswith("/v1"):
+            cleaned = cleaned[:-3].rstrip("/")
+        return cleaned or DEFAULT_ENDPOINT
 
     def effective_api_key(self) -> str | None:
         if self.api_key:
@@ -98,13 +119,20 @@ class LlamaCppBackend:
     # ---------------------------------------------------------------- probing
 
     def _http_json(self, path: str, timeout: float = _DEFAULT_TIMEOUT) -> dict:
-        url = f"{self.effective_endpoint()}{path}"
+        endpoint = _normalize_endpoint(self.effective_endpoint())
+        url = f"{endpoint}{path}"
         req = urllib.request.Request(url)
         key = self.effective_api_key()
         if key:
             req.add_header("Authorization", f"Bearer {key}")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        except http.client.HTTPException as exc:
+            raise OSError(f"{endpoint} did not answer with valid HTTP: {exc!r}") from exc
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            raise ValueError(f"response exceeded {_MAX_RESPONSE_BYTES} bytes")
+        return json.loads(raw.decode("utf-8"))
 
     def probe(self) -> list[str]:
         """Discover model ids from ``/v1/models`` (exact ids, never invented)."""
@@ -141,7 +169,13 @@ class LlamaCppBackend:
             result["reachable"] = True
             if ids:
                 result["streaming"] = True
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            urllib.error.HTTPError,
+            OSError,
+            ValueError,
+            UnicodeDecodeError,
+        ) as exc:
             result["warning"] = str(exc)
         return result
 
@@ -154,7 +188,7 @@ class LlamaCppBackend:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, RecursionError, OSError):
             return {}
 
     def snapshot(self) -> dict:
@@ -177,9 +211,7 @@ class LlamaCppBackend:
 
         ``api_key`` is stored in the credential store (never the snapshot).
         """
-        effective = (
-            endpoint or self.endpoint or os.environ.get("LLAMA_BASE_URL") or DEFAULT_ENDPOINT
-        ).rstrip("/")
+        effective = _normalize_endpoint(endpoint) if endpoint is not None else _normalize_endpoint(self.effective_endpoint())
         if api_key:
             from .credentials import FileCredentialStore, OAuthCredential
 
@@ -196,11 +228,22 @@ class LlamaCppBackend:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".llama-")
         try:
-            os.chmod(tmp, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                os.chmod(tmp, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
+                fd = -1
                 json.dump(body, file, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
             os.replace(tmp, path)
         except BaseException:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp)
             except OSError:

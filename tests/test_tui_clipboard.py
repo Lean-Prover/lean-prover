@@ -139,7 +139,7 @@ async def test_replay_screen_auto_copies_selected_text(
 
     assert copied
     assert "PROVED" in copied[0]
-    assert "hammer 1/10: `ring`" in copied[0]
+    assert "proved without a model: ring" in copied[0]
 
 
 @pytest.mark.anyio

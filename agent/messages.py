@@ -44,7 +44,7 @@ class Usage(WireModel):
     cache_write_1h: int | None = None
     reasoning: int | None = None
     total_tokens: int = 0
-    cost: UsageCost = UsageCost()
+    cost: UsageCost = Field(default_factory=UsageCost)
 
 
 class TextContent(WireModel):
@@ -116,7 +116,7 @@ class AssistantMessage(WireModel):
     response_provider: str | None = None
     response_id: str | None = None
     diagnostics: list[AssistantMessageDiagnostic] | None = None
-    usage: Usage = Usage()
+    usage: Usage = Field(default_factory=Usage)
     stop_reason: StopReason = "stop"
     error_message: str | None = None
     timestamp: int = Field(default_factory=current_timestamp_ms)

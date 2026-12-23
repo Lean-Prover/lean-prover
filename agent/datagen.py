@@ -28,13 +28,17 @@ the Lean theorem below; reply with only the tactic body".
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
+import tempfile
+import textwrap
 from pathlib import Path
 
 FIDELITY_SYSTEM = (
     "You are a Lean 4 proof assistant. You are given a theorem statement in "
-    "Lean 4 in mathlib. Write only the tactic body that proves it. No prose, "
-    "no markdown fences."
+    "Lean 4 in mathlib. Reply with a single ```lean code block containing only "
+    "the tactic body that proves it. No prose."
 )
 
 
@@ -44,9 +48,12 @@ def _statement_prefix(statement: str) -> str:
     full declaration. A plain ``.split(':=')[0]`` truncates at the first ``:=``.
     """
     s = statement.strip()
-    if ":=" not in s:
-        return s
-    return s.rsplit(":=", 1)[0].strip()
+    decl = list(re.finditer(r"(?m)^\s*(?:theorem|lemma|example)\b", s))
+    start = decl[-1].start() if decl else 0
+    m = re.search(r":=\s*by\b", s[start:])
+    if m:
+        return s[: start + m.start()].strip()
+    return s.rsplit(":=", 1)[0].strip() if ":=" in s else s
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -54,11 +61,23 @@ def _read_jsonl(path: Path) -> list[dict]:
         return []
     out: list[dict] = []
     for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
         try:
-            out.append(json.loads(line))
+            obj = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(obj, dict):
+            out.append(obj)
     return out
+
+
+def _tactic_from_statement(statement: str) -> str:
+    m = list(re.finditer(r":=\s*by\b", statement))
+    if not m:
+        return ""
+    body = statement[m[-1].end():].strip()
+    return "" if not body or body == "sorry" else body
 
 
 def _entry_from_report(path: Path, fid: str) -> list[dict]:
@@ -77,24 +96,40 @@ def _entry_from_report(path: Path, fid: str) -> list[dict]:
         {"id": s.get("id", f"{path.stem}_{i}"),
          "source": path.name,
          "statement": _statement_prefix(s["statement"]),
-         "tactic": tactic,
+         "tactic": s.get("tactic") or tactic,
          "fidelity": fid}
         for i, s in enumerate(report.get("solved_ids", []))
     ]
 
 
-def gather(corpus_path: Path, reports: list[Path]) -> list[dict]:
+def _theorem_key(statement: str) -> str:
+    """Last declaration up to its proof, whitespace-normalised (ignores scaffolds and `open` lines)."""
+    s = _statement_prefix(statement)
+    decl = list(re.finditer(r"(?m)^\s*(?:theorem|lemma|example)\b", s))
+    return " ".join(s[decl[-1].start():].split()) if decl else " ".join(s.split())
+
+
+def held_out_keys() -> set[str]:
+    """Theorems of the evaluation sets: never training data."""
+    root = Path(__file__).resolve().parent.parent / "benchmark"
+    return {_theorem_key(p["statement"]) for pat in ("minif2f*.json", "putnam.json", "formalqual*.json")
+            for f in root.glob(pat) for p in json.loads(f.read_text(encoding="utf-8"))}
+
+
+def gather(corpus_path: Path, reports: list[Path], held_out: frozenset | set = frozenset()) -> list[dict]:
     seen: set[str] = set()
     out: list[dict] = []
 
     def add(entry: dict) -> None:
-        if entry["statement"] and entry["id"] not in seen:
+        if held_out and _theorem_key(entry["statement"]) in held_out:
+            return
+        if entry["statement"] and entry["tactic"].strip() and entry["id"] not in seen:
             seen.add(entry["id"])
             out.append(entry)
 
     for e in _read_jsonl(corpus_path):
         stmt = str(e.get("statement", ""))
-        tactic = str(e.get("tactic", ""))
+        tactic = textwrap.dedent(str(e.get("tactic") or "").strip("\n")).rstrip() or _tactic_from_statement(stmt)
         diff = str(e.get("difficulty", ""))
         add({
             "id": str(e.get("id", "?")),
@@ -109,20 +144,45 @@ def gather(corpus_path: Path, reports: list[Path]) -> list[dict]:
     return out
 
 
+def _format_tactic_block(tactic: str) -> str:
+    indented = "\n".join(
+        f"  {ln}" if ln.strip() else ""
+        for ln in tactic.splitlines()
+    )
+    return f"```lean\n{indented}\n```"
+
+
 def write_sft(entries: list[dict], out: Path) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w", encoding="utf-8") as f:
-        for e in entries:
-            json.dump(
-                {
-                    "id": e["id"],
-                    "system": FIDELITY_SYSTEM,
-                    "instruction": e["statement"],
-                    "output": f"```lean\n  {e['tactic']}\n```",
-                    "source": e["source"],
-                    "fidelity": e["fidelity"],
-                }, f, ensure_ascii=False)
-            f.write("\n")
+    fd, tmp = tempfile.mkstemp(dir=str(out.parent), prefix=f".{out.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            for e in entries:
+                json.dump(
+                    {
+                        "id": e["id"],
+                        "system": FIDELITY_SYSTEM,
+                        "instruction": e["statement"],
+                        "output": _format_tactic_block(e["tactic"]),
+                        "source": e["source"],
+                        "fidelity": e["fidelity"],
+                    }, f, ensure_ascii=False)
+                f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, out)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return len(entries)
 
 
@@ -137,9 +197,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="benchmark/train_sft.jsonl")
     args = ap.parse_args(argv)
 
-    from .loop import LEAN_DIR
+    from .prover_loop import _resolve_lean_dir
 
-    corpus = LEAN_DIR.parent / args.corpus
+    corpus_arg = Path(args.corpus)
+    corpus = corpus_arg if (corpus_arg.is_absolute() or corpus_arg.exists()) else _resolve_lean_dir().parent / corpus_arg
     reports = [Path(r) for r in args.report]
     if not reports:
         default_dir = Path("benchmark")
@@ -148,10 +209,10 @@ def main(argv: list[str] | None = None) -> int:
             # hold-out evaluation benchmark, so they stay out of the SFT set
             # unless explicitly passed via --report.
             reports = sorted(
-                p for p in default_dir.glob("lean_baseline*.json")
+                p for pat in ("lean_baseline*.json", "automation_baseline.json") for p in default_dir.glob(pat)
                 if "minif2f" not in p.name
             )
-    entries = gather(corpus, reports)
+    entries = gather(corpus, reports, set() if args.report else held_out_keys())
     if not entries:
         print("no entries gathered (missing corpus + reports?)", file=sys.stderr)
         return 1

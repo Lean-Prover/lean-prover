@@ -319,9 +319,9 @@ def test_status_shows_thinking_level(registry, session) -> None:
 
 
 def test_registry_command_count(registry) -> None:
-    """36 built-ins (27 prover incl. settings/local + 9 Tau-parity: tree, fork,
+    """37 built-ins (28 prover incl. settings/local + 9 Tau-parity: tree, fork,
     login, logout, skills, contexts, tools, stats, update)."""
-    assert len(registry.list_commands()) == 36
+    assert len(registry.list_commands()) == 37
 
 
 def test_command_result_defaults(registry, session) -> None:

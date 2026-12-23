@@ -34,7 +34,7 @@ def hermetic(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")
     monkeypatch.setattr(loop, "LEAN_DIR", tmp_path)
     # Far above any realistic history so auto-compaction never fires via tokens.
-    monkeypatch.setattr(llm, "context_window_tokens", lambda: 1_000_000)
+    monkeypatch.setattr(llm, "context_window_tokens", lambda model_name=None: 1_000_000)
     return tmp_path
 
 
@@ -192,7 +192,7 @@ def test_llm_error_is_emitted_and_logged(hermetic, monkeypatch,
                                          tmp_path: Path) -> None:
     """An [LLM error …] reply surfaces as an llm_error event and lands in the
     structured failure log; the loop keeps going until the build passes."""
-    install_check(monkeypatch, ok_on={PASS_ON_STEP2 + 1})  # one retry turn
+    install_check(monkeypatch, ok_on={PASS_ON_STEP2})  # the failed request leaves nothing new to compile
     install_chat(monkeypatch,
                  ["[LLM error: 429 rate limited]", "```lean\n  ring\n```"])
     r = loop.prove(STATEMENT, max_steps=5, verbose=False,
@@ -217,9 +217,9 @@ def test_failed_extraction_keeps_assistant_turn(hermetic, monkeypatch) -> None:
 
     def chat(system, messages, temperature=0.2, retries=4, model_name=None):
         histories.append([dict(m) for m in messages])
-        # Only a restated theorem inside the block → _extract_body() == ""
+        # No tactics inside the block → _extract_body() == ""
         return llm.LLMResponse(
-            content="```lean\ntheorem t : True := by trivial\n```",
+            content="```lean\nimport Mathlib\n```",
             prompt_tokens=1, completion_tokens=1, total_tokens=2)
 
     monkeypatch.setattr(loop.llm, "chat", chat)
@@ -235,6 +235,8 @@ def test_failed_extraction_keeps_assistant_turn(hermetic, monkeypatch) -> None:
     # Step 2 saw the model's own (rejected) reply before its new user turn.
     assert histories[1][-2]["role"] == "assistant"
     assert histories[1][-1]["role"] == "user"
+    # ...and is told why, instead of the same diagnostics with no explanation.
+    assert "contained no tactic proof" in histories[1][-1]["content"]
 
 
 def test_exhausts_max_steps(hermetic, monkeypatch) -> None:
@@ -249,7 +251,7 @@ def test_exhausts_max_steps(hermetic, monkeypatch) -> None:
     assert not r.stopped
     assert chat_state["calls"] == 3
     assert r.total_tokens == 3 * 15
-    assert check_state["calls"] == 1 + 3  # 1 native hammer check + 3 step checks
+    assert check_state["calls"] == 1 + 2  # hammers, bare statement, `simp`; the repeated reply is not compiled again
     result = [e for e in r.trace if e["event"] == "result"][-1]
     assert result["proved"] is False
 
@@ -732,7 +734,7 @@ def test_full_file_reject_fed_back_then_proves(hermetic, monkeypatch) -> None:
 
     def check(_f, _d):
         state["calls"] += 1
-        return (True, "") if state["calls"] >= 3 else (False, "fake.lean:1:1: error: goals remain\n")
+        return (True, "") if state["calls"] >= 2 else (False, "fake.lean:1:1: error: goals remain\n")
 
     monkeypatch.setattr(loop.lean, "check_file", check)
     user_msgs: list[str] = []
@@ -767,7 +769,7 @@ def test_adaptive_steps_extends_on_progress(hermetic, monkeypatch) -> None:
         return (False, "fake.lean:1:1: error: goals remain\n" * max(1, 5 - state["n"]))
 
     monkeypatch.setattr(loop.lean, "check_file", check)
-    _chat_with(monkeypatch, ["```lean\n  simp\n```"] * 30)
+    _chat_with(monkeypatch, [f"```lean\n  simp [h{i}]\n```" for i in range(30)])
     r = loop.prove(STATEMENT, max_steps=4, verbose=False,
                    problem_id="adaptive", goal_feedback=False,
                    record_session=False, skip_hammers=True, adaptive_steps=True)
@@ -794,17 +796,15 @@ def test_adaptive_steps_no_extend_without_progress(hermetic, monkeypatch) -> Non
 # axioms (sorryAx / native_decide via Lean.ofReduceBool / a custom `axiom`).
 # `lean.check_file` is mocked CLEAN for the target file, so any rejection is
 # provably the audit's doing; corpus_append must never run on such a proof.
+# What the audit itself catches is tested with real Lean in test_validate.py.
 
-def _audit_probe_check(monkeypatch, probe_output: str) -> None:
-    """Fake `lean.check_file`: clean for the target file; returns probe_output
-    for the `#print axioms` audit probe (path contains ``Audit_``)."""
+def _audit_says(monkeypatch, *problems: str) -> None:
+    """A clean compile, and an audit that finds these problems (or none)."""
+    from agent import check, validate
 
-    def fake(file: Path, _dir: Path, timeout: int = 60):
-        if "Audit_" in file.name:
-            return True, probe_output
-        return True, ""
-
-    monkeypatch.setattr(loop.lean, "check_file", fake)
+    monkeypatch.setattr(loop.lean, "check_file", lambda *_a, **_k: (True, ""))
+    report = check.Report(file="t.lean", findings=[check.Finding("axiom", p) for p in problems])
+    monkeypatch.setattr(validate, "_examine", lambda *_a, **_k: report)
 
 
 def _audit_run(monkeypatch, body: str, max_steps: int = 2) -> loop.Result:
@@ -890,7 +890,7 @@ def test_audit_gate_rejects_native_decide(hermetic, monkeypatch) -> None:
     """`by native_decide` compiles clean but depends on Lean.ofReduceBool,
     which the kernel audit flags — the loop reports not-proved and never
     appends to the corpus."""
-    _audit_probe_check(monkeypatch, "'t' depends on axioms: [propext, Lean.ofReduceBool]\n")
+    _audit_says(monkeypatch, "`t` depends on `Lean.ofReduceBool` (compiled code is trusted)")
     appended: list = []
     monkeypatch.setattr(retrieval, "corpus_append", lambda *a, **k: appended.append(a))
     r = _audit_run(monkeypatch, "  native_decide")
@@ -901,7 +901,7 @@ def test_audit_gate_rejects_native_decide(hermetic, monkeypatch) -> None:
 def test_audit_gate_rejects_custom_axiom(hermetic, monkeypatch) -> None:
     """A proof that declares a custom `axiom` is caught by the injection scan
     (always on) and never recorded."""
-    _audit_probe_check(monkeypatch, "'t' does not depend on any axioms\n")
+    _audit_says(monkeypatch)
     appended: list = []
     monkeypatch.setattr(retrieval, "corpus_append", lambda *a, **k: appended.append(a))
     r = _audit_run(monkeypatch, "  axiom evil : True\n  exact evil")
@@ -912,7 +912,7 @@ def test_audit_gate_rejects_custom_axiom(hermetic, monkeypatch) -> None:
 def test_audit_gate_rejects_sorry(hermetic, monkeypatch) -> None:
     """A `sorry` in the proof is caught by the injection scan (always on) and
     never recorded."""
-    _audit_probe_check(monkeypatch, "'t' does not depend on any axioms\n")
+    _audit_says(monkeypatch)
     appended: list = []
     monkeypatch.setattr(retrieval, "corpus_append", lambda *a, **k: appended.append(a))
     r = _audit_run(monkeypatch, "  sorry")
@@ -925,7 +925,7 @@ def test_audit_clean_proof_is_proved_and_appended(hermetic, monkeypatch) -> None
     closes it in one call with no offending axioms."""
     monkeypatch.delenv("PROVER_SKIP_AXIOM_AUDIT", raising=False)
     monkeypatch.delenv("PROVER_CORPUS_GROW", raising=False)
-    _audit_probe_check(monkeypatch, "'t' does not depend on any axioms\n")
+    _audit_says(monkeypatch)
     _chat_with(monkeypatch, ["```lean\n  simp\n```"])
     r = loop.prove(STATEMENT, max_steps=5, verbose=False,
                    problem_id="audit-clean", goal_feedback=False,
@@ -942,7 +942,7 @@ def test_audit_skip_env_restores_old_behavior(hermetic, monkeypatch) -> None:
     """PROVER_SKIP_AXIOM_AUDIT=1 restores the old non-audited behavior: a
     native_decide proof that would fail the kernel audit is accepted."""
     monkeypatch.delenv("PROVER_CORPUS_GROW", raising=False)
-    _audit_probe_check(monkeypatch, "'t' depends on axioms: [Lean.ofReduceBool]\n")
+    _audit_says(monkeypatch, "`t` depends on `Lean.ofReduceBool` (compiled code is trusted)")
     _chat_with(monkeypatch, ["```lean\n  native_decide\n```"])
     r = loop.prove(STATEMENT, max_steps=3, verbose=False,
                    problem_id="audit-skip", goal_feedback=False,

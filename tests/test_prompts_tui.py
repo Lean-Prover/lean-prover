@@ -22,7 +22,7 @@ def test_prompts_command_result_flag() -> None:
 
 def test_template_expansion_beats_unknown_command(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PROVER_PROMPTS_DIR", str(tmp_path))
-    (tmp_path / "brief.md").write_text("Prove {{ arguments }} tersely.")
+    (tmp_path / "brief.md").write_text("theorem brief : {{ arguments }} := by sorry")
 
     expanded_text: list[str] = []
 
@@ -40,7 +40,7 @@ def test_template_expansion_beats_unknown_command(tmp_path: Path, monkeypatch) -
             app.exit()
 
     asyncio.run(scenario())
-    assert expanded_text == ["Prove 2+2=4 tersely."]
+    assert expanded_text == ["theorem brief : 2+2=4 := by sorry"]
 
 
 def test_unknown_command_without_template_notifies(tmp_path: Path, monkeypatch) -> None:
@@ -121,32 +121,35 @@ def test_reload_command_flag() -> None:
 
 
 def test_reload_reloads_problems_from_disk(tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+
     monkeypatch.setenv("PROVER_TRUST", "always")
-    problems_file = Path(__file__).resolve().parent.parent / "benchmark" / "problems.json"
-    original = problems_file.read_text()
-    try:
-        async def scenario() -> None:
-            app = ProverApp()
-            async with app.run_test(size=(140, 40)) as pilot:
-                for _ in range(50):
-                    if app._trust_resolution is not None:
-                        break
-                    await pilot.pause(0.05)
-                assert app.problems
-                count_before = len(app.problems)
-                import json as _json
+    monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "config"))
+    problems_file = tmp_path / "problems.json"
+    initial = [
+        {"id": "p1", "difficulty": "trivial", "statement": "theorem p1 : True := by trivial"},
+        {"id": "p2", "difficulty": "easy", "statement": "theorem p2 : True := by trivial"},
+        {"id": "p3", "difficulty": "medium", "statement": "theorem p3 : True := by trivial"},
+    ]
+    problems_file.write_text(_json.dumps(initial), encoding="utf-8")
+    monkeypatch.setattr("agent.tui.PROBLEMS_FILE", problems_file)
 
-                problems = _json.loads(original)
-                del problems[:1]
-                problems_file.write_text(_json.dumps(problems))
-                app._apply_command(create_default_command_registry().execute(None, "/reload"))
-                for _ in range(50):
-                    if len(app.problems) != count_before:
-                        break
-                    await pilot.pause(0.05)
-                assert len(app.problems) == count_before - 1
-                app.exit()
+    async def scenario() -> None:
+        app = ProverApp()
+        async with app.run_test(size=(140, 40)) as pilot:
+            for _ in range(50):
+                if app._trust_resolution is not None and app.problems:
+                    break
+                await pilot.pause(0.05)
+            assert len(app.problems) == 3
+            count_before = len(app.problems)
+            problems_file.write_text(_json.dumps(initial[1:]), encoding="utf-8")
+            app._apply_command(create_default_command_registry().execute(None, "/reload"))
+            for _ in range(50):
+                if len(app.problems) != count_before:
+                    break
+                await pilot.pause(0.05)
+            assert len(app.problems) == count_before - 1
+            app.exit()
 
-        asyncio.run(scenario())
-    finally:
-        problems_file.write_text(original)
+    asyncio.run(scenario())

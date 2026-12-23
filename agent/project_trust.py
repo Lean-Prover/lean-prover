@@ -2,15 +2,15 @@
 
 Tau port (tau_coding/project_trust.py) trimmed to prover's protected inputs:
 the problems/leaderboard files the TUI auto-loads on startup plus prompt
-templates and settings/themes under the .prover config dir.  Project trust is
+templates, skills, settings/themes under the .prover config dir and the
+AGENTS.md/.prover.md context files.  Project trust is
 deliberately an input-loading guard, not a filesystem or process sandbox —
 it decides whether prover may read a project's ambient resources before the
 loop asks nothing of them.
 
-Skipped from tau (documented): extension deciders, skills, system-prompt
-loading (no prover loader exists), the macOS case-preserving path dance
-(prover targets Linux), and the destination-adoption/reload machinery of
-tau's session restore (no counterpart here).
+Skipped from tau (documented): extension deciders, the macOS case-preserving
+path dance (prover targets Linux), and the destination-adoption/reload
+machinery of tau's session restore (no counterpart here).
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ _RESOURCE_CATEGORIES = (
     "prompts",
     "settings",
     "themes",
+    "context",
+    "skills",
 )
 
 TrustPrompt = Callable[["ProjectTrustRequest"], Awaitable[TrustChoice | None]]
@@ -126,8 +128,14 @@ class ProtectedResourceDetector:
         self._file(found, "problems", root / "benchmark" / "problems.json")
         self._file(found, "leaderboard", root / "leaderboard.json")
         self._glob(found, "prompts", root / ".prover" / "prompts", "*.md")
+        self._file(found, "settings", root / ".prover" / "settings.json")
+        self._file(found, "settings", root / ".prover.json")
         self._glob(found, "settings", root / ".prover" / "settings", "*.json")
         self._glob(found, "themes", root / ".prover" / "themes", "*.json")
+        self._file(found, "context", root / "AGENTS.md")
+        self._file(found, "context", root / ".prover.md")
+        self._glob(found, "skills", root / ".prover" / "skills", "*.md")
+        self._glob(found, "skills", root / ".prover" / "skills", "*/SKILL.md")
         counts = {
             category: len(found[category]) for category in _RESOURCE_CATEGORIES if found[category]
         }
@@ -219,11 +227,14 @@ class ProjectTrustStore:
             handle = Path.open(self.lock_path, "a+b")
         except OSError as exc:
             raise ProjectTrustError(f"Could not open project trust lock {self.lock_path}: {exc}") from exc
-        _lock(handle)
+        locked = False
         try:
+            _lock(handle)
+            locked = True
             yield
         finally:
-            _unlock(handle)
+            if locked:
+                _unlock(handle)
             handle.close()
 
     def _read_unlocked(self) -> dict[Path, TrustDecision]:
@@ -271,7 +282,10 @@ class ProjectTrustStore:
             ],
         }
         data = (json.dumps(payload, indent=2) + "\n").encode()
-        prior_bytes = self.path.read_bytes() if self.path.exists() else None
+        try:
+            prior_bytes = self.path.read_bytes() if self.path.exists() else None
+        except OSError as exc:
+            raise ProjectTrustError(f"Could not read project trust store {self.path}: {exc}") from exc
 
         # Persist a fail-closed undo journal before touching trust.json. Readers
         # reject the store while this marker exists, so even failed recovery can
@@ -334,7 +348,7 @@ class ProjectTrustStore:
             if marker == b"present":
                 self._atomic_replace(self.path, prior_bytes, prefix=".trust-rollback-")
             else:
-                self._atomic_replace(self.path, b"", prefix=".trust-rollback-")
+                self.path.unlink(missing_ok=True)
             self.pending_path.unlink(missing_ok=True)
             _fsync_directory(self.home)
         except OSError as exc:
@@ -371,11 +385,6 @@ class ProjectTrustCoordinator:
                 self._cache[canonical.value] = result
             return result
 
-        cached = self._cache.get(canonical.value)
-        if cached is not None and cached.had_candidates:
-            return summary, cached
-        if cached is not None and not refresh and not summary.categories:
-            return summary, cached
         diagnostics: list[str] = []
         if override is not None:
             result = ProjectTrustResolution(
@@ -384,6 +393,11 @@ class ProjectTrustCoordinator:
                 had_candidates=bool(summary.categories),
             )
             return summary, finish(result)
+        cached = self._cache.get(canonical.value)
+        if cached is not None and not refresh and cached.had_candidates:
+            return summary, cached
+        if cached is not None and not refresh and not summary.categories:
+            return summary, cached
         if not summary.categories:
             result = ProjectTrustResolution(trusted=True, source="empty", had_candidates=False)
             return summary, finish(result)
@@ -444,6 +458,24 @@ class ProjectTrustCoordinator:
             cancelled=choice is None,
         )
         return summary, finish(result)
+
+
+def project_inputs_trusted(cwd: Path) -> bool:
+    """Whether ambient project files in ``cwd`` may be loaded, without asking.
+
+    For callers that cannot prompt. A saved decision wins, then ``PROVER_TRUST``
+    (``always`` when unset, as in the TUI). An unreadable store means no.
+    """
+    store = ProjectTrustStore()
+    try:
+        # Reading takes a lock file, so skip it while nothing was ever decided.
+        decided = store.path.exists() or store.pending_path.exists()
+        entry = store.nearest(canonicalize_project_path(cwd)) if decided else None
+    except (ProjectTrustError, OSError):
+        return False
+    if entry is not None:
+        return entry.decision == "trusted"
+    return os.environ.get("PROVER_TRUST", "always") == "always"
 
 
 def format_trust_diagnostic(

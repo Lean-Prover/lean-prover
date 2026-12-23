@@ -278,8 +278,8 @@ def test_mcp_read_message_distinguishes_eof_from_malformed() -> None:
     bad.write("{not json]\n")
     bad.seek(0)
     assert _read_message(bad) is _MALFORMED
-    arr = io.StringIO("[1,2]\n")
-    assert _read_message(arr) is _MALFORMED  # valid JSON, wrong shape
+    assert _read_message(io.StringIO("[1,2]\n")) == [1, 2]  # a batch, answered per item
+    assert _read_message(io.StringIO("7\n")) is _MALFORMED  # valid JSON, wrong shape
     empty_line = io.StringIO("\n")
     assert _read_message(empty_line) is _MALFORMED
 

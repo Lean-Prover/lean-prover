@@ -16,7 +16,8 @@ from __future__ import annotations
 import sys
 
 # Unbuffered stdout so background runs (nohup ... > log) show progress live.
-sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
 
 # All imports are re-exports for the facade; `__all__` below keeps them used.
 from .cli import (
@@ -43,8 +44,11 @@ from .cli import (
     cmd_ask,
     cmd_bench,
     cmd_chat,
+    cmd_check,
     cmd_datagen,
+    cmd_disprove,
     cmd_export,
+    cmd_fill,
     cmd_finetune,
     cmd_formalize,
     cmd_leaderboard,
@@ -58,6 +62,9 @@ from .cli import (
     cmd_rpc,
     cmd_search,
     cmd_sessions,
+    cmd_shorten,
+    cmd_status,
+    cmd_steps,
     cmd_synth,
     cmd_tui,
     cmd_update,
@@ -92,8 +99,11 @@ __all__ = [
     "cmd_ask",
     "cmd_bench",
     "cmd_chat",
+    "cmd_check",
     "cmd_datagen",
+    "cmd_disprove",
     "cmd_export",
+    "cmd_fill",
     "cmd_finetune",
     "cmd_formalize",
     "cmd_leaderboard",
@@ -107,6 +117,9 @@ __all__ = [
     "cmd_rpc",
     "cmd_search",
     "cmd_sessions",
+    "cmd_shorten",
+    "cmd_status",
+    "cmd_steps",
     "cmd_synth",
     "cmd_tui",
     "cmd_update",
@@ -119,4 +132,4 @@ __all__ = [
 ]
 
 if __name__ == "__main__":
-    cli()
+    raise SystemExit(cli())

@@ -40,10 +40,18 @@ def discover_extensions(extensions_dir: Path | None = None) -> list[Extension]:
     if not d.exists():
         return []
     out: list[Extension] = []
-    for p in d.glob("*.py"):
+    seen: set[str] = set()
+    for p in sorted(d.glob("*.py")):
+        if not p.is_file() or p.stem.startswith("_") or p.stem in seen:
+            continue
+        seen.add(p.stem)
         out.append(Extension(name=p.stem, path=p))
-    for init in d.glob("*/__init__.py"):
-        out.append(Extension(name=init.parent.name, path=init.parent))
+    for init in sorted(d.glob("*/__init__.py")):
+        name = init.parent.name
+        if not init.is_file() or name.startswith("_") or name in seen:
+            continue
+        seen.add(name)
+        out.append(Extension(name=name, path=init.parent))
     return out
 
 

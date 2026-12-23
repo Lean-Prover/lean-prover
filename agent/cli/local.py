@@ -10,10 +10,7 @@ server.
 from __future__ import annotations
 
 import argparse
-
-from .common import _lazy_main
-
-_m = _lazy_main()
+import sys
 
 
 def _backend(args: argparse.Namespace):
@@ -35,7 +32,7 @@ def cmd_local(args: argparse.Namespace) -> int:
         return _reset(backend)
     if action == "use":
         return _use(backend, args)
-    print(f"unknown action: {action}", file=__import__("sys").stderr)
+    print(f"unknown action: {action}", file=sys.stderr)
     return 2
 
 
@@ -58,9 +55,13 @@ def _configure(backend, args) -> int:
     key = getattr(args, "key", None)
     model = getattr(args, "model", None)
     if not url:
-        print("configure requires --url <endpoint>")
+        print("configure requires --url <endpoint>", file=sys.stderr)
         return 2
-    body = backend.configure(endpoint=url, model=model, api_key=key)
+    try:
+        body = backend.configure(endpoint=url, model=model, api_key=key)
+    except ValueError as exc:
+        print(f"invalid endpoint: {exc}", file=sys.stderr)
+        return 2
     print(f"configured {backend.id} → {body['endpoint']}"
           + (f" (model: {model})" if model else ""))
     print("run `prover local` to probe, or `prover local use --model <id>` to target it.")
@@ -89,16 +90,30 @@ def _reset(backend) -> int:
 def _use(backend, args) -> int:
     model = getattr(args, "model", None)
     if not model:
-        print("use requires --model <id> (from `prover local`)")
+        print("use requires --model <id> (from `prover local`)", file=sys.stderr)
         return 2
-    from ..models import ModelProfile, save_store
+    import json
+
+    from ..models import ModelProfile, load_profiles, models_store_path, save_store
+
+    store = models_store_path()
+    if store.exists():
+        try:
+            json.loads(store.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"{store} is unreadable ({exc}); fix or move it first", file=sys.stderr)
+            return 1
 
     profile = ModelProfile(
         name=model,
         base_url=f"{backend.effective_endpoint()}/v1",
         api_key=backend.effective_api_key() or "",
     )
-    save_store(active=model, profiles=[profile])
+    existing = [p for p in load_profiles() if p.name != model]
+    existing.append(profile)
+    if not save_store(active=model, profiles=existing):
+        print(f"{store} could not be written: nothing was changed", file=sys.stderr)
+        return 1
     backend.configure(model=model)
     print(f"targeting {backend.id} model {model} → {backend.effective_endpoint()}/v1")
     print("set PROVER_MODEL to route prove to it, or pick it in the TUI.")

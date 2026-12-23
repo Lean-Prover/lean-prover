@@ -1,8 +1,8 @@
 """TUI modal screens (extracted from the former ``agent/tui.py`` monolith).
 
 One screen class per modal, plus ``build_session_label``. These are pushed via
-``app.push_screen`` from ``ProverApp`` (see ``agent.tui.app``). Styling lives
-in ``agent/tui/app.tcss`` (loaded by the app), not inline class attributes.
+``app.push_screen`` from ``ProverApp`` (see ``agent.tui.app``). Each one builds
+its box with ``dialog()``; ``screens.tcss`` makes that box fit any terminal.
 
 ``REPO`` / ``MAX_WORKERS`` are read through the ``agent.tui`` package namespace
 at call time so tests that ``monkeypatch.setattr("agent.tui.REPO", ...)`` keep
@@ -12,16 +12,19 @@ working after the split.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
 
 from rich.markup import escape
 from rich.text import Text
+from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
+from textual.widget import Widget
 from textual.widgets import (
     Button,
     Checkbox,
@@ -42,11 +45,71 @@ from agent import session as sess
 from agent.models import ModelProfile
 from agent.session_manager import SessionManager
 from agent.session_stats import calculate_session_stats
-from agent.tui_render import SelectableRichLog, render_event
+from agent.tui_render import SelectableRichLog, _shorten, render_event
 from agent.tui_settings import TuiSettings
+
+# Terminals often send plain enter for ctrl+enter, so editors take ctrl+s too.
+SUBMIT_KEYS = "ctrl+s,ctrl+enter"
+
+
+def dialog(box_id: str, title: str, *content: Widget, detail: str = "", hint: str = "",
+           buttons: Sequence[Button] = (), size: str = "") -> Vertical:
+    """The box of every dialog: title, content, then hint and buttons.
+
+    `size` is "" (as tall as its content), "-small", "-tall" or "-full".
+    """
+    heading = Text(title, style="bold")
+    if detail:
+        heading = Text.assemble(heading, "\n", (detail, "dim"))
+    foot: list[Widget] = [Static(hint, classes="dialog-hint", markup=False)] if hint else []
+    if buttons:
+        for button in buttons:
+            button.compact = True
+        foot.append(Horizontal(*buttons, classes="dialog-buttons"))
+    return Vertical(
+        Static(heading, classes="dialog-title"),
+        *content,
+        Vertical(*foot, classes="dialog-foot"),
+        id=box_id, classes=f"dialog {size}".rstrip(),
+    )
+
+
+def mark_row(options: OptionList, index: int | None) -> None:
+    """Mark a row after (re)filling a list, so the letter keys have a visible target."""
+    if options.option_count:
+        options.highlighted = min(index or 0, options.option_count - 1)
+
+
+def field(label: str, control: Widget) -> Horizontal:
+    """A labelled control on one line."""
+    return Horizontal(Static(label, markup=False), control, classes="field")
+
+
+def _tiers(entry: dict) -> dict:
+    tiers = entry.get("tiers")
+    return tiers if isinstance(tiers, dict) else {}
+
+
+def _tier_score(tier: object) -> str:
+    """`proved/total` of one tier; entries of an interrupted run can lack either."""
+    if not isinstance(tier, dict):
+        return "—"
+    return f"{tier.get('proved', 0)}/{tier.get('total', '?')}"
+
+
+def _standing(entry: dict) -> tuple[float, float]:
+    """(share solved, problems solved): runs of different sizes compare by share."""
+    solved, total = entry.get("score"), entry.get("total")
+    solved = solved if isinstance(solved, (int, float)) else 0
+    known = isinstance(total, (int, float)) and total > 0
+    return (solved / total if known else -1), solved
 
 
 class LeaderboardScreen(ModalScreen[None]):
+    """Recorded benchmark runs, best share of solved problems first."""
+
+    TIERS: ClassVar[tuple[str, ...]] = ("trivial", "easy", "medium", "hard")
+
     CSS_PATH: ClassVar[str] = "screens.tcss"
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("r", "refresh", "Refresh", show=False),
@@ -55,9 +118,9 @@ class LeaderboardScreen(ModalScreen[None]):
     ]
 
     def compose(self) -> ComposeResult:
-        yield Static("[bold]leaderboard[/bold] [dim](r refresh · q close)[/dim]",
-                     id="board-title")
-        yield DataTable(id="board-table")
+        yield dialog("board-box", "leaderboard",
+                     DataTable(id="board-table", classes="dialog-body", cursor_type="row"),
+                     hint="best share of solved problems first · r refresh · q close")
 
     def on_mount(self) -> None:
         self._load()
@@ -69,23 +132,34 @@ class LeaderboardScreen(ModalScreen[None]):
     def _load(self) -> None:
         table = self.query_one(DataTable)
         table.clear(columns=True)
-        table.add_columns("#", "name", "score", "tiers", "date")
         board_file = _tui.REPO / "leaderboard.json"
         try:
             board = json.loads(board_file.read_text()) if board_file.exists() else []
-        except (json.JSONDecodeError, OSError) as exc:
-            table.add_row("—", f"(unreadable leaderboard.json: {exc})", "", "", "")
+        except (ValueError, OSError) as exc:
+            table.add_column("problem")
+            table.add_row(escape(f"unreadable leaderboard.json: {exc}"))
             return
-        if not board:
-            table.add_row("—", "(empty)", "run `prover leaderboard --run`", "", "")
+        entries = [e for e in board if isinstance(e, dict)] if isinstance(board, list) else []
+        if not entries:
+            table.add_column("no results yet")
+            table.add_row("run `prover leaderboard --run` to record one")
             return
-        board = sorted(board, key=lambda e: e.get("score", 0), reverse=True)
-        for i, e in enumerate(board, 1):
-            tiers = " ".join(
-                f"{t}:{v['proved']}/{v['total']}" for t, v in sorted(e.get("tiers", {}).items())
-            )
-            table.add_row(str(i), e.get("name", "?"), f"{e.get('score',0)}/{e.get('total','?')}",
-                          tiers, e.get("date", ""))
+        found = {str(tier) for entry in entries for tier in _tiers(entry)}
+        tiers = [t for t in self.TIERS if t in found] + sorted(found - {*self.TIERS})
+        wide = self.app.size.width >= 100
+        table.add_columns("#", "name", "share", *tiers, *(("solved", "date") if wide else ()))
+        for rank, entry in enumerate(sorted(entries, key=_standing, reverse=True), 1):
+            share, solved = _standing(entry)
+            score = f"{solved:g}/{entry.get('total', '?')}"
+            row = [
+                str(rank),
+                escape(_shorten(str(entry.get("name") or "?"), 22)),
+                f"{share:.0%}" if share >= 0 else score,
+                *(_tier_score(_tiers(entry).get(tier)) for tier in tiers),
+            ]
+            if wide:
+                row += [score, escape(str(entry.get("date") or ""))]
+            table.add_row(*row)
 
 
 class LocalConfigureScreen(ModalScreen[tuple[str, str | None] | None]):
@@ -101,20 +175,38 @@ class LocalConfigureScreen(ModalScreen[tuple[str, str | None] | None]):
         self._endpoint = endpoint
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="local-config-box"):
-            yield Static("[bold]configure llama.cpp[/bold] [dim](esc cancel)[/dim]")
-            yield Input(value=self._endpoint, placeholder="http://127.0.0.1:8080",
-                        id="local-url")
-            yield Input(placeholder="model id (optional)", id="local-model")
+        yield dialog(
+            "local-config-box", "configure llama.cpp",
+            Vertical(
+                field("endpoint", Input(value=self._endpoint, id="local-url",
+                                        placeholder="http://127.0.0.1:8080")),
+                field("model", Input(id="local-model", placeholder="optional")),
+                classes="dialog-body",
+            ),
+            hint="enter save · esc cancel",
+            buttons=(Button("Save", variant="primary", id="ok"), Button("Cancel", id="cancel")),
+        )
+
+    def _submit(self) -> None:
+        url = self.query_one("#local-url", Input).value.strip()
+        if not url:
+            self.notify("An endpoint URL is required.", severity="warning")
+            return
+        model = self.query_one("#local-model", Input).value.strip() or None
+        self.dismiss((url, model))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "local-url":
-            url = event.value.strip()
-            if not url:
-                self.notify("An endpoint URL is required.", severity="warning")
-                return
-            model = self.query_one("#local-model", Input).value.strip() or None
-            self.dismiss((url, model))
+        if event.input.id in ("local-url", "local-model"):
+            self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class LocalScreen(ModalScreen[None]):
@@ -130,14 +222,18 @@ class LocalScreen(ModalScreen[None]):
         Binding("escape", "dismiss(None)", "Close"),
     ]
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._discovered_ids: list[str] = []
+
     def compose(self) -> ComposeResult:
-        yield Static(
-            "[bold]local llama.cpp[/bold] "
-            "[dim](c configure · u use · d doctor · r refresh · q close)[/dim]",
-            id="local-title",
+        yield dialog(
+            "local-box", "local llama.cpp",
+            Static("", id="local-status"),
+            DataTable(id="local-models", classes="dialog-body", cursor_type="row"),
+            hint="u use model · c configure · d doctor · r refresh · q close",
+            size="-tall",
         )
-        yield Static("", id="local-status")
-        yield DataTable(id="local-models")
 
     def _backend(self):
         from ..local_backend import LlamaCppBackend
@@ -154,23 +250,49 @@ class LocalScreen(ModalScreen[None]):
     def _refresh(self) -> None:
         backend = self._backend()
         snap = backend.snapshot()
+        self._discovered_ids = []
         self.query_one("#local-status", Static).update(
-            f"endpoint: {backend.effective_endpoint()}\n"
-            f"configured model: {snap.get('model') or '(none)'}"
+            f"endpoint: {escape(backend.effective_endpoint())}\n"
+            f"configured model: {escape(str(snap.get('model') or '(none)'))}\n"
+            "[dim]probing…[/dim]"
         )
         table = self.query_one("#local-models", DataTable)
         table.clear(columns=True)
         table.add_columns("model", "status")
+        self._probe_worker(backend)
+
+    @work(thread=True, exclusive=True, group="local-probe", exit_on_error=False)
+    def _probe_worker(self, backend) -> None:
+        snap = backend.snapshot()
         try:
             ids = backend.probe()
+            error = None
         except Exception as exc:  # noqa: BLE001 — status is diagnostic
-            table.add_row("(unreachable)", str(exc))
+            ids = []
+            error = str(exc)
+        self.app.call_from_thread(self._apply_probe, backend.effective_endpoint(), snap, ids, error)
+
+    def _apply_probe(self, endpoint: str, snap: dict, ids: list[str], error: str | None) -> None:
+        if not self.is_mounted:
+            return
+        self.query_one("#local-status", Static).update(
+            f"endpoint: {escape(endpoint)}\n"
+            f"configured model: {escape(str(snap.get('model') or '(none)'))}"
+        )
+        table = self.query_one("#local-models", DataTable)
+        table.clear(columns=True)
+        table.add_columns("model", "status")
+        if error is not None:
+            self._discovered_ids = []
+            table.add_row("(unreachable)", escape(error))
             return
         if not ids:
+            self._discovered_ids = []
             table.add_row("(none discovered)", "")
             return
+        self._discovered_ids = list(ids)
         for mid in ids:
-            table.add_row(mid, "available")
+            table.add_row(escape(mid), "available")
 
     def action_configure(self) -> None:
         backend = self._backend()
@@ -183,62 +305,84 @@ class LocalScreen(ModalScreen[None]):
         if not result:
             return
         url, model = result
-        self._backend().configure(endpoint=url, model=model)
+        try:
+            self._backend().configure(endpoint=url, model=model)
+        except ValueError as exc:
+            self.notify(f"Invalid endpoint: {exc}", severity="error")
+            return
         self._refresh()
         self.notify(f"Configured llama.cpp → {url}")
 
     def action_doctor(self) -> None:
-        report = self._backend().doctor()
+        self.query_one("#local-status", Static).update("[dim]running doctor…[/dim]")
+        self._doctor_worker(self._backend())
+
+    @work(thread=True, exclusive=True, group="local-doctor", exit_on_error=False)
+    def _doctor_worker(self, backend) -> None:
+        report = backend.doctor()
+        self.app.call_from_thread(self._apply_doctor, report)
+
+    def _apply_doctor(self, report: dict) -> None:
+        if not self.is_mounted:
+            return
         lines = [
-            f"endpoint: {report['endpoint']}",
+            f"endpoint: {escape(str(report['endpoint']))}",
             f"reachable: {'yes' if report['reachable'] else 'no'}",
         ]
         if report["models"]:
-            lines.append(f"models: {', '.join(report['models'])}")
+            lines.append(f"models: {escape(', '.join(report['models']))}")
         if report["streaming"]:
             lines.append("streaming: yes")
         if report["warning"]:
-            lines.append(f"warning: {report['warning']}")
+            lines.append(f"warning: {escape(str(report['warning']))}")
         self.query_one("#local-status", Static).update("\n".join(lines))
 
     def action_use_model(self) -> None:
-        table = self.query_one("#local-models", DataTable)
-        rows = table.rows
-        if not rows:
+        if not self._discovered_ids:
             self.notify("No models discovered — start llama.cpp and refresh.",
                         severity="warning")
             return
-        # Use the highlighted row's model id (first column).
+        table = self.query_one("#local-models", DataTable)
         cursor = table.cursor_coordinate
-        if cursor is None:
+        if cursor is None or not (0 <= cursor.row < len(self._discovered_ids)):
             self.notify("Select a model row first.", severity="warning")
             return
-        row = table.get_row_at(cursor.row)
-        if not row:
-            return
-        model = str(row[0])
+        model = self._discovered_ids[cursor.row]
         backend = self._backend()
-        from ..models import ModelProfile, save_store
+        from ..models import load_profiles
 
-        save_store(
-            active=model,
-            profiles=[ModelProfile(
-                name=model,
-                base_url=f"{backend.effective_endpoint()}/v1",
-                api_key=backend.effective_api_key() or "",
-            )],
-        )
+        existing = [p for p in load_profiles() if p.name != model]
+        existing.append(ModelProfile(
+            name=model,
+            base_url=f"{backend.effective_endpoint()}/v1",
+            api_key=backend.effective_api_key() or "",
+        ))
+        if not save_models(self, active=model, profiles=existing):
+            return
         backend.configure(model=model)
+        if hasattr(self.app, "_refresh_model_cache"):
+            self.app._refresh_model_cache()
         self._refresh()
         self.notify(f"Targeting local model {model}.")
 
 
+def save_models(widget, active: str, profiles: list[ModelProfile] | None = None) -> bool:
+    """Store the model profiles. When that fails, say so instead of claiming it worked."""
+    from agent import models
+
+    if models.save_store(active=active, profiles=profiles):
+        return True
+    widget.notify(f"{models.models_store_path()} could not be written: nothing was saved.", severity="error")
+    return False
+
+
 class ProofDiffScreen(ModalScreen[None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Interactive, navigable diff of the last proof file written for a problem.
 
     j/k scroll, space page, 0/G jump to top/bottom, q/escape close.
     """
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("q", "dismiss(None)", "Close"),
@@ -256,13 +400,13 @@ class ProofDiffScreen(ModalScreen[None]):
         self._diff = diff
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            f"[bold]proof diff — {self._problem_id}[/bold] "
-            f"[dim](j/k scroll · space page · 0/G ends · q close)[/dim]",
-            id="diff-title",
+        yield dialog(
+            "diff-box", f"proof diff — {self._problem_id}",
+            VerticalScroll(Static(Text.from_markup(self._diff_markup(self._diff))),
+                           id="diff-body", classes="dialog-body"),
+            hint="j k scroll · space next page · 0 G top, bottom · q close",
+            size="-full",
         )
-        with VerticalScroll(id="diff-body"):
-            yield Static(self._diff_markup(self._diff))
 
     @staticmethod
     def _diff_markup(diff: str) -> str:
@@ -301,16 +445,18 @@ class ProofDiffScreen(ModalScreen[None]):
 
 
 class MessageScreen(ModalScreen[None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Output modal for slash commands (tau's CommandOutputScreen analogue).
 
     Its content is the copy target regardless of the global auto-copy setting
     — same rule tau applies to the session modal.
     """
 
+    CSS_PATH: ClassVar[str] = "screens.tcss"
+
     auto_copy_selection: bool = True
 
     BINDINGS: ClassVar[list[Binding]] = [
+        Binding("c", "copy", "Copy"),
         Binding("q", "dismiss(None)", "Close"),
         Binding("escape", "dismiss(None)", "Close"),
     ]
@@ -321,47 +467,61 @@ class MessageScreen(ModalScreen[None]):
         self._body = body
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="command-output"):
-            yield Static(f"[bold]{self._title}[/bold]")
-            yield Static(self._body, id="command-output-body")
-            with Horizontal(id="command-output-buttons"):
-                yield Button("Copy", id="copy")
-                yield Button("Close", id="close")
+        yield dialog(
+            "command-output", self._title,
+            VerticalScroll(Static(self._body, id="command-output-body", markup=False),
+                           id="command-output-scroll", classes="dialog-body"),
+            hint="up down scroll · c copy · q close",
+            buttons=(Button("Copy", id="copy"), Button("Close", id="close")),
+        )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "copy":
-            self.app.copy_to_clipboard(self._body)
-            self.notify("Copied.")
+            self.action_copy()
         else:
             self.dismiss(None)
 
+    def action_copy(self) -> None:
+        self.app.copy_to_clipboard(self._body)
+        self.notify("Copied.")
+
 
 class ProveScreen(ModalScreen[str | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Free-form theorem input."""
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("ctrl+enter", "submit", "Prove", priority=True),
+        Binding(SUBMIT_KEYS, "submit", "Prove", priority=True),
     ]
 
-    PLACEHOLDER = "theorem sq_nonneg (x : ℤ) : 0 ≤ x ^ 2 := by sorry"
+    # Not the name of a Mathlib lemma: Lean refuses to declare one of those again.
+    PLACEHOLDER = "theorem my_square_nonneg (x : ℤ) : 0 ≤ x ^ 2 := by sorry"
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self.text = text  # also what was typed when the dialog is cancelled
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="prove-box"):
-            yield Static("[bold]prove a custom theorem[/bold] "
-                         "[dim](statement with := by, may end in sorry)[/dim]")
-            yield TextArea("", placeholder=self.PLACEHOLDER,
-                           id="prove-input", soft_wrap=True)
-            with Horizontal(id="prove-buttons"):
-                yield Button("Prove", variant="primary", id="ok")
-                yield Button("Cancel", id="cancel")
+        yield dialog(
+            "prove-box", "prove your own theorem",
+            TextArea(self.text, placeholder=self.PLACEHOLDER, id="prove-input",
+                     classes="dialog-body", soft_wrap=True),
+            detail="A Lean statement with := by. The proof can be sorry.",
+            hint="ctrl+s prove · tab buttons · esc cancel",
+            buttons=(Button("Prove", variant="primary", id="ok"), Button("Cancel", id="cancel")),
+            size="-tall",
+        )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "ok":
             self.action_submit()
         else:
             self.dismiss(None)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        self.text = event.text_area.text
 
     def action_submit(self) -> None:
         code = self.query_one("#prove-input", TextArea).text.strip()
@@ -375,17 +535,20 @@ class ProveScreen(ModalScreen[str | None]):
 
 
 class WorkersScreen(ModalScreen[int | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Prompt for the number of parallel workers."""
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
     ]
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="workers-box"):
-            yield Static(f"parallel workers [dim](1–{_tui.MAX_WORKERS})[/dim]")
-            yield Input(value=str(self.app.n_workers), type="integer", id="workers-input")
+        yield dialog(
+            "workers-box", "parallel workers",
+            Input(value=str(self.app.n_workers), type="integer", id="workers-input"),
+            hint=f"1 to {_tui.MAX_WORKERS} · enter set · esc cancel", size="-small",
+        )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         try:
@@ -400,14 +563,16 @@ class WorkersScreen(ModalScreen[int | None]):
 
 
 class ReplayScreen(ModalScreen[None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Replay a recorded JSONL session.
 
     Like tau's session modal, this screen always allows copying selections —
     the session text is the copy target regardless of the global setting.
     """
 
+    CSS_PATH: ClassVar[str] = "screens.tcss"
+
     auto_copy_selection: bool = True
+    AUTO_FOCUS = "#rlog"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("q", "dismiss(None)", "Close"),
@@ -421,19 +586,24 @@ class ReplayScreen(ModalScreen[None]):
         self.recs: list[dict] = []
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="replay-title")
-        with Horizontal(id="main"):
-            yield SelectableRichLog(id="rlog", wrap=False)
+        self.recs = sess.read_session(self.path)
+        statement = next((str(r.get("statement") or "") for r in self.recs
+                          if r.get("event") == "start"), "")
+        with dialog(
+            "replay-box", f"replay — {self.path.stem}",
+            detail=_shorten(statement, 200),
+            hint=f"{len(self.recs)} events · j raw records · tab next pane · q close",
+            buttons=(Button("Copy log", id="copy"), Button("Close", id="close")),
+            size="-full",
+        ), Horizontal(id="replay-main", classes="dialog-body"):
+            yield SelectableRichLog(id="rlog", markup=True, auto_scroll=False)
             with Vertical(id="replay-side"), TabbedContent(initial="tab-rproof"):
                 with TabPane("Goals", id="tab-rgoals"):
-                    yield SelectableRichLog(id="rgoals", wrap=False)
+                    yield SelectableRichLog(id="rgoals", markup=True)
                 with TabPane("Errors", id="tab-rerrors"):
-                    yield SelectableRichLog(id="rerrors", wrap=False)
+                    yield SelectableRichLog(id="rerrors", markup=True)
                 with TabPane("Proof", id="tab-rproof"):
-                    yield SelectableRichLog(id="rproof", wrap=False)
-        with Horizontal(id="replay-buttons"):
-            yield Button("Copy log", id="copy")
-            yield Button("Close", id="close")
+                    yield SelectableRichLog(id="rproof", markup=True)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "copy":
@@ -447,13 +617,8 @@ class ReplayScreen(ModalScreen[None]):
             self.dismiss(None)
 
     def on_mount(self) -> None:
-        self.recs = sess.read_session(self.path)
         start = next((r for r in self.recs if r.get("event") == "start"), {})
         pid = start.get("problem_id") or self.path.stem
-        self.query_one("#replay-title", Static).update(
-            f"replay: {self.path.stem}  ·  {str(start.get('statement', ''))[:80]}  "
-            f"[dim]({len(self.recs)} events, j=raw)[/dim]"
-        )
         for rec in self.recs:
             render_event(rec, pid,
                          self.query_one("#rlog", RichLog),
@@ -464,13 +629,15 @@ class ReplayScreen(ModalScreen[None]):
 
     def action_raw(self) -> None:
         log = self.query_one("#rlog", RichLog)
+        end = len(log.lines)
         log.write(Text("── raw records ──", style="bold"))
         for rec in self.recs:
-            log.write(json.dumps(rec, ensure_ascii=False, default=str))
+            log.write(Text(json.dumps(rec, ensure_ascii=False, default=str)))
+        log.scroll_to(y=end, animate=False)
 
 
 def build_session_label(sp: Path, rec, recs: list[dict]) -> str:
-    """Build the one-line SessionsScreen label for a recorded session."""
+    """The two lines the session list shows: what it proved, then its details."""
     start = next((r for r in recs if r.get("event") == "start"), {})
     result = next((r for r in recs if r.get("event") == "result"), {})
     mark = "✓" if result.get("proved") else ("◼" if result.get("stopped") else "✘")
@@ -480,19 +647,17 @@ def build_session_label(sp: Path, rec, recs: list[dict]) -> str:
     stats = calculate_session_stats(recs)
     title = rec.title if rec is not None and rec.title else ""
     try:
-        when = datetime.fromtimestamp(sp.stat().st_mtime).strftime("%m-%d %H:%M")  # noqa: DTZ006 — local-time session display is intentional
+        when = datetime.fromtimestamp(sp.stat().st_mtime).strftime("%m-%d %H:%M")
     except OSError:
         when = ""
-    label = (f"{mark} {sp.stem:<42} {pid!s:<26} steps={steps} {secs}s"
-             f" {stats.total_tokens}t  [{when}]")
-    if title:
-        label += f"  {title[:40]}"
-    return label
+    return (f"{mark} {pid}{f'  {title[:40]}' if title else ''}\n"
+            f"  [{when}]  steps={steps}  {secs}s  {stats.total_tokens} tokens  {sp.stem}")
 
 
 class SessionRenameScreen(ModalScreen[str | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Prompt for a new session title (rename-inline for SessionsScreen)."""
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
@@ -504,9 +669,9 @@ class SessionRenameScreen(ModalScreen[str | None]):
         self._title = title
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="rename-box"):
-            yield Static(f"rename session [cyan]{self._session_id}[/cyan]")
-            yield Input(value=self._title, id="rename-input")
+        yield dialog("rename-box", "rename session",
+                     Input(value=self._title, id="rename-input", placeholder="new title"),
+                     detail=self._session_id, hint="enter save · esc cancel", size="-small")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value.strip())
@@ -516,9 +681,10 @@ class SessionRenameScreen(ModalScreen[str | None]):
 
 
 class SessionsScreen(ModalScreen[Path | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Browse ~/.prover/sessions — replay (Enter), rename (r), delete (d),
     or make the highlighted session the active/current one (s)."""
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("enter", "open_selected", "Replay", show=False),
@@ -540,16 +706,18 @@ class SessionsScreen(ModalScreen[Path | None]):
         self._search: str = ""
 
     def compose(self) -> ComposeResult:
-        yield Input(placeholder="filter sessions…", id="sess-search")
-        yield Static("", id="sess-count")
-        yield OptionList(id="sess-list")
-        yield Static("Enter replay · r rename · d delete · ctrl+a delete all · "
-                     "s switch active · q close",
-                     classes="hint")
+        search = Input(placeholder="part of a session id", id="sess-search")
+        search.border_title = "filter"
+        yield dialog(
+            "sess-box", "sessions", search,
+            Static("", id="sess-count"),
+            OptionList(id="sess-list", classes="dialog-body"),
+            hint="enter replay · s make active · r rename · d delete · "
+                 "ctrl+a delete all · q close",
+            size="-tall",
+        )
 
     def on_mount(self) -> None:
-        self._total_sessions = len(sess.list_sessions())
-        self._all_paths = {sp.stem: sp for sp in sess.list_sessions()[: self.MAX_ROWS]}
         self._reload()
         # Keep focus on the list (primary interaction) so r/d/s/enter fire the
         # screen bindings; the search box is reached by tab/click.
@@ -562,15 +730,16 @@ class SessionsScreen(ModalScreen[Path | None]):
 
     def _reload(self) -> None:
         opt_list = self.query_one(OptionList)
+        marked = opt_list.highlighted
         opt_list.clear_options()
         self._paths = {}
         self._ids = []
-        # Drop sessions deleted while the modal was open.
-        self._all_paths = {sid: sp for sid, sp in self._all_paths.items() if sp.exists()}
+        recorded = sess.list_sessions()
+        self._all_paths = {sp.stem: sp for sp in recorded[: self.MAX_ROWS]}
         ids = list(self._all_paths)
         if self._search:
             ids = [sid for sid in ids if self._search in sid.lower()]
-        total = getattr(self, "_total_sessions", len(self._all_paths))
+        total = len(recorded)
         shown = len(ids)
         self.query_one("#sess-count", Static).update(
             f"[dim]{shown} of {total} sessions"
@@ -578,16 +747,22 @@ class SessionsScreen(ModalScreen[Path | None]):
             + "[/dim]"
         )
         if not ids:
-            opt_list.add_option(Option(f"(no sessions in {sess.sessions_dir()})", id=None))
+            opt_list.add_option(Option(Text(
+                "no session matches the filter" if self._search and self._all_paths
+                else f"no sessions in {sess.sessions_dir()}", style="dim"), id=None))
             return
         records = {r.id: r for r in SessionManager().list_sessions()}
         for sid in ids:
             sp = self._all_paths[sid]
             rec = records.get(sid)
             recs = sess.read_session(sp)
-            opt_list.add_option(Option(build_session_label(sp, rec, recs), id=sid))
+            mark, details = build_session_label(sp, rec, recs).split("\n", 1)
+            style = {"✓": "green", "✘": "red"}.get(mark[0], "yellow")
+            opt_list.add_option(Option(Text.assemble(
+                (mark[0], f"bold {style}"), mark[1:], "\n", (details, "dim")), id=sid))
             self._paths[sid] = sp
             self._ids.append(sid)
+        mark_row(opt_list, marked)
 
     def _highlighted_id(self) -> str | None:
         idx = self.query_one(OptionList).highlighted
@@ -649,17 +824,18 @@ class SessionsScreen(ModalScreen[Path | None]):
             self.notify("No sessions to delete.", severity="information")
             return
         self.app.push_screen(
-            ConfirmScreen(f"Delete all {count} sessions?",
-                          "This permanently removes every recorded session."),
+            ConfirmScreen(f"Delete {count} sessions?",
+                          "This permanently removes every recorded session."
+                          if count < self.MAX_ROWS else
+                          f"This permanently removes the {count} newest sessions, "
+                          "also those the filter hides."),
             lambda ok: self._do_delete_all() if ok else None,
         )
 
     def _do_delete_all(self) -> None:
-        for sid in list(self._all_paths):
-            SessionManager().delete(sid)
-        self._all_paths = {}
-        self._reload()
-        self.notify("All sessions deleted.")
+        deleted = sum(SessionManager().delete(sid) for sid in self._all_paths)
+        self._reload()  # older sessions move up when there were more than MAX_ROWS
+        self.notify(f"Deleted {deleted} sessions.")
 
     def action_switch_selected(self) -> None:
         sid = self._highlighted_id()
@@ -674,19 +850,25 @@ class SessionsScreen(ModalScreen[Path | None]):
 
 
 class TrustScreen(ModalScreen[str | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """First-run project-input trust decision (tau's trust modal, trimmed).
 
     Protected inputs are listed by category/count only — the modal never
     displays their contents.
     """
 
+    CSS_PATH: ClassVar[str] = "screens.tcss"
+
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
     ]
 
-    CHOICES = ("trust-exact", "trust-parent", "trust-run",
-               "decline-exact", "decline-run")
+    CHOICES: ClassVar[dict[str, str]] = {
+        "trust-exact": "Trust this folder",
+        "trust-parent": "Trust its parent folder and everything in it",
+        "trust-run": "Trust it this time only",
+        "decline-exact": "Never load its files",
+        "decline-run": "Do not load them this time",
+    }
 
     def __init__(self, request: object) -> None:
         super().__init__()
@@ -697,27 +879,20 @@ class TrustScreen(ModalScreen[str | None]):
 
         request = self._request
         assert isinstance(request, ProjectTrustRequest)
-        counts = ", ".join(
-            f"[dim]{category}[/dim] {request.resources.counts[category]}"
-            for category in request.resources.categories
+        counts = ", ".join(f"{category} ({request.resources.counts[category]})"
+                           for category in request.resources.categories)
+        entry = request.inherited_entry
+        about = [f"It provides: {counts}",
+                 "Trust decides what the prover loads. It is not a sandbox."]
+        if entry is not None:
+            about.insert(1, f"Now {entry.decision} through {entry.path.value}")
+        yield dialog(
+            "trust-box", "Trust the files of this project?",
+            Static("\n".join(about) + "\n", markup=False),
+            OptionList(*[Option(text, id=choice) for choice, text in self.CHOICES.items()],
+                       id="trust-list"),
+            detail=str(request.cwd.value), hint="up down choose · enter decide · esc cancel",
         )
-        inherited = (
-            f"\ninherits [cyan]{request.inherited_entry.decision}[/cyan] "
-            f"from {request.inherited_entry.path.value}"
-            if request.inherited_entry is not None
-            else ""
-        )
-        with Vertical(id="trust-box"):
-            yield Static(
-                "[bold]Trust project inputs?[/bold]\n"
-                f"{request.cwd.value}{inherited}\n"
-                f"protected: {counts}\n"
-                "[dim]project trust is an input-loading guard, not a sandbox[/dim]\n"
-            )
-            yield OptionList(*[Option(c, id=c) for c in self.CHOICES],
-                             id="trust-list")
-            yield Static("↑/↓ select · Enter decide · esc cancel",
-                         classes="hint")
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option.id:
@@ -730,8 +905,9 @@ class TrustScreen(ModalScreen[str | None]):
 
 
 class PromptsScreen(ModalScreen[str | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Pick a markdown prompt template (tau's /prompts picker)."""
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("a", "add_template", "Add", show=False),
@@ -746,8 +922,11 @@ class PromptsScreen(ModalScreen[str | None]):
         self._search = ""
 
     def compose(self) -> ComposeResult:
-        yield Input(placeholder="filter templates…", id="prompts-search")
-        yield OptionList(id="prompts-list")
+        search = Input(placeholder="name or description", id="prompts-search")
+        search.border_title = "filter"
+        yield dialog("prompts-box", "prompt templates", search,
+                     OptionList(id="prompts-list", classes="dialog-body"),
+                     hint="enter use · a add · e edit · d delete · esc close", size="-tall")
 
     def on_mount(self) -> None:
         self._reload()
@@ -780,6 +959,16 @@ class PromptsScreen(ModalScreen[str | None]):
     def _on_edited(self, edited) -> None:
         if edited is None:
             return
+        from agent.prompt_templates import _load_prompt_template
+
+        try:
+            refreshed = _load_prompt_template(edited.path)
+            self._templates = [
+                refreshed if t.name == edited.name else t
+                for t in self._templates
+            ]
+        except OSError:
+            pass
         self.notify(f"Saved template {edited.name}")
         self._reload()
 
@@ -799,7 +988,10 @@ class PromptsScreen(ModalScreen[str | None]):
         if result is None:
             return
         name, content = result
-        from agent.prompt_templates import is_prompt_template_candidate
+        from agent.prompt_templates import (
+            _load_prompt_template,
+            is_prompt_template_candidate,
+        )
 
         if not is_prompt_template_candidate(Path(f"{name}.md")):
             self.notify(f"Invalid or reserved template name: {name}", severity="warning")
@@ -811,9 +1003,14 @@ class PromptsScreen(ModalScreen[str | None]):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+            created = _load_prompt_template(path)
         except OSError as exc:
             self.notify(f"Create failed: {exc}", severity="error")
             return
+        self._templates = sorted(
+            [*[t for t in self._templates if t.name != created.name], created],
+            key=lambda t: t.name,
+        )
         self.notify(f"Created template {name}")
         self._reload()
 
@@ -836,14 +1033,16 @@ class PromptsScreen(ModalScreen[str | None]):
         except OSError as exc:
             self.notify(f"Delete failed: {exc}", severity="error")
             return
+        self._templates = [t for t in self._templates if t.name != name]
         self.notify(f"Deleted template {name}")
         self._reload()
 
     def _reload(self) -> None:
         opt_list = self.query_one(OptionList)
+        marked = opt_list.highlighted
         opt_list.clear_options()
         if not self._templates:
-            opt_list.add_option(Option("(no prompt templates found)", id=None))
+            opt_list.add_option(Option("no templates yet — press a to add one", id=None))
             return
         templates = self._templates
         if self._search:
@@ -853,13 +1052,14 @@ class PromptsScreen(ModalScreen[str | None]):
                 or (t.description and self._search in t.description.lower())
             ]
         if not templates:
-            opt_list.add_option(Option("(no matching templates)", id=None))
+            opt_list.add_option(Option("no template matches the filter", id=None))
             return
         for template in templates:
-            label = template.name
+            label = Text(template.name)
             if template.description:
-                label += f"  [dim]— {template.description[:50]}[/dim]"
+                label.append(f"  {template.description}", style="dim")
             opt_list.add_option(Option(label, id=template.name))
+        mark_row(opt_list, marked)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option.id)
@@ -872,7 +1072,7 @@ class PromptEditScreen(ModalScreen[object | None]):
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("ctrl+enter", "save", "Save", priority=True),
+        Binding(SUBMIT_KEYS, "save", "Save", priority=True),
     ]
 
     def __init__(self, template) -> None:
@@ -880,15 +1080,14 @@ class PromptEditScreen(ModalScreen[object | None]):
         self._template = template
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="prompt-edit-box"):
-            yield Static(f"[bold]edit template — {self._template.name}[/bold] "
-                         f"[dim]({self._template.path})[/dim]")
-            yield TextArea(self._template.content, id="prompt-edit-input",
-                           soft_wrap=True)
-            with Horizontal(id="prompt-edit-buttons"):
-                yield Button("Save", variant="primary", id="ok")
-                yield Button("Cancel", id="cancel")
-        yield Static("ctrl+enter save · esc cancel", classes="hint")
+        yield dialog(
+            "prompt-edit-box", f"edit template — {self._template.name}",
+            TextArea(self._template.content, id="prompt-edit-input",
+                     classes="dialog-body", soft_wrap=True),
+            detail=str(self._template.path), hint="ctrl+s save · tab buttons · esc cancel",
+            buttons=(Button("Save", variant="primary", id="ok"), Button("Cancel", id="cancel")),
+            size="-tall",
+        )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "ok":
@@ -916,7 +1115,7 @@ class PromptNewScreen(ModalScreen[tuple[str, str] | None]):
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("ctrl+enter", "submit", "Create", priority=True),
+        Binding(SUBMIT_KEYS, "submit", "Create", priority=True),
     ]
 
     def __init__(self, prompts_dir: Path) -> None:
@@ -924,16 +1123,15 @@ class PromptNewScreen(ModalScreen[tuple[str, str] | None]):
         self._prompts_dir = prompts_dir
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="prompt-new-box"):
-            yield Static(f"[bold]new prompt template[/bold] "
-                         f"[dim]({self._prompts_dir})[/dim]")
-            yield Input(placeholder="template name (e.g. brief)", id="new-name")
-            yield TextArea("description: \n\nProve {{ arguments }} tersely.",
-                           id="new-content", soft_wrap=True)
-            with Horizontal(id="prompt-new-buttons"):
-                yield Button("Create", variant="primary", id="ok")
-                yield Button("Cancel", id="cancel")
-        yield Static("ctrl+enter create · esc cancel", classes="hint")
+        yield dialog(
+            "prompt-new-box", "new prompt template",
+            field("name", Input(placeholder="for example brief", id="new-name")),
+            TextArea("description: \n\nProve {{ arguments }} tersely.",
+                     id="new-content", classes="dialog-body", soft_wrap=True),
+            detail=str(self._prompts_dir), hint="ctrl+s create · tab next field · esc cancel",
+            buttons=(Button("Create", variant="primary", id="ok"), Button("Cancel", id="cancel")),
+            size="-tall",
+        )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "ok":
@@ -954,7 +1152,6 @@ class PromptNewScreen(ModalScreen[tuple[str, str] | None]):
 
 
 class ModelsScreen(ModalScreen[None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Browse/select/add/edit/delete model profiles (agent/models.py store).
 
     Enter selects the highlighted profile as the active model; `a` adds a new
@@ -962,6 +1159,8 @@ class ModelsScreen(ModalScreen[None]):
     to ~/.prover/models.json and take effect immediately (llm.client() and
     llm.model() read the store live).
     """
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("enter", "select_profile", "Select", show=False),
@@ -979,12 +1178,12 @@ class ModelsScreen(ModalScreen[None]):
         self._search = ""
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="models-box"):
-            yield Static("", id="models-title")
-            yield Input(placeholder="filter profiles…", id="models-search")
-            yield OptionList(id="models-list")
-            yield Static("Enter select · a add · e edit · d delete · q close",
-                         classes="hint")
+        search = Input(placeholder="part of a model name", id="models-search")
+        search.border_title = "filter"
+        yield dialog("models-box", "model profiles",
+                     Static("", id="models-title"), search,
+                     OptionList(id="models-list", classes="dialog-body"),
+                     hint="enter use · a add · e edit · d delete · q close", size="-tall")
 
     def on_mount(self) -> None:
         self._reload()
@@ -1001,28 +1200,32 @@ class ModelsScreen(ModalScreen[None]):
 
         self._profiles = models_mod.load_profiles()
         self._active = models_mod.resolved_model_name()
-        title = (f"[bold]model profiles[/bold] — active: "
-                 f"[cyan]{self._active or '(none)'}[/cyan]")
-        self.query_one("#models-title", Static).update(title)
+        self.query_one("#models-title", Static).update(
+            Text.assemble("active: ", (self._active or "none", "cyan")))
         opt_list = self.query_one(OptionList)
+        marked = opt_list.highlighted
         opt_list.clear_options()
         if not self._profiles:
-            opt_list.add_option(Option("(no model profiles — press a to add one)", id=None))
+            opt_list.add_option(Option("no profiles yet — press a to add one", id=None))
             return
         profiles = self._profiles
         if self._search:
             profiles = [p for p in profiles if self._search in p.name.lower()]
         if not profiles:
-            opt_list.add_option(Option("(no matching profiles)", id=None))
+            opt_list.add_option(Option("no profile matches the filter", id=None))
             return
         for profile in profiles:
-            mark = "▶" if profile.name == self._active else " "
-            endpoint = profile.base_url or "(env endpoint)"
-            label = f"  [dim]— {profile.display}[/dim]" if profile.display != profile.name else ""
-            opt_list.add_option(Option(
-                f"{mark} {profile.name}{label}  [dim]{endpoint}[/dim]",
-                id=profile.name,
-            ))
+            active = profile.name == self._active
+            label = profile.display if profile.display != profile.name else ""
+            opt_list.add_option(Option(Text.assemble(
+                ("▸ " if active else "  ", "bold cyan"),
+                (profile.name, "bold cyan" if active else ""),
+                f"  {label}" if label else "",
+                (f"  {profile.base_url or 'endpoint from the environment'}", "dim"),
+            ), id=profile.name))
+        if marked is None:
+            marked = next((i for i, p in enumerate(profiles) if p.name == self._active), 0)
+        mark_row(opt_list, marked)
 
     def _highlighted(self) -> int | None:
         # None (nothing highlighted) must stay None — mapping it to 0 made
@@ -1045,9 +1248,8 @@ class ModelsScreen(ModalScreen[None]):
         profile = self._current()
         if profile is None:
             return
-        from agent import models as models_mod
-
-        models_mod.save_store(active=profile.name, profiles=self._profiles)
+        if not save_models(self, active=profile.name, profiles=self._profiles):
+            return
         self.notify(f"Active model: {profile.name}")
         if hasattr(self.app, "_refresh_model_cache"):
             self.app._refresh_model_cache()
@@ -1065,16 +1267,14 @@ class ModelsScreen(ModalScreen[None]):
     def _on_form_result(self, profile: ModelProfile | None) -> None:
         if profile is None:
             return
-        from agent import models as models_mod
-
         idx = next((i for i, p in enumerate(self._profiles)
                     if p.name == profile.name), -1)
         if idx >= 0:
             self._profiles[idx] = profile
         else:
             self._profiles.append(profile)
-        models_mod.save_store(active=self._active, profiles=self._profiles)
-        self.notify(f"Saved profile: {profile.name}")
+        if save_models(self, active=self._active, profiles=self._profiles):
+            self.notify(f"Saved profile: {profile.name}")
         self._reload()
 
     def action_delete_profile(self) -> None:
@@ -1089,32 +1289,31 @@ class ModelsScreen(ModalScreen[None]):
         )
 
     def _do_delete_profile(self, name: str) -> None:
-        from agent import models as models_mod
-
         self._profiles = [p for p in self._profiles if p.name != name]
         active = self._active if self._active != name else ""
-        models_mod.save_store(active=active, profiles=self._profiles)
-        self.notify(f"Deleted profile: {name}")
+        if save_models(self, active=active, profiles=self._profiles):
+            self.notify(f"Deleted profile: {name}")
         self._reload()
 
 
 class ModelFormScreen(ModalScreen[ModelProfile | None]):
-    CSS_PATH: ClassVar[str] = "screens.tcss"
     """Add/edit a model profile (name + optional endpoint/overrides)."""
+
+    CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("ctrl+enter", "submit", "Save", priority=True),
+        Binding(SUBMIT_KEYS, "submit", "Save", priority=True),
     ]
 
     FIELDS = (
-        ("f-name", "model name (the id sent to the endpoint)", False),
-        ("f-label", "display label (optional)", False),
-        ("f-base", "base URL (empty = env OPENAI_BASE_URL)", False),
-        ("f-key", "API key (empty = env OPENAI_API_KEY)", True),
-        ("f-ctx", "context window in tokens (optional)", False),
-        ("f-in", "prompt cost per 1M tokens, USD (optional)", False),
-        ("f-out", "completion cost per 1M tokens, USD (optional)", False),
+        ("f-name", "model name", "the id sent to the endpoint"),
+        ("f-label", "display name", "optional"),
+        ("f-base", "base URL", "empty: OPENAI_BASE_URL"),
+        ("f-key", "API key", "empty: OPENAI_API_KEY"),
+        ("f-ctx", "context window", "tokens, optional"),
+        ("f-in", "price per 1M input", "USD, optional"),
+        ("f-out", "price per 1M output", "USD, optional"),
     )
 
     def __init__(self, profile: ModelProfile | None = None) -> None:
@@ -1122,20 +1321,14 @@ class ModelFormScreen(ModalScreen[ModelProfile | None]):
         self._profile = profile
 
     def compose(self) -> ComposeResult:
-        title = "edit model profile" if self._profile else "add model profile"
-        yield Static(f"[bold]{title}[/bold]")
-        with Vertical(id="model-form"):
-            for fid, placeholder, password in self.FIELDS:
-                yield Input(
-                    placeholder=placeholder,
-                    password=password,
-                    id=fid,
-                    value="",
-                )
-            with Horizontal(id="model-form-buttons"):
-                yield Button("Save", variant="primary", id="ok")
-                yield Button("Cancel", id="cancel")
-        yield Static("ctrl+enter save · esc cancel", classes="hint")
+        yield dialog(
+            "model-form", "edit model profile" if self._profile else "add model profile",
+            VerticalScroll(*(field(label, Input(placeholder=note, password=fid == "f-key", id=fid))
+                             for fid, label, note in self.FIELDS),
+                           classes="dialog-body", can_focus=False),
+            hint="ctrl+s save · tab next field · esc cancel",
+            buttons=(Button("Save", variant="primary", id="ok"), Button("Cancel", id="cancel")),
+        )
 
     def on_mount(self) -> None:
         profile = self._profile
@@ -1199,7 +1392,7 @@ class SettingsScreen(ModalScreen[TuiSettings | None]):
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "dismiss(None)", "Close"),
-        Binding("ctrl+enter", "save", "Save", priority=True),
+        Binding(SUBMIT_KEYS, "save", "Save", priority=True),
     ]
 
     def __init__(self, settings: TuiSettings) -> None:
@@ -1208,38 +1401,37 @@ class SettingsScreen(ModalScreen[TuiSettings | None]):
 
     def compose(self) -> ComposeResult:
         from agent.themes import available_tui_theme_names
+        from agent.thinking import THINKING_LEVELS
 
-        themes = available_tui_theme_names()
-        with Vertical(id="settings-box"):
-            yield Static("[bold]TUI settings[/bold]", id="settings-title")
-            yield Static("theme", classes="setting-label")
-            yield Select([(t, t) for t in themes],
-                         value=self._settings.theme, id="s-theme")
-            yield Static("desktop notification (PROVER_NOTIFICATION wins)",
-                         classes="setting-label")
-            yield Select([("auto", "auto"), ("bell", "bell"), ("off", "off")],
-                         value=self._settings.notification, id="s-notification")
-            yield Static("thinking level (empty = resolve from env)",
-                         classes="setting-label")
-            yield Input(value=self._settings.thinking_level,
-                        placeholder="off | minimal | low | medium | high | xhigh",
-                        id="s-thinking")
-            yield Static("auto-copy selection", classes="setting-label")
-            yield Checkbox("copy selected text to clipboard",
-                           self._settings.auto_copy_selection, id="s-copy")
-            yield Static("window title updates", classes="setting-label")
-            yield Checkbox("update the terminal tab title",
-                           self._settings.window_title_updates, id="s-title")
-            yield Static("terminal bell", classes="setting-label")
-            yield Checkbox("ring the bell when a run finishes",
-                           self._settings.terminal_bell, id="s-bell")
-            yield Static("large-paste threshold (chars)", classes="setting-label")
-            yield Input(value=str(self._settings.large_paste_threshold),
-                        type="integer", id="s-threshold")
-            with Horizontal(id="settings-buttons"):
-                yield Button("Save", variant="primary", id="ok")
-                yield Button("Cancel", id="cancel")
-        yield Static("ctrl+enter save · esc cancel", classes="hint")
+        def choice(options: Sequence[tuple[str, str]], value: str, wid: str) -> Select:
+            known = [option for _, option in options]
+            return Select(options, value=value if value in known else known[0],
+                          allow_blank=False, compact=True, id=wid)
+
+        now = self._settings
+        yield dialog(
+            "settings-box", "settings",
+            VerticalScroll(
+                field("theme", choice([(t, t) for t in available_tui_theme_names()],
+                                      now.theme, "s-theme")),
+                field("notification", choice([(m, m) for m in ("auto", "bell", "off")],
+                                             now.notification, "s-notification")),
+                field("thinking level", choice(
+                    [("from PROVER_THINKING", ""), *((level, level) for level in THINKING_LEVELS)],
+                    now.thinking_level, "s-thinking")),
+                field("warn on pastes over", Input(value=str(now.large_paste_threshold),
+                                                   type="integer", id="s-threshold")),
+                Checkbox("copy text as soon as it is selected",
+                         now.auto_copy_selection, compact=True, id="s-copy"),
+                Checkbox("show the run state in the title of the terminal tab",
+                         now.window_title_updates, compact=True, id="s-title"),
+                Checkbox("ring the terminal bell when a run finishes",
+                         now.terminal_bell, compact=True, id="s-bell"),
+                id="settings-scroll", classes="dialog-body", can_focus=False,
+            ),
+            hint="ctrl+s save · tab next setting · esc cancel",
+            buttons=(Button("Save", variant="primary", id="ok"), Button("Cancel", id="cancel")),
+        )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "ok":
@@ -1248,25 +1440,16 @@ class SettingsScreen(ModalScreen[TuiSettings | None]):
             self.dismiss(None)
 
     def action_save(self) -> None:
-        from agent.thinking import normalize_thinking_level
-
         try:
             threshold = int(self.query_one("#s-threshold", Input).value or "2000")
         except ValueError:
-            self.notify("Large-paste threshold must be a number.", severity="warning")
+            self.notify("The paste limit must be a number.", severity="warning")
             return
-        thinking = self.query_one("#s-thinking", Input).value.strip()
-        if thinking:
-            try:
-                thinking = normalize_thinking_level(thinking)
-            except ValueError as exc:
-                self.notify(str(exc), severity="warning")
-                return
         self.dismiss(TuiSettings(
             auto_copy_selection=self.query_one("#s-copy", Checkbox).value,
             theme=str(self.query_one("#s-theme", Select).value),
             notification=str(self.query_one("#s-notification", Select).value),
-            thinking_level=thinking,
+            thinking_level=str(self.query_one("#s-thinking", Select).value),
             problem_pane_width=self._settings.problem_pane_width,
             large_paste_threshold=max(200, threshold),
             terminal_bell=self.query_one("#s-bell", Checkbox).value,
@@ -1278,11 +1461,14 @@ class SettingsScreen(ModalScreen[TuiSettings | None]):
 
 
 class ConfirmScreen(ModalScreen[bool]):
-    """Yes/No confirmation for destructive actions (delete, quit-while-running).
+    """Yes/No confirmation for actions that destroy or cost something (delete,
+    quit-while-running, run all).
 
-    Dismisses True on Yes, False on No/esc — callers gate the destructive
-    side effect on the boolean.
+    Dismisses True on Yes, False on No/esc — callers gate the side effect on
+    the boolean.
     """
+
+    AUTO_FOCUS = "#no"  # a stray enter must not delete anything
 
     CSS_PATH: ClassVar[str] = "screens.tcss"
 
@@ -1298,14 +1484,11 @@ class ConfirmScreen(ModalScreen[bool]):
         self._body = body
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="confirm-box"):
-            yield Static(f"[bold]{self._title}[/bold]")
-            if self._body:
-                yield Static(self._body, id="confirm-body")
-            with Horizontal(id="confirm-buttons"):
-                yield Button("Yes", variant="error", id="yes")
-                yield Button("No", id="no")
-        yield Static("y yes · n no · esc cancel", classes="hint")
+        body = [Static(self._body, id="confirm-body", markup=False)] if self._body else []
+        yield dialog("confirm-box", self._title, *body,
+                     hint="y yes · n no · esc cancel",
+                     buttons=(Button("Yes", variant="error", id="yes"), Button("No", id="no")),
+                     size="-small")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "yes":

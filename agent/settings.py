@@ -10,7 +10,8 @@ knob is read from ``~/.prover/settings.json`` with a single precedence rule
 Precedence (highest wins):
 
 1. Environment variable (``PROVER_<KEY>``), when set
-2. ``<workspace>/.prover/settings.json`` (project settings) — optional
+2. ``<workspace>/.prover/settings.json`` (project settings) — optional, and
+   ignored in a project the user declined to trust
 3. ``~/.prover/settings.json`` (user/global settings)
 4. Built-in default for the key
 
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,7 @@ DEFAULTS: dict[str, tuple[Any, str, str]] = {
     "max_steps": (20, "int", "default max repair steps for a proof"),
     "context_window": (0, "int", "0 = auto; token budget for history compaction"),
     "workers": (1, "int", "default parallel proof workers"),
+    "max_tokens": (4096, "int", "output cap per model reply"),
     "theme": ("prover-dark", "str", "TUI theme name"),
     "thinking": ("off", "str", "default thinking level"),
     "permission_mode": ("ask", "str", "ask|auto|yolo baseline for tool approval"),
@@ -88,8 +92,8 @@ def _load_layers(path: Path | None = None) -> dict[str, dict[str, Any]]:
         if p is None or not p.exists():
             continue
         try:
-            data = json.loads(p.read_text())
-        except (json.JSONDecodeError, OSError):
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError, OSError):
             continue
         if not isinstance(data, dict):
             continue
@@ -122,37 +126,46 @@ def get(key: str, *, path: Path | None = None) -> Any:
     4. ``<workspace>/.prover.json`` repo-safe defaults (project_defaults)
     5. Built-in default
     """
+    value = configured(key, path=path)
+    return DEFAULTS[canonical_key(key)][0] if value is None else value
+
+
+def configured(key: str, *, path: Path | None = None) -> Any | None:
+    """The value someone actually set for ``key`` (levels 1-4), or None."""
+    from .project_defaults import INT_RANGES, load_project_defaults
+    from .project_trust import project_inputs_trusted
+
     ckey = canonical_key(key)
     if ckey not in DEFAULTS:
         raise KeyError(f"unknown setting: {key}")
-    default, json_type, _ = DEFAULTS[ckey]
+    json_type = DEFAULTS[ckey][1]
 
     env = os.environ.get(env_name(ckey))
-    if env is not None:
-        return _from_env(ckey, json_type, env)
+    if env:
+        parsed_env = _from_env(ckey, json_type, env)
+        if parsed_env is not _UNSET:
+            return parsed_env
 
     for layer in ("project", "user"):
         data = _layers(path).get(layer, {})
-        if ckey in data:
-            try:
-                return _coerce(ckey, data[ckey])
-            except (TypeError, ValueError):
-                # A wrong-typed value in one layer must never crash the agent;
-                # fall through to the next layer / default (bad settings files
-                # are tolerated by design).
+        if ckey not in data:
+            continue
+        try:
+            value = _coerce(ckey, data[ckey])
+        except (TypeError, ValueError):
+            # A wrong-typed value in one layer must never crash the agent;
+            # fall through to the next layer / default (bad settings files
+            # are tolerated by design).
+            continue
+        if layer == "project":
+            low, high = INT_RANGES.get(ckey, (value, value))
+            if not low <= value <= high or not project_inputs_trusted(Path.cwd()):
                 continue
+        return value
 
     # Repo-safe committed defaults (.prover.json) form the next-lowest layer.
-    from .project_defaults import effective_defaults
-
-    proj = effective_defaults()
-    if ckey in proj:
-        try:
-            return _coerce(ckey, proj[ckey])
-        except (TypeError, ValueError):
-            pass
-
-    return default
+    allowed, _warnings = load_project_defaults()
+    return allowed.get(ckey)
 
 
 def all_settings(*, path: Path | None = None) -> dict[str, Any]:
@@ -160,26 +173,34 @@ def all_settings(*, path: Path | None = None) -> dict[str, Any]:
     return {key: get(key, path=path) for key in DEFAULTS}
 
 
+def _safe_mtime_ns(p: Path) -> str:
+    try:
+        return str(p.stat().st_mtime_ns) if p.exists() else ""
+    except OSError:
+        return ""
+
+
 def _layers(path: Path | None = None) -> dict[str, dict[str, Any]]:
     # Cache keyed by BOTH resolved file paths AND their mtimes: the value
     # depends on the user settings file and the cwd-relative project settings
     # file, and edits to either made while a long-lived process runs must be
     # picked up (a bare path key would go stale).
-    from .paths import ProverPaths
-
     user = path if path is not None else ProverPaths().config_dir / "settings.json"
     project = Path.cwd() / ".prover" / "settings.json"
-    stamp = "|".join(
-        f"{p}:{(p.stat().st_mtime_ns if p.exists() else '')}" for p in (user, project)
-    )
+    stamp = "|".join(f"{p}:{_safe_mtime_ns(p)}" for p in (user, project))
     key = f"{user}::{project}::{stamp}"
     cache = getattr(_layers, "_cache", None)  # type: ignore[attr-defined]
     if cache is None:
         cache = {}
         _layers._cache = cache  # type: ignore[attr-defined]
     if key not in cache:
+        if len(cache) >= 32:
+            cache.clear()
         cache[key] = _load_layers(path)
     return cache[key]
+
+
+_UNSET = object()
 
 
 def _from_env(key: str, json_type: str, env: str) -> Any:
@@ -187,11 +208,31 @@ def _from_env(key: str, json_type: str, env: str) -> Any:
         try:
             return int(env)
         except ValueError:
-            default, _, _ = DEFAULTS[key]
-            return default
+            return _UNSET
     if json_type == "bool":
         return env.strip().lower() in ("1", "true", "yes", "on")
     return env
+
+
+def keep_damaged_copy(path: Path) -> None:
+    """Copy a store that could not be fully read next to itself, owner-only.
+
+    Called before such a file is overwritten, so a stray comma never costs the
+    user their keys or rules. Raises OSError when the copy cannot be made; the
+    caller must then leave the file alone.
+    """
+    copy = path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}")
+    fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(path.read_bytes())
+    print(f"[config warn] {path} could not be read completely; "
+          f"the old file was kept as {copy}", file=sys.stderr)
+
+
+def max_output_tokens() -> int:
+    """``max_tokens`` for one model request (the default when not positive)."""
+    value = get("max_tokens")
+    return value if value > 0 else DEFAULTS["max_tokens"][0]
 
 
 def clear_settings_cache() -> None:

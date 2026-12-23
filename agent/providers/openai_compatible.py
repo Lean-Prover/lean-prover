@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 
 from openai import OpenAI, Timeout
 
+from .. import settings
 from ..messages import (
     AssistantMessage,
     TextContent,
@@ -20,7 +21,8 @@ from ..messages import (
     ToolCall,
     ToolResultMessage,
 )
-from ..provider import CancellationToken
+from ..provider import STREAM_CUT_OFF, CancellationToken, parse_tool_arguments
+from ..provider_config import NO_KEY, vendor_env_key
 from ..provider_events import (
     AssistantDoneEvent,
     AssistantErrorEvent,
@@ -106,13 +108,6 @@ class _PendingToolCall:
         self.block: ToolCall | None = None
         self.content_index = -1
 
-    def _parsed_arguments(self) -> dict:
-        try:
-            args = json.loads(self.arguments) if self.arguments else {}
-        except json.JSONDecodeError:
-            return {}
-        return args if isinstance(args, dict) else {}
-
 
 class OpenAICompatibleProvider:
     def __init__(self, base_url: str | None = None, api_key: str | None = None,
@@ -120,8 +115,8 @@ class OpenAICompatibleProvider:
                  headers: dict | None = None,
                  provider_name: str = "openai-compatible") -> None:
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL")
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY", "unused")
-        self._explicit_key = self.api_key != "unused"
+        self.api_key = api_key or vendor_env_key("openai", self.base_url) or NO_KEY
+        self._explicit_key = self.api_key != NO_KEY
         self._compat = compat
         self._headers = dict(headers or {})
         self._provider_name = provider_name
@@ -147,7 +142,7 @@ class OpenAICompatibleProvider:
         try:
             from ..oauth.access import api_key_for_model
 
-            token = api_key_for_model(model)
+            token = api_key_for_model(model, str(self._client.base_url))
         except Exception:  # noqa: BLE001 — auth fallback must never break calls
             token = None
         if not token:
@@ -173,7 +168,7 @@ class OpenAICompatibleProvider:
             "messages": ov_messages,
             "tools": ov_tools or None,
             "temperature": 0.2,
-            "max_tokens": 4096,
+            "max_tokens": settings.max_output_tokens(),
             "stream": True,
         }
         compat = self._compat
@@ -228,6 +223,7 @@ class OpenAICompatibleProvider:
         bridge = StreamBridge()
 
         def _run() -> None:
+            stream = None
             try:
                 stream = self._client_for(model).chat.completions.create(
                     **self._request_kwargs(model, ov_messages, ov_tools))
@@ -238,14 +234,23 @@ class OpenAICompatibleProvider:
                 bridge.put("end", None)
             except Exception as e:  # noqa: BLE001 — surfaced as AssistantErrorEvent
                 bridge.put("error", e)
+            finally:
+                if stream is not None and hasattr(stream, "close"):
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001, S110
+                        pass
 
         bridge.start(_run)
 
         partial = AssistantMessage(content=[], model=model,
                                    api="openai-compatible")
         started = False
+        active_text_idx: int | None = None
         finish_reason: str | None = None
-        pending: dict[int, _PendingToolCall] = {}
+        slots: list[_PendingToolCall] = []
+        # The call each stream index currently belongs to.
+        current: dict[int | None, _PendingToolCall] = {}
 
         def _error(reason: str, message: str) -> AssistantErrorEvent:
             stop = "aborted" if reason == "aborted" else "error"
@@ -253,85 +258,109 @@ class OpenAICompatibleProvider:
                 content=list(partial.content), model=model, stop_reason=stop,
                 error_message=message))
 
-        while True:
-            kind, payload = await bridge.next(signal)
-            if kind == "aborted":
-                yield _error("aborted", "cancelled during stream")
-                return
-            if kind == "error":
-                yield _error("error", str(payload))
-                return
-            if kind == "end":
-                break
+        try:
+            while True:
+                kind, payload = await bridge.next(signal)
+                if kind == "aborted":
+                    yield _error("aborted", "cancelled during stream")
+                    return
+                if kind == "error":
+                    yield _error("error", str(payload))
+                    return
+                if kind == "end":
+                    break
 
-            chunk = payload
-            choices = getattr(chunk, "choices", None)
-            if not choices:
-                continue
-            choice = choices[0]
-            if getattr(choice, "finish_reason", None):
-                finish_reason = choice.finish_reason
-            delta = getattr(choice, "delta", None)
-            if delta is None:
-                continue
-
-            content_delta = getattr(delta, "content", None)
-            if content_delta:
-                if not started:
-                    started = True
-                    yield AssistantStartEvent(partial=partial)
-                    partial.content.append(TextContent(text=""))
-                    yield TextStartEvent(content_index=len(partial.content) - 1,
-                                         partial=partial)
-                assert isinstance(partial.content[-1], TextContent)
-                partial.content[-1].text += content_delta
-                yield TextDeltaEvent(content_index=len(partial.content) - 1,
-                                     delta=content_delta, partial=partial)
-
-            for tcd in getattr(delta, "tool_calls", None) or []:
-                idx = getattr(tcd, "index", 0) or 0
-                slot = pending.setdefault(idx, _PendingToolCall())
-                if getattr(tcd, "id", None):
-                    slot.id = tcd.id
-                fn = getattr(tcd, "function", None)
-                if fn is None:
+                chunk = payload
+                choices = getattr(chunk, "choices", None)
+                if not choices:
                     continue
-                if getattr(fn, "name", None) and not slot.name:
-                    slot.name = fn.name
-                if slot.name and slot.block is None and (
-                        slot.arguments or getattr(fn, "arguments", None)):
+                choice = choices[0]
+                if getattr(choice, "finish_reason", None):
+                    finish_reason = choice.finish_reason
+                delta = getattr(choice, "delta", None)
+                if delta is None:
+                    continue
+
+                content_delta = getattr(delta, "content", None)
+                if content_delta:
                     if not started:
                         started = True
                         yield AssistantStartEvent(partial=partial)
-                    slot.block = ToolCall(id=slot.id or f"call_{slot.name}",
-                                          name=slot.name, arguments={})
-                    partial.content.append(slot.block)
-                    slot.content_index = len(partial.content) - 1
-                    yield ToolCallStartEvent(content_index=slot.content_index,
+                    if active_text_idx is None:
+                        partial.content.append(TextContent(text=""))
+                        active_text_idx = len(partial.content) - 1
+                        yield TextStartEvent(content_index=active_text_idx,
                                              partial=partial)
-                arg_delta = getattr(fn, "arguments", None)
-                if arg_delta:
-                    slot.arguments += arg_delta
-                    if slot.block is not None:
-                        slot.block.arguments = slot._parsed_arguments()
-                        yield ToolCallDeltaEvent(delta=arg_delta,
-                                                 content_index=slot.content_index,
+                    text_block = partial.content[active_text_idx]
+                    assert isinstance(text_block, TextContent)
+                    text_block.text += content_delta
+                    yield TextDeltaEvent(content_index=active_text_idx,
+                                         delta=content_delta, partial=partial)
+
+                for tcd in getattr(delta, "tool_calls", None) or []:
+                    if active_text_idx is not None:
+                        tb = partial.content[active_text_idx]
+                        assert isinstance(tb, TextContent)
+                        yield TextEndEvent(content_index=active_text_idx,
+                                           content=tb.text, partial=partial)
+                        active_text_idx = None
+                    index = getattr(tcd, "index", None)
+                    call_id = getattr(tcd, "id", None)
+                    fn = getattr(tcd, "function", None)
+                    name = getattr(fn, "name", None)
+                    slot = current.get(index)
+                    # Some servers send parallel calls without an index, or all
+                    # with 0: there a new id and name start the next call.
+                    if slot is None or (name and call_id and slot.id and call_id != slot.id):
+                        slot = current[index] = _PendingToolCall()
+                        slots.append(slot)
+                    if call_id:
+                        slot.id = call_id
+                    if fn is None:
+                        continue
+                    if name and not slot.name:
+                        slot.name = name
+                    if slot.name and slot.block is None:
+                        if not started:
+                            started = True
+                            yield AssistantStartEvent(partial=partial)
+                        slot.block = ToolCall(
+                            id=slot.id or f"call_{len(slots) - 1}_{slot.name}",
+                            name=slot.name, arguments={})
+                        partial.content.append(slot.block)
+                        slot.content_index = len(partial.content) - 1
+                        yield ToolCallStartEvent(content_index=slot.content_index,
                                                  partial=partial)
+                    arg_delta = getattr(fn, "arguments", None)
+                    if arg_delta:
+                        slot.arguments += arg_delta
+                        if slot.block is not None:
+                            yield ToolCallDeltaEvent(delta=arg_delta,
+                                                     content_index=slot.content_index,
+                                                     partial=partial)
 
-        # Finalize: close the text block, then emit tool-call end events.
-        if partial.content and isinstance(partial.content[0], TextContent):
-            yield TextEndEvent(content_index=0,
-                               content=partial.content[0].text, partial=partial)
-        for idx in sorted(pending):
-            slot = pending[idx]
-            if slot.block is None:
-                continue
-            slot.block.arguments = slot._parsed_arguments()
-            yield ToolCallEndEvent(content_index=slot.content_index,
-                                   tool_call=slot.block, partial=partial)
+            if finish_reason is None:
+                yield _error("error", STREAM_CUT_OFF)
+                return
 
-        if not started:
-            yield AssistantStartEvent(partial=partial)
-        reason = _FINISH_REASONS.get(finish_reason or "", "stop")
-        partial.stop_reason = reason
-        yield AssistantDoneEvent(reason=reason, message=partial)  # type: ignore[arg-type]
+            # Finalize: close any open text block, then emit tool-call end events.
+            if active_text_idx is not None:
+                tb = partial.content[active_text_idx]
+                assert isinstance(tb, TextContent)
+                yield TextEndEvent(content_index=active_text_idx,
+                                   content=tb.text, partial=partial)
+                active_text_idx = None
+            for slot in slots:
+                if slot.block is None:
+                    continue  # never named: nothing that could be run
+                slot.block.arguments = parse_tool_arguments(slot.arguments)
+                yield ToolCallEndEvent(content_index=slot.content_index,
+                                       tool_call=slot.block, partial=partial)
+
+            if not started:
+                yield AssistantStartEvent(partial=partial)
+            reason = _FINISH_REASONS.get(finish_reason or "", "stop")
+            partial.stop_reason = reason
+            yield AssistantDoneEvent(reason=reason, message=partial)  # type: ignore[arg-type]
+        finally:
+            bridge.cancel_flag.set()

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import main
+from agent.prover_loop import Result
 
 
 def _write_usage_session(dir_path: Path, name: str, steps: int = 2) -> Path:
@@ -94,7 +95,8 @@ def test_usage_cli_missing_session(monkeypatch, tmp_path, capsys) -> None:
 
 
 def _fake_result(proved: bool = True):
-    return SimpleNamespace(
+    return Result(
+        statement="theorem t : 1+1=2",
         proved=proved,
         steps=3,
         seconds=2.5,
@@ -103,7 +105,7 @@ def _fake_result(proved: bool = True):
         total_completion_tokens=50,
         estimated_cost_usd=0.000123,
         session_path="/x/s.jsonl",
-        proof="by norm_num" if proved else None,
+        proof="by norm_num" if proved else "",
     )
 
 

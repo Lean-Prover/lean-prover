@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent.provider_retry import is_transient_error, retry_delay_seconds
+from agent.provider_retry import is_final_error, is_transient_error, retry_delay_seconds
 
 
 def test_transient_statuses() -> None:
@@ -26,16 +26,28 @@ def test_deterministic_errors_are_not_transient() -> None:
     assert not is_transient_error("invalid api key")
 
 
-def test_backoff_is_bounded_and_jittered() -> None:
-    delays = [retry_delay_seconds(i, max_delay_seconds=60.0) for i in range(6)]
-    # All delays stay within [0, cap].
-    assert all(0.0 <= d <= 60.0 for d in delays)
-    # Backoff grows with attempt count (upper bound at least doubles).
-    assert delays[5] >= delays[0]
-    # Jitter: two samples of the same attempt differ (with high probability).
-    a = retry_delay_seconds(3, max_delay_seconds=60.0)
-    b = retry_delay_seconds(3, max_delay_seconds=60.0)
-    assert a != b
+def test_errors_that_every_request_would_meet() -> None:
+    for message in ("401 Unauthorized", "Error code: 404 - the model does not exist", "HTTP 403: not allowed",
+                    "Error code: 429 - You exceeded your current quota: insufficient_quota", "no API key for gpt-4o"):
+        assert is_final_error(message) and not is_transient_error(message), message
+    for message in ("429 rate limit exceeded", "context length 14010 tokens exceeded", "Read timed out"):
+        assert not is_final_error(message), message
+
+
+def test_backoff_is_bounded_and_jittered(monkeypatch) -> None:
+    from agent import provider_retry
+
+    # Deterministic upper-bound growth check (avoids flaky random comparison).
+    monkeypatch.setattr(provider_retry.random, "uniform", lambda _lo, hi: hi)
+    upper_delays = [retry_delay_seconds(i, max_delay_seconds=60.0) for i in range(6)]
+    assert all(0.0 <= d <= 60.0 for d in upper_delays)
+    assert upper_delays[5] > upper_delays[0]
+
+    # Real jitter check: samples stay in [0, cap] and vary.
+    monkeypatch.undo()
+    samples = {retry_delay_seconds(3, max_delay_seconds=60.0) for _ in range(5)}
+    assert all(0.0 <= d <= 60.0 for d in samples)
+    assert len(samples) > 1
 
 
 def test_backoff_zero_cap() -> None:

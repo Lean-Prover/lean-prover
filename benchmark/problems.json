@@ -537,6 +537,6 @@
   {
     "id": "cauchy_schwarz_sum",
     "difficulty": "hard",
-    "statement": "theorem prover_cauchy_schwarz_sum (f g : ℕ → ℝ) (n : ℕ) : (∑ i in Finset.range n, f i * g i) ^ 2 ≤ (∑ i in Finset.range n, f i ^ 2) * (∑ i in Finset.range n, g i ^ 2) := by\n  sorry"
+    "statement": "theorem prover_cauchy_schwarz_sum (f g : ℕ → ℝ) (n : ℕ) : (∑ i ∈ Finset.range n, f i * g i) ^ 2 ≤ (∑ i ∈ Finset.range n, f i ^ 2) * (∑ i ∈ Finset.range n, g i ^ 2) := by\n  sorry"
   }
 ]

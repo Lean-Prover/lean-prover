@@ -1,6 +1,11 @@
+"""The Lean tools of `prover chat`: those the MCP server offers for the files of a project."""
+
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import json
+import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -10,7 +15,7 @@ class AgentTool:
     name: str
     description: str
     parameters: dict
-    execute: Callable[[dict], dict]
+    execute: Callable[[dict], Awaitable[dict]]
 
 
 @dataclass
@@ -24,59 +29,26 @@ class ToolResult:
 AgentToolResult = ToolResult
 
 
-def lean_check_tool(lean_dir: Path) -> AgentTool:
-    def _exec(args: dict) -> dict:
-        from .lean import check_file
+def lean_tools(cwd: Path) -> list[AgentTool]:
+    """Relative paths in the arguments start at ``cwd``."""
+    from . import mcp, mcp_files
+    from .coding_tools import truncate_for_read
 
-        p = Path(args.get("file", ""))
-        ok, out = check_file(p, lean_dir)
-        return {"ok": ok, "output": out[:4000]}
+    def tool(spec: dict) -> AgentTool:
+        name, run = spec["name"], mcp_files.HANDLERS[spec["name"]]
 
-    return AgentTool(
-        name="lean_check",
-        description="Run lake env lean on a file and return diagnostics (Tau tools.py port)",
-        parameters={"type": "object", "properties": {"file": {"type": "string"}}, "required": ["file"]},
-        execute=_exec,
-    )
+        async def execute(args: dict) -> dict:
+            args = dict(args)
+            if error := mcp._validate_args(name, args):
+                return {"is_error": True, "content": error}
+            args.update({key: str(cwd / Path(args[key]).expanduser()) for key in ("path", "against") if key in args})
+            stop = threading.Event()
+            try:
+                result = await asyncio.to_thread(run, args, lambda _message: None, stop.is_set)
+            finally:
+                stop.set()                # an interrupted call must not go on for minutes in its thread
+            return {"content": truncate_for_read(json.dumps(result, ensure_ascii=False, indent=1))[0]}
 
+        return AgentTool(name, spec["description"], spec["inputSchema"], execute)
 
-def lsp_goals_tool(lean_dir: Path) -> AgentTool:
-    def _exec(args: dict) -> dict:
-        from .lsp import LeanLSP
-
-        file = Path(args.get("file", ""))
-        lsp = LeanLSP(lean_dir, file)
-        try:
-            if not lsp.open_file():
-                return {"goals": "no goals"}
-            goals = lsp.goal_at_end(file.read_text(errors="replace") if file.exists() else "")
-            return {"goals": goals or "no goals"}
-        finally:
-            lsp.close()
-
-    return AgentTool(
-        name="lsp_goals",
-        description="Get Lean goal state via LSP (Tau tools.py port)",
-        parameters={"type": "object", "properties": {"file": {"type": "string"}}, "required": ["file"]},
-        execute=_exec,
-    )
-
-
-def retrieval_tool() -> AgentTool:
-    def _exec(args: dict) -> dict:
-        from .retrieval import search_lemmas
-
-        q = args.get("query", "")
-        hits = search_lemmas(q, k=5)
-        return {"hits": [{"name": n, "sig": s} for n, s in hits]}
-
-    return AgentTool(
-        name="retrieval_search",
-        description="Keyword search over Mathlib lemma signatures (Tau tools.py port)",
-        parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-        execute=_exec,
-    )
-
-
-def default_tools(lean_dir: Path) -> list[AgentTool]:
-    return [lean_check_tool(lean_dir), lsp_goals_tool(lean_dir), retrieval_tool()]
+    return [tool(spec) for spec in mcp_files.TOOLS]

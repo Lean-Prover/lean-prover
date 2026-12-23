@@ -52,7 +52,9 @@ class TauPaths:
     """XDG-style generic agent paths (tau TauPaths)."""
 
     home: Path = field(default_factory=lambda: Path.home() / ".tau")
-    config_dir: Path = field(default_factory=lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "tau")
+    config_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "tau"
+    )
 
     @property
     def sessions_dir(self) -> Path:

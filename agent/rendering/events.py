@@ -16,11 +16,13 @@ adapts tau's typed `CodingSessionEvent`s to prover's dict event records
 from __future__ import annotations
 
 import json
+import os
 import sys
 from enum import StrEnum
 from typing import Protocol
 
 from .. import events
+from ..events import result_summary
 
 __all__ = [
     "EventRenderer",
@@ -67,6 +69,7 @@ def create_event_renderer(mode: PrintOutputMode | str) -> EventRenderer:
 def _print(text: str, *, err: bool = False) -> None:
     stream = sys.stderr if err else sys.stdout
     stream.write(text + "\n")
+    stream.flush()
 
 
 class JsonEventRenderer:
@@ -76,8 +79,8 @@ class JsonEventRenderer:
         self._failed = False
 
     def render(self, record: dict) -> None:
-        if record.get("event") == "result" and not record.get("proved"):
-            self._failed = True
+        if record.get("event") == "result":
+            self._failed = not record.get("proved")
         _print(json.dumps(record, ensure_ascii=False, default=str))
 
     def finish(self) -> bool:
@@ -85,7 +88,7 @@ class JsonEventRenderer:
 
 
 class FinalTextRenderer:
-    """Print only the final outcome: the proof text on success, errors on failure."""
+    """Print only the final outcome: the proof on success, on failure what went wrong."""
 
     def __init__(self) -> None:
         self._failed = False
@@ -104,6 +107,10 @@ class FinalTextRenderer:
         elif ev == "result":
             self._failed = not record.get("proved")
             self._stopped = bool(record.get("stopped"))
+            # The last reply can be a sketch that Lean completed: the result has the whole proof.
+            self._last_body = record.get("proof") or self._last_body
+            if record.get("refutation") or record.get("error"):
+                self._error_messages = [result_summary(record)]
 
     def finish(self) -> bool:
         if self._failed:
@@ -129,13 +136,13 @@ class TranscriptRenderer:
         line = events.format(record)
         if line is None:
             return
-        style = _style_for(record.get("event"))
+        style = None if os.environ.get("NO_COLOR") else _style_for(record)
         if style:
             _print(f"\x1b[{style}m{line}\x1b[0m")
         else:
             _print(line)
-        if record.get("event") == "result" and not record.get("proved"):
-            self._failed = True
+        if record.get("event") == "result":
+            self._failed = not record.get("proved")
 
     def finish(self) -> bool:
         return not self._failed
@@ -147,6 +154,8 @@ _STYLES = {
     "hammer": "34",     # blue
     "build": "33",      # yellow
     "goals": "35",      # magenta
+    "refuted": "1;31",  # bold red
+    "replan": "33",
     "compaction": "33", # yellow
     "llm_response": "36",
     "llm_error": "31",  # red
@@ -154,5 +163,10 @@ _STYLES = {
 }
 
 
-def _style_for(event: str | None) -> str | None:
-    return _STYLES.get(event or "")
+def _style_for(record: dict | str | None) -> str | None:
+    if isinstance(record, dict):
+        event = record.get("event") or ""
+        if event == "result" and not record.get("proved"):
+            return "1;31"
+        return _STYLES.get(event)
+    return _STYLES.get(record or "")

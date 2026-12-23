@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import tomllib
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import tomllib
 
 DIFFICULTIES = ("trivial", "easy", "medium", "hard")
 
@@ -48,6 +49,12 @@ def statement_hash(statement: str) -> str:
     return hashlib.sha256(statement.strip().encode() + b"\n").hexdigest()
 
 
+def _sorry_scaffold(statement: str) -> bool:
+    """A declaration before the theorem is itself `sorry` (Putnam `_solution`), so no proof can be sorry-free."""
+    i = statement.rfind("\ntheorem ")
+    return i > 0 and bool(re.search(r":=\s*(?:by\s+)?sorry\b", statement[:i]))
+
+
 def _from_dict(d: dict) -> Problem:
     for key in ("id", "difficulty", "statement"):
         if not d.get(key):
@@ -58,14 +65,14 @@ def _from_dict(d: dict) -> Problem:
     # "minif2f_test". The router falls back to defaults for unknown tiers,
     # so any non-empty difficulty is valid here.
     rev = d.get("statement_revision", 1)
-    if not isinstance(rev, int) or rev < 1:
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
         raise ValueError(f"problem {d['id']}: statement_revision must be a positive int")
     return Problem(
         id=d["id"],
         difficulty=d["difficulty"],
         statement=d["statement"],
         statement_revision=rev,
-        status=d.get("status", "active"),
+        status=d.get("status") or ("active" if d.get("compiles", True) and not _sorry_scaffold(d["statement"]) else "broken"),
         visible=bool(d.get("visible", True)),
         tags=list(d.get("tags", [])),
         source=d.get("source", ""),
@@ -87,8 +94,8 @@ def load_problems(path: str | Path) -> list[Problem]:
         problems = [_from_dict(d) for d in raw]
     else:
         raise ValueError(f"{p}: not a problems directory or .json file")
-    ids = [pr.id for pr in problems]
-    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    counts = Counter(pr.id for pr in problems)
+    dupes = sorted(i for i, c in counts.items() if c > 1)
     if dupes:
         raise ValueError(f"duplicate problem ids: {', '.join(dupes)}")
     return problems
@@ -131,8 +138,6 @@ def check_frozen_set(pinned: dict[str, int], problems: list[Problem]) -> list[Fr
 
 def dir_digest(path: str | Path) -> str | None:
     """Digest of a problem set: JSON bytes, or sorted per-file digests."""
-    import hashlib
-
     p = Path(path)
     try:
         if p.is_dir():

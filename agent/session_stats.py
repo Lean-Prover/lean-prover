@@ -32,14 +32,17 @@ def calculate_session_stats(records: list[dict]) -> SessionStats:
     output_tokens = 0
     total_tokens = 0
     llm_turns = 0
+    last_result: SessionStats | None = None
     for rec in records:
         ev = rec.get("event")
         if ev == "llm_request":
             llm_turns += 1
         elif ev == "llm_response":
-            input_tokens += int(rec.get("prompt_tokens") or 0)
-            output_tokens += int(rec.get("completion_tokens") or 0)
-            total_tokens += int(rec.get("tokens") or 0)
+            p = int(rec.get("prompt_tokens") or 0)
+            c = int(rec.get("completion_tokens") or 0)
+            input_tokens += p
+            output_tokens += c
+            total_tokens += int(rec.get("tokens") or (p + c))
         elif ev == "result":
             steps = int(rec.get("steps") or 0)
             if rec.get("prompt_tokens") is not None:
@@ -48,7 +51,7 @@ def calculate_session_stats(records: list[dict]) -> SessionStats:
                 output_tokens = int(rec.get("completion_tokens") or 0)
             if rec.get("total_tokens") is not None:
                 total_tokens = int(rec.get("total_tokens") or 0)
-            return SessionStats(
+            last_result = SessionStats(
                 turn_count=llm_turns,
                 steps=steps,
                 input_tokens=input_tokens,
@@ -56,6 +59,8 @@ def calculate_session_stats(records: list[dict]) -> SessionStats:
                 total_tokens=total_tokens,
                 estimated_cost=float(rec.get("cost_usd") or 0.0),
             )
+    if last_result is not None:
+        return last_result
     llm_steps = llm_turns
     return SessionStats(
         turn_count=llm_turns,

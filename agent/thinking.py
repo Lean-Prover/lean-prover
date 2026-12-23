@@ -5,9 +5,9 @@ Tau's levels are mapped onto prover's single OpenAI-compatible endpoint:
                     (what PROVER_DISABLE_THINKING=1 already does)
 - minimal..xhigh   → OpenAI-compatible `reasoning_effort` value, same label.
 
-`PROVER_THINKING` (or the TUI /thinking command) sets the level;
-PROVER_DISABLE_THINKING=1 keeps its meaning as a hard "off" switch and wins
-over PROVER_THINKING when the two disagree.
+`PROVER_THINKING` (or the TUI /thinking command) sets the level and wins
+over the legacy `PROVER_DISABLE_THINKING=1`, which in turn wins over the
+`thinking` key in settings.json.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ __all__ = [
     "ThinkingLevel",
     "anthropic_thinking_budget_for_level",
     "clear_thinking_level",
+    "configured_thinking_level",
     "next_thinking_level",
     "normalize_thinking_level",
     "normalize_thinking_levels",
@@ -140,22 +141,29 @@ def clear_thinking_level() -> None:
     _active_level = None
 
 
-def thinking_level_from_env() -> ThinkingLevel:
-    """Resolve the active thinking level from the override/environment.
+def configured_thinking_level() -> ThinkingLevel | None:
+    """The thinking level someone chose, or None.
 
     Precedence: process override (TUI) > PROVER_THINKING >
-    PROVER_DISABLE_THINKING=1 (the legacy hard switch, on by default) >
-    default. Explicit intent wins over the blanket default.
+    PROVER_DISABLE_THINKING=1 > `thinking` in settings.json.
+    An unknown level counts as none.
     """
+    from . import settings
+
     if _active_level is not None:
         return _active_level
-    explicit = os.environ.get("PROVER_THINKING")
-    normalized = normalize_thinking_level(explicit) if explicit else None
-    if normalized is not None and normalized != "off":
-        return normalized
-    if normalized is None and os.environ.get("PROVER_DISABLE_THINKING", "1") == "1":
+    if not os.environ.get("PROVER_THINKING") and os.environ.get("PROVER_DISABLE_THINKING") == "1":
         return "off"
-    return normalized or DEFAULT_THINKING_LEVEL
+    level = settings.configured("thinking")
+    try:
+        return normalize_thinking_level(level) if level else None
+    except ValueError:
+        return None
+
+
+def thinking_level_from_env() -> ThinkingLevel:
+    """The configured thinking level, else the default."""
+    return configured_thinking_level() or DEFAULT_THINKING_LEVEL
 
 
 def thinking_enabled(level: ThinkingLevel | None = None) -> bool:

@@ -10,9 +10,12 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+_CRED_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,12 +43,14 @@ class OAuthCredential:
 
     @classmethod
     def from_dict(cls, data: dict) -> OAuthCredential:
+        raw_issued = data.get("issued_at")
+        raw_expires = data.get("expires_at")
         return cls(
             provider=str(data.get("provider") or ""),
             access_token=str(data.get("access_token") or ""),
             refresh_token=data.get("refresh_token"),
-            expires_at=data.get("expires_at"),
-            issued_at=float(data.get("issued_at") or time.time()),
+            expires_at=float(raw_expires) if raw_expires is not None else None,
+            issued_at=float(raw_issued) if raw_issued is not None else time.time(),
             extras=data.get("extras") if isinstance(data.get("extras"), dict) else None,
         )
 
@@ -66,14 +71,18 @@ class FileCredentialStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or credentials_path()
 
-    def _load_all(self) -> dict:
+    def _load_all(self, *, strict: bool = False) -> dict:
         if not self.path.exists():
             return {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, OSError):
+            if not isinstance(data, dict):
+                raise TypeError("not a JSON object")
+        except (TypeError, ValueError, RecursionError, OSError) as exc:
+            if strict:  # writing now would destroy the other sign-ins
+                raise OSError(f"cannot read the credential store {self.path}: {exc}") from exc
             return {}
+        return data
 
     def _write_all(self, data: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -105,22 +114,25 @@ class FileCredentialStore:
         if env_token:
             return OAuthCredential(provider=provider, access_token=env_token)
         stored = self._load_all().get(provider)
-        if isinstance(stored, dict):
-            return OAuthCredential.from_dict(stored)
-        return None
+        try:
+            return OAuthCredential.from_dict(stored) if isinstance(stored, dict) else None
+        except (TypeError, ValueError):  # a hand-edited expires_at
+            return None
 
     def set(self, credential: OAuthCredential) -> None:
-        data = self._load_all()
-        data[credential.provider] = credential.to_dict()
-        self._write_all(data)
+        with _CRED_LOCK:
+            data = self._load_all(strict=True)
+            data[credential.provider] = credential.to_dict()
+            self._write_all(data)
 
     def delete(self, provider: str) -> bool:
-        data = self._load_all()
-        if provider in data:
-            del data[provider]
-            self._write_all(data)
-            return True
-        return False
+        with _CRED_LOCK:
+            data = self._load_all(strict=True)
+            if provider in data:
+                del data[provider]
+                self._write_all(data)
+                return True
+            return False
 
     def providers(self) -> list[str]:
         return sorted(self._load_all().keys())

@@ -18,6 +18,7 @@ from .events import (
     TurnEndEvent,
     TurnStartEvent,
 )
+from .folding import Room, readable
 from .messages import (
     AgentMessage,
     AssistantMessage,
@@ -58,8 +59,13 @@ async def run_agent_loop(
     get_follow_up_messages: Callable[[], Sequence[AgentMessage]] | None = None,
     before_tool_call: BeforeToolCall | None = None,
     after_tool_call: AfterToolCall | None = None,
+    room: Room | None = None,
 ) -> AsyncIterator[AgentEvent]:
-    """Run the provider/tool loop and emit Pi-compatible agent events."""
+    """Run the provider/tool loop and emit Pi-compatible agent events.
+
+    With a ``room``, messages that no longer fit are folded into a summary, which is
+    announced like any other message.
+    """
     new_messages = list(prompts)
     if prompts:
         messages.extend(prompts)
@@ -112,30 +118,37 @@ async def run_agent_loop(
                 yield AgentEndEvent(messages=new_messages)
                 return
 
-            # Python async generators cannot pass a yielding callback through a
-            # normal await cleanly, so consume the assistant sub-generator and
-            # retain its final message through the terminal event.
-            assistant = None
-            async for event in _assistant_events(
-                provider=provider,
-                model=model,
-                system=system,
-                messages=_provider_context(messages),
-                tools=tools,
-                signal=signal,
-                session_id=session_id,
-            ):
-                yield event
-                if isinstance(event, MessageEndEvent) and isinstance(
-                    event.message, AssistantMessage
+            while True:
+                if room is not None and room.make(system, tools, messages):
+                    yield MessageStartEvent(message=messages[0])
+                    yield MessageEndEvent(message=messages[0])
+
+                # Python async generators cannot pass a yielding callback through a
+                # normal await cleanly, so consume the assistant sub-generator and
+                # retain its final message through the terminal event.
+                assistant = None
+                async for event in _assistant_events(
+                    provider=provider,
+                    model=model,
+                    system=system,
+                    messages=_provider_context(messages),
+                    tools=tools,
+                    signal=signal,
+                    session_id=session_id,
                 ):
-                    assistant = event.message
+                    yield event
+                    if isinstance(event, MessageEndEvent) and isinstance(
+                        event.message, AssistantMessage
+                    ):
+                        assistant = event.message
 
-            if assistant is None:  # defensive: _assistant_events always terminates
-                assistant = _error_message(model, "Provider produced no assistant message")
-                yield MessageStartEvent(message=assistant)
-                yield MessageEndEvent(message=assistant)
+                if assistant is None:  # defensive: _assistant_events always terminates
+                    assistant = _error_message(model, "Provider produced no assistant message")
+                    yield MessageStartEvent(message=assistant)
+                    yield MessageEndEvent(message=assistant)
 
+                if room is None or not room.was_too_small(assistant, system, tools, messages):
+                    break
             messages.append(assistant)
             new_messages.append(assistant)
             if assistant.stop_reason in {"error", "aborted"}:
@@ -191,7 +204,7 @@ def _provider_context(messages: list[AgentMessage]) -> list[AgentMessage]:
             and not message.content
         )
     )
-    return list(repair_tool_history(replayable).messages)
+    return readable(repair_tool_history(replayable).messages)
 
 
 async def _assistant_events(
@@ -384,6 +397,8 @@ def prove_best_of(
     lemma_plan: bool | None = None,
     full_file: bool = False,
     adaptive_steps: bool = False,
+    early_stop: bool = True,
+    notes: str = "",
 ):
     """Best-of-N facade over :func:`prove`, mirroring prover_loop.prove_best_of.
 
@@ -412,4 +427,6 @@ def prove_best_of(
         lemma_plan=lemma_plan,
         full_file=full_file,
         adaptive_steps=adaptive_steps,
+        early_stop=early_stop,
+        notes=notes,
     )

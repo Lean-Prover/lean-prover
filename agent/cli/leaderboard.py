@@ -10,16 +10,24 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+import tempfile
+from contextlib import contextmanager
+from datetime import UTC
+from pathlib import Path
 
-from .common import _lazy_main
+from .common import _lazy_main, _warn_model_mismatch
 
 _m = _lazy_main()
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 BOARD_FILE = "leaderboard.json"
 
 SCHEMA_VERSION = 1
 
-LEADERBOARD_SOLVER = "prove_best_of"
+# Part of what makes two scores comparable. Raise the number when the same model
+# would score differently: since 2, Lean's automation works on every problem first.
+LEADERBOARD_SOLVER = "prove_best_of/2"
 
 DEFAULT_SET = "core"
 
@@ -34,8 +42,8 @@ def _resolve_set_name(problems_path: str, set_name: str | None) -> str | None:
     """
     if set_name:
         return set_name
-    from pathlib import Path as _Path
-    if _Path(problems_path).resolve() == _Path("benchmark/problems.json").resolve():
+    core_path = (_REPO_ROOT / "benchmark" / "problems.json").resolve()
+    if Path(problems_path).resolve() == core_path:
         return DEFAULT_SET
     return None
 
@@ -89,11 +97,16 @@ def provenance(problems_path: str | None = None) -> dict:
 
 def _check_frozen_set(problems_path: str, set_name: str, problems) -> list[str]:
     """Frozen-set drift messages for the eval set, or [] when clean/absent."""
-    from pathlib import Path as _Path
-
     from ..problems import check_frozen_set, load_frozen_set
 
-    sp = _Path(problems_path).parent / "sets" / f"{set_name}.toml"
+    if "/" in set_name or "\\" in set_name or ".." in set_name:
+        raise ValueError(f"invalid frozen set name: {set_name!r}")
+    sets_dir = (Path(problems_path).parent / "sets").resolve()
+    sp = (sets_dir / f"{set_name}.toml").resolve()
+    try:
+        sp.relative_to(sets_dir)
+    except ValueError as exc:
+        raise ValueError(f"invalid frozen set name: {set_name!r}") from exc
     if not sp.exists():
         return []
     pinned = load_frozen_set(sp)
@@ -159,9 +172,14 @@ def _entry_is_comparable(entry: dict, config: dict) -> bool:
     return not _entry_reasons(entry, config)
 
 
+def _share(entry: dict) -> float:
+    """Share of the problems solved: runs on sets of different sizes rank fairly."""
+    return (entry.get("score") or 0) / (entry.get("total") or 1)
+
+
 def _upsert_board(board: list[dict], entry: dict, config: dict) -> list[dict]:
     """Append a run, superseding any older comparable run of the same name so
-    names stay unique; sort by score descending. Uses the same comparability
+    names stay unique; best share solved first. Uses the same comparability
     rule as the leaderboard view, so a run that would show as stale is never
     silently superseded (and vice-versa)."""
     name = entry.get("name")
@@ -170,28 +188,74 @@ def _upsert_board(board: list[dict], entry: dict, config: dict) -> list[dict]:
         if not (e.get("name") == name and _entry_is_comparable(e, config))
     ]
     kept.append(entry)
-    kept.sort(key=lambda e: e.get("score", 0), reverse=True)
+    kept.sort(key=_share, reverse=True)
     return kept
 
 
 def load_board() -> list[dict]:
-    from pathlib import Path
-
     p = Path(_m.BOARD_FILE)
     if not p.exists():
         return []
     try:
-        return json.loads(p.read_text())
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
     except (json.JSONDecodeError, OSError):
         return []
 
 
-def _leaderboard_run(args: argparse.Namespace) -> int:
-    from datetime import datetime, timezone
-    from pathlib import Path
+def _atomic_write_board(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
+
+@contextmanager
+def _board_lock(board: Path):
+    """Serialise read-modify-write of the board across processes."""
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    fd = os.open(board.parent, os.O_RDONLY)     # lock the directory: no lock file left in the repo
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _no_verdict(trace: list[dict]) -> bool:
+    """True when a run says nothing about the model: no LLM reply at all, or Lean never started."""
+    seen = {e.get("event") for e in trace}
+    return ("llm_error" in seen and "llm_response" not in seen) or any(
+        "(failed to launch" in str(e.get("report") or e.get("output") or "") for e in trace)
+
+
+def _leaderboard_run(args: argparse.Namespace) -> int:
+    from datetime import datetime
+
+    from .. import llm
     from ..problems import active_problems, load_problems
 
+    _warn_model_mismatch()
     problems_all = load_problems(args.problems)
     set_name = _resolve_set_name(args.problems, getattr(args, "set", None))
     if set_name is not None:
@@ -200,41 +264,62 @@ def _leaderboard_run(args: argparse.Namespace) -> int:
             _report_drift(drifted, set_name)
             return 1
 
+    board_path = Path(_m.BOARD_FILE)
+    if board_path.exists():
+        try:
+            readable = isinstance(json.loads(board_path.read_text(encoding="utf-8")), list)
+        except (OSError, ValueError):
+            readable = False
+        if not readable:
+            print(f"{board_path} is not a JSON list; fix or move it before recording", file=sys.stderr)
+            return 1
+
     problems = [p.as_dict() for p in active_problems(problems_all)]
     results, _tokens, _cost = _m._run_problems(problems, args.max_steps, quiet=True)
+    dead = [r["id"] for r in results if r.get("error") or _no_verdict(r.get("trace") or [])]
+    if dead:
+        print(f"not recorded: {len(dead)}/{len(results)} problems got no model reply or no Lean check "
+              f"({', '.join(dead[:5])})", file=sys.stderr)
+        return 1
 
     score = sum(1 for r in results if r["proved"])
     by_tier: dict[str, dict] = {}
     for r in results:
-        t = by_tier.setdefault(r.get("difficulty", "?"), {"proved": 0, "total": 0})
+        t = by_tier.setdefault(r.get("difficulty") or "?", {"proved": 0, "total": 0})
         t["total"] += 1
         t["proved"] += int(r["proved"])
 
     prov = provenance(args.problems)
     config = _current_config(args)
-    name = args.name or os.environ.get("PROVER_MODEL", "unknown")
-    board = _m.load_board()
-    prev = next(
-        (e for e in board if e.get("name") == name and _entry_is_comparable(e, config)),
-        None,
-    )
-    now = datetime.now(timezone.utc)
-    entry = {
-        "name": name,
-        "score": score,
-        "total": len(results),
-        "tiers": by_tier,
-        "max_steps": args.max_steps,
-        "solver": LEADERBOARD_SOLVER,
-        "schema_version": SCHEMA_VERSION,
-        "result_version": (prev.get("result_version", 0) if prev else 0) + 1,
-        "date": now.strftime("%Y-%m-%d"),
-        "timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "statement_hashes": {r["id"]: r["statement_hash"] for r in results},
-        **prov,
-    }
-    board = _upsert_board(board, entry, config)
-    Path(_m.BOARD_FILE).write_text(json.dumps(board, indent=2) + "\n")
+    name = args.name or os.environ.get("PROVER_MODEL")
+    if not name:
+        try:
+            name = llm.model()
+        except Exception:  # noqa: BLE001
+            name = "unknown"
+    with _board_lock(board_path):            # another run may finish at the same moment
+        board = _m.load_board()
+        prev = next(
+            (e for e in board if e.get("name") == name and _entry_is_comparable(e, config)),
+            None,
+        )
+        now = datetime.now(UTC)
+        entry = {
+            "name": name,
+            "score": score,
+            "total": len(results),
+            "tiers": by_tier,
+            "max_steps": args.max_steps,
+            "solver": LEADERBOARD_SOLVER,
+            "schema_version": SCHEMA_VERSION,
+            "result_version": (prev.get("result_version", 0) if prev else 0) + 1,
+            "date": now.strftime("%Y-%m-%d"),
+            "timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "statement_hashes": {r["id"]: r["statement_hash"] for r in results},
+            **prov,
+        }
+        board = _upsert_board(board, entry, config)
+        _atomic_write_board(Path(_m.BOARD_FILE), json.dumps(board, indent=2) + "\n")
     print(f"\nRecorded: {entry['name']} {score}/{len(results)} → {_m.BOARD_FILE}")
     results_path = getattr(args, "results", None)
     if results_path:
@@ -247,21 +332,28 @@ def _leaderboard_run(args: argparse.Namespace) -> int:
 def _leaderboard_show(args: argparse.Namespace) -> int:
     board = _m.load_board()
     if not board:
+        file = Path(_m.BOARD_FILE)
+        if file.exists() and file.read_text(encoding="utf-8", errors="replace").strip() not in ("", "[]"):
+            print(f"{file} cannot be read: it is damaged or not a leaderboard.", file=sys.stderr)
+            return 1
         print("Leaderboard is empty. Run `prover leaderboard --run` after a benchmark.")
         return 0
+    from ..problems import DIFFICULTIES
+
     config = _current_config(args)
     comparable, stale = [], []
-    for e in board:
+    for e in sorted(board, key=_share, reverse=True):
         reasons = _entry_reasons(e, config)
         (comparable if not reasons else stale).append((e, reasons))
 
     print(f"{'#':>2} {'name':<28} {'score':>5}  tiers")
     for i, (e, _r) in enumerate(comparable, 1):
-        tiers = " ".join(f"{t}:{v['proved']}/{v['total']}"
-                         for t, v in sorted(e.get("tiers", {}).items()))
+        found = {t: v for t, v in (e.get("tiers") or {}).items() if isinstance(v, dict)}
+        order = [t for t in DIFFICULTIES if t in found] + sorted(found.keys() - set(DIFFICULTIES))
+        tiers = " ".join(f"{t}:{found[t].get('proved', '?')}/{found[t].get('total', '?')}" for t in order)
         print(f"{i:>2} {e.get('name','?'):<28} {e.get('score',0):>3}/{e.get('total','?')}  {tiers}")
     if stale:
-        print(f"\n{len(stale)} stale / non-comparable entry(ies) excluded from ranking:")
+        print(f"\nNot ranked, because they ran under other conditions: {len(stale)}")
         for e, reasons in stale:
             print(f"  - {e.get('name','?')}: {', '.join(reasons)}")
     return 0

@@ -19,6 +19,8 @@ COMPACT_AT_TURNS = 18   # compact once history grows past this many turns
 MAX_LISTED_ATTEMPTS = 10
 
 _ATTEMPT_RE = re.compile(r"```\w*\n(.*?)```", re.DOTALL)
+# One entry of an earlier summary.
+_PRIOR_RE = re.compile(r"^  \d+\. attempt:\n((?:     \| .*\n)*     \| .*)\n     failed: (.*)$", re.MULTILINE)
 
 # Errors that are not worth listing (the sorry placeholder step).
 # Lean quotes the marker differently across versions ('sorry' vs `sorry`).
@@ -40,19 +42,22 @@ def compact_history(
     compacted. Recent `keep_turns` user/assistant pairs stay verbatim;
     older pairs are folded into one leading summary turn.
     """
+    keep_turns = max(keep_turns, 1)
     if len(messages) <= compact_at_turns * 2:
         return messages, None
 
     # Align on a user message so the compacted/kept split is a clean pair boundary.
-    old = messages[: -keep_turns * 2]
-    recent = messages[-keep_turns * 2:]
-    while recent and recent[0]["role"] != "user":
-        old = old[:-1]
-        recent = recent[1:]
+    split = len(messages) - keep_turns * 2
+    if split <= 0:
+        return messages, None
+    old = list(messages[:split])
+    recent = list(messages[split:])
+    while recent and recent[0].get("role") != "user":
+        old.append(recent.pop(0))
     if not old:
         return messages, None
 
-    attempts = _attempt_summaries(old)
+    attempts = _attempt_summaries([*old, *recent[:1]])
     if not attempts:
         return messages, None
 
@@ -73,18 +78,17 @@ def _attempt_summaries(
 ) -> list[tuple[str, str]]:
     """Distinct (body, first-error) pairs from a run of old turns.
 
-    Walks the interleaved message list and pairs each assistant attempt with
-    the *immediately preceding* user message, so compaction placeholders or a
-    dropped leading turn never shift the error attribution onto the wrong
-    attempt.
+    A reply is compiled on the next step, so its error is in the *next* user
+    message. Entries of an earlier summary are carried over.
     """
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
-    last_user: dict | None = None
-    for m in messages:
-        if m["role"] == "user":
-            last_user = m
-        elif m["role"] == "assistant":
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        if role == "user":
+            out += _PRIOR_RE.findall(str(m.get("content", "")))
+            seen.update(body for body, _ in out)
+        elif role == "assistant":
             content = str(m.get("content", ""))
             body = _first_code_lines(content)
             # Skip non-attempt turns (compaction placeholders, "(no response)").
@@ -93,7 +97,8 @@ def _attempt_summaries(
             if body in seen:
                 continue
             seen.add(body)
-            err = _first_error(last_user) if last_user is not None else "?"
+            after = next((x for x in messages[i + 1:] if x.get("role") == "user"), None)
+            err = _first_error(after or messages[i - 1])
             out.append((body, err))
     return out[-MAX_LISTED_ATTEMPTS:]
 

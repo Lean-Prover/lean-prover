@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
+from .mcp import _utf8_stdin
 from .mcp import serve as mcp_serve
 
 
@@ -54,22 +56,30 @@ def _handle_frame(req: dict) -> dict:
         }
 
     if ftype == "tools/list":
-        from .prover_loop import LEAN_DIR
-        from .tools import default_tools
+        from .tools import lean_tools
 
         return {
             "id": rid,
             "success": True,
-            "tools": [t.name for t in default_tools(LEAN_DIR)],
+            "tools": [t.name for t in lean_tools(Path.cwd())],
         }
 
     if ftype == "prove":
         from .loop import prove
+        from .mcp import _acl_denies
 
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        if raw_params is None:
+            params: dict = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return {"id": rid, "success": False, "error": "params must be a JSON object"}
         statement = str(params.get("statement", "")).strip()
         if not statement:
             return {"id": rid, "success": False, "error": "statement is required"}
+        if _acl_denies("prove_theorem", params):
+            return {"id": rid, "success": False, "error": "permission denied for prove_theorem"}
         try:
             r = prove(
                 statement,
@@ -91,22 +101,47 @@ def _handle_frame(req: dict) -> dict:
     return {"id": rid, "success": False, "error": f"unknown type: {ftype}"}
 
 
+_MAX_LINE_BYTES = 4 * 1024 * 1024
+
+
+def _write_frame(stdout, frame: dict) -> None:
+    try:
+        # ASCII escapes: a lone surrogate from the client has no UTF-8 form.
+        line = json.dumps(frame, allow_nan=False)
+    except (ValueError, RecursionError):  # an id that cannot be sent back, such as 1e999
+        line = json.dumps({"id": None, "success": False, "error": "invalid id"})
+    stdout.write(line + "\n")
+    stdout.flush()
+
+
 def serve_rpc(stdin=None, stdout=None) -> int:
     """Run the native Tau-style RPC loop over stdio until stdin closes."""
-    stdin = stdin or sys.stdin
+    stdin = stdin or _utf8_stdin()
     stdout = stdout or sys.stdout
-    for line in stdin:
+    while True:
+        line = stdin.readline(_MAX_LINE_BYTES + 1)
+        if not line:
+            break
+        if len(line) > _MAX_LINE_BYTES and not line.endswith("\n"):
+            while True:
+                chunk = stdin.readline(_MAX_LINE_BYTES)
+                if not chunk or chunk.endswith("\n"):
+                    break
+            _write_frame(stdout, {"id": None, "success": False, "error": "frame too large"})
+            continue
         line = line.strip()
         if not line:
             continue
         try:
             req = json.loads(line)
-        except json.JSONDecodeError:
-            out = {"id": None, "success": False, "error": "parse error"}
-        else:
+        except (ValueError, RecursionError):
+            _write_frame(stdout, {"id": None, "success": False, "error": "parse error"})
+            continue
+        try:
             out = _handle_frame(req)
-        stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
-        stdout.flush()
+        except Exception as exc:  # noqa: BLE001 — one bad frame must not end the session
+            out = {"id": req.get("id"), "success": False, "error": str(exc)}
+        _write_frame(stdout, out)
     return 0
 
 

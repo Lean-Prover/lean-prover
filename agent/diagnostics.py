@@ -9,6 +9,8 @@ responses) survive a TUI restart with full tracebacks.
 from __future__ import annotations
 
 import json
+import os
+import re
 import traceback
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,6 +19,16 @@ from typing import Any
 from uuid import uuid4
 
 from .paths import ProverPaths
+
+_SECRET_RE = re.compile(
+    r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{10,}|api[_-]?key\s*[=:]\s*[^\s,'\";]+)",
+    re.IGNORECASE,
+)
+_STATUS_CODE_RE = re.compile(r"(?<!\d)(400|401|403|404|408|409|429|500|502|503|504)(?!\d)")
+
+
+def _redact(text: str) -> str:
+    return _SECRET_RE.sub("[REDACTED]", text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,9 +64,9 @@ class ProofCallDiagnosticLogger:
         entry = _base_entry(context, phase=phase, kind="exception")
         entry["exception"] = {
             "type": type(exc).__name__,
-            "message": str(exc),
-            "traceback": "".join(
-                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            "message": _redact(str(exc)),
+            "traceback": _redact(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             ),
         }
         return self._append(entry)
@@ -69,7 +81,7 @@ class ProofCallDiagnosticLogger:
     ) -> Path | None:
         """Log an LLM-call failure as surfaced by the loop (rate limit, timeout, …)."""
         entry = _base_entry(context, phase=phase, kind="llm_error")
-        details: dict[str, Any] = {"message": str(error)}
+        details: dict[str, Any] = {"message": _redact(str(error))}
         status_code = _status_code_of(error)
         if status_code is not None:
             details["status_code"] = status_code
@@ -81,7 +93,8 @@ class ProofCallDiagnosticLogger:
     def _append(self, entry: dict[str, Any]) -> Path | None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as file:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as file:
                 file.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
             return self.path
         except OSError:
@@ -114,7 +127,5 @@ def _base_entry(
 
 def _status_code_of(error: str) -> int | None:
     """Pull an HTTP status code out of an error message when one is visible."""
-    for token in ("429", "400", "401", "403", "404", "408", "409", "500", "502", "503", "504"):
-        if token in error:
-            return int(token)
-    return None
+    m = _STATUS_CODE_RE.search(error)
+    return int(m.group(1)) if m else None

@@ -7,6 +7,9 @@ built-ins register at import time.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+
 from ..credentials import OAuthCredential
 from .types import OAuthProvider
 
@@ -25,12 +28,14 @@ class _FunctionProvider:
         self._login = login
 
     async def login(self, prompt_cb) -> OAuthCredential | None:
-        return await self._login(prompt_cb)
+        if inspect.iscoroutinefunction(self._login):
+            return await self._login(prompt_cb)
+        return await asyncio.to_thread(self._login, prompt_cb)
 
     async def refresh(self, credential: OAuthCredential) -> OAuthCredential | None:
         from .access import refresh_credential
 
-        return refresh_credential(credential)
+        return await asyncio.to_thread(refresh_credential, credential)
 
 
 def _register_builtins() -> None:

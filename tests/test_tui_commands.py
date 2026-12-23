@@ -183,3 +183,44 @@ async def test_permissions_mode_sets_baseline(monkeypatch, tmp_path) -> None:
 
     store = PermissionStore(path=config / "permissions.json")
     assert store.mode == "yolo"
+
+
+@pytest.mark.anyio
+async def test_steps_show_the_goals_along_the_last_proof(monkeypatch) -> None:
+    from textual.selection import SELECT_ALL
+    from textual.widgets import TabbedContent
+
+    from agent import leantool, steps
+
+    def look(text: str) -> list[steps.Proof]:
+        if text != "theorem t : [p] := by\n  simp":
+            raise leantool.LeanToolError("Lean is not here.\nInstall it.")
+        return [steps.Proof("t", 1, [steps.Row(1, "theorem t : [p] := by", ["h : [q]\n⊢ [p]"]), steps.Row(2, "  simp")])]
+
+    monkeypatch.setattr(steps, "steps_of_text", look)
+    app = ProverApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await submit(pilot, "/steps")
+        assert app.query_one(TabbedContent).active == "tab-log"        # nothing is proved yet
+        for proof, shown in (("theorem t : [p] := by\n  simp", "theorem t : [p] := by\n      | h : [q]\n      | ⊢ [p]\n  simp\n      | no goals"),
+                             ("theorem u : q := r", "      ! Lean is not here.\n      ! Install it.")):
+            app._last_proof = proof
+            await submit(pilot, "/steps")
+            await app.workers.wait_for_complete([w for w in app.workers if w.group == "steps"])
+            await pilot.pause()
+            assert app.query_one(TabbedContent).active == "tab-goals"
+            text = app.query_one("#goals", SelectableRichLog).get_selection(SELECT_ALL)[0]
+            assert "\n".join(line.rstrip() for line in text.splitlines()) == shown
+
+
+@pytest.mark.anyio
+async def test_the_last_proof_is_kept() -> None:
+    from types import SimpleNamespace
+
+    app = ProverApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._finish_custom_row("a", "proved", SimpleNamespace(proved=True, proof="theorem a : 1 = 1 := rfl"))
+        app._finish_custom_row("b", "failed", SimpleNamespace(proved=False, proof="theorem b : 1 = 2 := rfl"))
+        assert app._last_proof == "theorem a : 1 = 1 := rfl"

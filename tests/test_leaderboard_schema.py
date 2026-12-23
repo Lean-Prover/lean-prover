@@ -14,7 +14,10 @@ ALLOWED_TIER_NAMES = {"trivial", "easy", "medium", "hard"}
 
 @pytest.fixture(scope="module")
 def board():
-    return json.loads(Path("leaderboard.json").read_text())
+    path = Path("leaderboard.json")
+    if not path.exists():
+        pytest.skip("leaderboard.json not generated in this checkout")
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_board_is_a_list(board) -> None:
@@ -166,7 +169,7 @@ def test_leaderboard_run_records_versioned_entry(monkeypatch, tmp_path) -> None:
     assert len(board) == 1
     e = board[0]
     assert e["schema_version"] == main_mod.SCHEMA_VERSION
-    assert e["solver"] == "prove_best_of"
+    assert e["solver"] == main_mod.LEADERBOARD_SOLVER
     assert e["result_version"] == 1
     assert e["name"] == "m"
 
@@ -225,15 +228,16 @@ def test_write_results_is_compact_and_stamped(tmp_path) -> None:
     import argparse
 
     from agent.cli.bench import write_results
+    from agent.cli.leaderboard import LEADERBOARD_SOLVER
 
     args = argparse.Namespace(max_steps=20, problems="benchmark/problems.json")
     results = [
         {"id": "p1", "difficulty": "easy", "statement": "theorem x : True := by trivial",
          "proved": True, "steps": 3, "seconds": 1.5, "tokens": 120,
-         "trace": ["x"], "attempts": [1]},
+         "trace": ["x"], "attempts": [1], "proof": "theorem x : True := by trivial"},
         {"id": "p2", "difficulty": "hard", "statement": "theorem y : False := by sorry",
          "proved": False, "steps": 5, "seconds": 2.0, "tokens": 200,
-         "trace": ["y"], "attempts": [1]},
+         "trace": ["y"], "attempts": [1], "proof": "rejected by the audit"},
     ]
     prov = {"benchmark_commit": "abc", "toolchain": "v4.33.0",
             "problems_sha256": "deadbeef"}
@@ -243,7 +247,7 @@ def test_write_results_is_compact_and_stamped(tmp_path) -> None:
     doc = json.loads(out.read_text())
     assert doc["schema_version"] == 1
     assert doc["max_steps"] == 20
-    assert doc["solver"] == "prove_best_of"
+    assert doc["solver"] == LEADERBOARD_SOLVER
     assert doc["provenance"]["benchmark_commit"] == "abc"
     assert [r["id"] for r in doc["results"]] == ["p1", "p2"]
     entry = doc["results"][0]
@@ -251,3 +255,4 @@ def test_write_results_is_compact_and_stamped(tmp_path) -> None:
     assert entry["steps"] == 3 and entry["seconds"] == 1.5 and entry["tokens"] == 120
     # web page only needs these fields; the heavy report fields stay out
     assert "trace" not in entry and "attempts" not in entry
+    assert entry["proof"].endswith("trivial") and "proof" not in doc["results"][1]

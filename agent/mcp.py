@@ -1,15 +1,21 @@
-"""MCP (Model Context Protocol) server — expose `prove` to any MCP agent.
+"""MCP (Model Context Protocol) server — Lean proving for any MCP agent.
 
 Zero-dependency implementation of the MCP stdio transport: newline-delimited
-JSON-RPC 2.0 (MCP protocol version 2025-03-26). Run via `prover mcp` and
+JSON-RPC 2.0, batches included (MCP protocol version 2025-03-26). Run via `prover mcp` and
 point any MCP client (Claude, opencode, Cursor, ...) at it:
 
     {"command": "prover", "args": ["mcp"]}
 
 Tools:
 - prove_theorem {statement, max_steps?, goal_feedback?} → proof result
+- project_status, fill_gaps, try_proofs, check_file, disprove, find_lemmas → agent/mcp_files.py
+- validate_proof {lean_code, statement?} → audit of a proof
+- loogle_search {query} → online search by type
 - benchmark_score {problems?, max_steps?} → run a subset and report scores
 - problems {difficulty?} → list benchmark problems
+
+Tool calls run in threads: the server answers `ping`, reports progress when the
+client asks for it, and stops a call that the client cancels.
 """
 
 from __future__ import annotations
@@ -17,19 +23,29 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import events, mcp_files
+from .leantool import LeanToolError
 from .loop import Result
+from .version import current_version
 
-SERVER_INFO = {"name": "lean-prover", "version": "0.2.0"}
+SERVER_INFO = {"name": "lean-prover", "version": current_version()}
 PROTOCOL_VERSION = "2025-03-26"
+_MAX_LINE_BYTES = 4 * 1024 * 1024
+MAX_CALLS = 4                # tool calls at the same time
 
 TOOLS = [
     {
         "name": "prove_theorem",
         "description": (
-            "Write and verify a Lean 4 proof for a theorem statement. "
+            "Write and verify a Lean 4 proof for a theorem statement about Mathlib. "
             "Lean's kernel checks the result — returns verified proof text. "
+            "A false statement is answered with a counterexample, a failed run with "
+            "the best attempt and its open goals. "
             "Statement may be given with or without `:= by` / trailing sorry."
         ),
         "inputSchema": {
@@ -45,8 +61,8 @@ TOOLS = [
     {
         "name": "benchmark_score",
         "description": (
-            "Run part of the 100-problem graded benchmark and report the "
-            "score. Useful to gauge agent strength before tackling new proofs."
+            "Run some problems of a benchmark, five unless told otherwise, and report the "
+            "score. Takes minutes, and calls the model where automation is not enough."
         ),
         "inputSchema": {
             "type": "object",
@@ -73,8 +89,8 @@ TOOLS = [
     {
         "name": "validate_proof",
         "description": (
-            "Comparator-style validation: check a Lean file for axiom injection, "
-            "statement match and kernel acceptance (Tau RPC-inspired). Uses validate.py."
+            "Check a proof that is not in a project: no `sorry`, no new axioms, the expected "
+            "statement if one is given, and accepted by Lean's kernel."
         ),
         "inputSchema": {
             "type": "object",
@@ -87,7 +103,7 @@ TOOLS = [
     },
     {
         "name": "loogle_search",
-        "description": "Search Mathlib via Loogle/Moogle (online fallback for retrieval.py keyword index).",
+        "description": "Search Mathlib by name or type on loogle.lean-lang.org. `find_lemmas` works offline.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -97,6 +113,7 @@ TOOLS = [
             "required": ["query"],
         },
     },
+    *mcp_files.TOOLS,
 ]
 
 
@@ -109,6 +126,9 @@ def _result_json(r: Result, statement: str) -> dict:
         "cost_usd": round(r.estimated_cost_usd, 6),
         "proof": r.proof if r.proved else "",
         "statement": statement,
+        **{key: value for key, value in (
+            ("counterexample", r.refutation and {k: r.refutation.get(k) for k in ("values", "lean")}), ("error", r.error),
+            ("stopped", r.stopped), ("best_attempt", r.best_attempt), ("open_goals", r.open_goals)) if value},
     }
 
 
@@ -137,7 +157,7 @@ def _validate_args(name: str, args: dict) -> str | None:
                 return f"argument {key!r} must be a number"
             try:
                 num = int(value) if typ == "integer" else float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return f"argument {key!r} must be a number"
             args[key] = num
             if "minimum" in spec and num < spec["minimum"]:
@@ -146,11 +166,16 @@ def _validate_args(name: str, args: dict) -> str | None:
                 return f"argument {key!r} must be <= {spec['maximum']}"
         elif typ == "string":
             if not isinstance(value, str):
-                args[key] = str(value)
-            if "enum" in spec and args[key] not in spec["enum"]:
+                return f"argument {key!r} must be a string"
+            if "enum" in spec and value not in spec["enum"]:
                 return f"argument {key!r} must be one of {spec['enum']}"
         elif typ == "boolean" and not isinstance(value, bool):
             return f"argument {key!r} must be a boolean"
+        elif typ == "array":
+            if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                return f"argument {key!r} must be a list of strings"
+            if not spec["minItems"] <= len(value) <= spec["maxItems"]:
+                return f"argument {key!r} must have {spec['minItems']} to {spec['maxItems']} items"
     return None
 
 
@@ -162,15 +187,29 @@ def _benchmark_path(rel_or_abs: str) -> Path | None:
     root = Path(__file__).resolve().parent.parent
     bench = (root / "benchmark").resolve()
     try:
-        resolved = Path(rel_or_abs).expanduser().resolve()
+        candidate = Path(rel_or_abs).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve()
         resolved.relative_to(bench)
         return resolved
     except (ValueError, OSError):
         return None
 
 
-def _handle_tool(name: str, args: dict) -> tuple[dict, bool]:
+def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda _: None,
+                 stop: Callable[[], bool] = lambda: False) -> tuple[dict, bool]:
     """Run a tool; return (payload, is_error)."""
+    if handler := mcp_files.HANDLERS.get(name):
+        try:
+            return handler(args, progress, stop), False
+        except (LeanToolError, ValueError, OSError) as exc:
+            return {"error": str(exc)}, True
+
+    def tell(record: dict) -> None:
+        if line := events.format(record):
+            progress(line.strip())
+
     if name == "prove_theorem":
         from .loop import prove
 
@@ -183,6 +222,8 @@ def _handle_tool(name: str, args: dict) -> tuple[dict, bool]:
             verbose=False,
             problem_id=re.sub(r"\W+", "_", statement.split()[1])[:40] if len(statement.split()) > 1 else None,
             goal_feedback=bool(args.get("goal_feedback", True)),
+            on_event=tell,
+            should_stop=stop,
         )
         return _result_json(r, statement), False
 
@@ -190,18 +231,22 @@ def _handle_tool(name: str, args: dict) -> tuple[dict, bool]:
         problems_path = _benchmark_path(args.get("problems", "benchmark/problems.json"))
         if problems_path is None or not problems_path.exists():
             return {"error": f"problems file not found (must be under benchmark/): {args.get('problems', 'benchmark/problems.json')}"}, True
-        problems = json.loads(problems_path.read_text())[: int(args.get("limit", 5))]
         from .loop import prove
+        from .problems import active_problems, load_problems
 
         results = []
-        for p in problems:
+        for p in active_problems(load_problems(problems_path))[: int(args.get("limit", 5))]:
+            if stop():
+                break
             r = prove(
-                p["statement"],
+                p.statement,
                 max_steps=int(args.get("max_steps", 20)),
                 verbose=False,
-                problem_id=p["id"],
+                problem_id=p.id,
+                should_stop=stop,
             )
-            results.append({"id": p["id"], "proved": r.proved, "steps": r.steps})
+            results.append({"id": p.id, "proved": r.proved, "steps": r.steps, **({"error": r.error} if r.error else {})})
+            progress(f"{p.id}: {'proved' if r.proved else 'not proved'}")
         solved = sum(1 for x in results if x["proved"])
         return {"score": solved, "total": len(results), "results": results}, False
 
@@ -216,13 +261,12 @@ def _handle_tool(name: str, args: dict) -> tuple[dict, bool]:
         return {"problems": problems}, False
 
     if name == "validate_proof":
-        from pathlib import Path as _P
-
+        from .prover_loop import _resolve_lean_dir
         from .validate import validate_text
 
         lean_code = args.get("lean_code", "")
         statement = args.get("statement")
-        lean_dir = _P(__file__).resolve().parent.parent / "lean"
+        lean_dir = _resolve_lean_dir()
         r = validate_text(lean_code, lean_dir, expected_signature=statement)
         return {"ok": r.ok, "reason": r.reason, "axioms_found": r.axioms_found}, r.ok is False
 
@@ -239,32 +283,56 @@ def _handle_tool(name: str, args: dict) -> tuple[dict, bool]:
 
 
 _MALFORMED = object()  # sentinel: line was readable but not valid JSON
+_output = threading.Lock()
 
 
-def _read_message(stdin) -> dict | None:
-    """Next request dict, None on EOF, or _MALFORMED on a bad line.
+def _utf8_stdin():
+    """stdin as UTF-8 whatever the locale; a bad byte becomes U+FFFD, not a dead server."""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    return sys.stdin
+
+
+def _read_message(stdin) -> dict | list | object | None:
+    """Next message (a list is a batch), None on EOF, or _MALFORMED on a bad line.
 
     Malformed input must not terminate the server (a client that sends one
     bad frame should get an error response, not a dead session).
     """
-    line = stdin.readline()
+    line = stdin.readline(_MAX_LINE_BYTES + 1)
     if not line:
         return None
-    line = line.strip()
-    if not line:
+    if len(line) > _MAX_LINE_BYTES and not line.endswith("\n"):
+        # Drain the rest of the oversized line so the next read starts cleanly.
+        while True:
+            chunk = stdin.readline(_MAX_LINE_BYTES)
+            if not chunk or chunk.endswith("\n"):
+                break
         return _MALFORMED
     try:
         msg = json.loads(line)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # ValueError: also an integer with too many digits
         return _MALFORMED
-    if not isinstance(msg, dict):
-        return _MALFORMED
-    return msg
+    return msg if isinstance(msg, (dict, list)) else _MALFORMED
 
 
-def _write_message(msg: dict) -> None:
-    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+def _write_message(msg: dict | list) -> None:
+    try:
+        # ASCII escapes: a lone surrogate from the client has no UTF-8 form.
+        line = json.dumps(msg, allow_nan=False)
+    except (ValueError, RecursionError):  # an id that cannot be sent back, such as 1e999
+        line = json.dumps(_error(None, -32600, "invalid request"))
+    with _output:                       # calls finish in different threads
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def _reply(rid, result: dict) -> dict:
+    return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def _error(rid, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 
 def _acl_denies(name: str, args: dict) -> bool:
@@ -278,105 +346,125 @@ def _acl_denies(name: str, args: dict) -> bool:
     try:
         from .permissions import PermissionStore
 
-        decision = PermissionStore().check(name, json.dumps(args, sort_keys=True))
-        return decision == "deny"
+        return PermissionStore().check(name, args) == "deny"
     except Exception:  # noqa: BLE001 — never let the ACL take the server down
         return True
 
 
+def _call_tool(name, args, progress: Callable[[str], None] = lambda _: None,
+               stop: Callable[[], bool] = lambda: False) -> tuple[dict, bool]:
+    """Check one tools/call against the ACL and the schema, then run it."""
+    # Per-tool ACL (fx permission slice): a deny rule blocks the call before it
+    # runs; ask baseline defaults to deny for sensitive tools.
+    if _acl_denies(name, args):
+        return {"error": f"permission denied for tool {name!r}"}, True
+    # Enforce the tool's own schema bounds (required/types/minmax/enum) before
+    # dispatch, so unvalidated values never reach the engine.
+    err = _validate_args(name, args)
+    if err is not None:
+        return {"error": err}, True
+    try:
+        return _handle_tool(name, args, progress, stop)
+    except Exception as e:  # noqa: BLE001 — report tool crashes as MCP results
+        return {"error": str(e)}, True
+
+
+def _progress_to(params: dict) -> Callable[[str], None]:
+    """Sends what a running call does to the client, if it asked for that."""
+    meta = params.get("_meta")
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
+    count = 0
+
+    def tell(message: str) -> None:
+        nonlocal count
+        if token is not None:
+            count += 1
+            _write_message({"jsonrpc": "2.0", "method": "notifications/progress",
+                            "params": {"progressToken": token, "progress": count, "message": message}})
+    return tell
+
+
+def _handle_message(msg, stop: Callable[[], bool] = lambda: False) -> dict | None:
+    """The response to one message, or None for a notification."""
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "a message must be a JSON object")
+    method = msg.get("method")
+    if "id" not in msg or method in ("notifications/initialized", "notifications/cancelled"):
+        return None
+    rid = msg["id"]
+    params = {} if msg.get("params") is None else msg["params"]
+    if not isinstance(params, dict):
+        return _error(rid, -32602, "params must be a JSON object")
+
+    if method == "initialize":
+        return _reply(rid, {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER_INFO,
+        })
+    if method == "ping":
+        return _reply(rid, {})
+    if method == "tools/list":
+        return _reply(rid, {"tools": TOOLS})
+    if method == "tools/call":
+        name = params.get("name", "")
+        args = {} if params.get("arguments") is None else params["arguments"]
+        if not isinstance(args, dict):
+            return _error(rid, -32602, "arguments must be a JSON object")
+        if not isinstance(name, str):
+            return _error(rid, -32602, "tool name must be a string")
+        payload, is_error = _call_tool(name, dict(args), _progress_to(params), stop)
+        return _reply(rid, {
+            "content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}],
+            "isError": is_error,
+        })
+    if not isinstance(method, str):
+        return _error(rid, -32600, "method must be a string")
+    return _error(rid, -32601, f"method not found: {method}") if rid is not None else None
+
+
+def _answer(msg, stop: Callable[[], bool] = lambda: False) -> dict | list | None:
+    """The response to a message or a batch; None when nothing is to be sent."""
+    if msg is _MALFORMED:
+        return _error(None, -32700, "parse error")
+    if msg == []:
+        return _error(None, -32600, "empty batch")
+    if isinstance(msg, list):
+        return [r for m in msg if (r := _handle_message(m, stop)) is not None] or None
+    return _handle_message(msg, stop)
+
+
+def _calls_tool(msg) -> bool:
+    return any(isinstance(m, dict) and m.get("method") == "tools/call" for m in (msg if isinstance(msg, list) else [msg]))
+
+
 def serve() -> int:
-    """Run the MCP stdio server until stdin closes."""
-    stdin = sys.stdin
-    while True:
-        msg = _read_message(stdin)
-        if msg is None:
-            return 0
-        if msg is _MALFORMED:
-            _write_message({
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": "parse error"},
-            })
-            continue
-        method = msg.get("method")
-        rid = msg.get("id")
-        params = msg.get("params") or {}
+    """Run the MCP stdio server until stdin closes and the last call is answered."""
+    stdin = _utf8_stdin()
+    running: dict[str, threading.Event] = {}         # by request id, as JSON: 1 and "1" differ
 
-        if method == "initialize":
-            _write_message({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": SERVER_INFO,
-                },
-            })
-            continue
+    def run(msg, key: str, cancelled: threading.Event) -> None:
+        try:
+            response = _answer(msg, cancelled.is_set)
+            if response is not None and not cancelled.is_set():       # the client expects none after a cancel
+                _write_message(response)
+        finally:
+            running.pop(key, None)
 
-        if method in ("notifications/initialized", "notifications/cancelled"):
-            continue  # notifications: no response
-
-        if method == "tools/list":
-            _write_message({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
-            continue
-
-        if method == "tools/call":
-            name = params.get("name", "")
-            args = params.get("arguments") or {}
-            # Per-tool ACL (fx permission slice): a deny rule blocks the call
-            # before it runs; ask baseline defaults to deny for sensitive tools.
-            if _acl_denies(name, args):
-                _write_message({
-                    "jsonrpc": "2.0",
-                    "id": rid,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(
-                            {"error": f"permission denied for tool {name!r}"},
-                            indent=2)}],
-                        "isError": True,
-                    },
-                })
+    with ThreadPoolExecutor(MAX_CALLS, thread_name_prefix="mcp") as pool:
+        while (msg := _read_message(stdin)) is not None:
+            if _calls_tool(msg):
+                key = json.dumps(msg.get("id")) if isinstance(msg, dict) else f"batch {id(msg)}"
+                running[key] = cancelled = threading.Event()
+                pool.submit(run, msg, key, cancelled)
                 continue
-            # Enforce the tool's own schema bounds (required/types/minmax/enum)
-            # before dispatch, so out-of-range or malformed args never reach the
-            # engine with unvalidated values.
-            err = _validate_args(name, args)
-            if err is not None:
-                _write_message({
-                    "jsonrpc": "2.0",
-                    "id": rid,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(
-                            {"error": err}, indent=2)}],
-                        "isError": True,
-                    },
-                })
-                continue
-            try:
-                payload, is_error = _handle_tool(name, args)
-            except Exception as e:  # noqa: BLE001 — report tool crashes as MCP results
-                payload, is_error = {"error": str(e)}, True
-            _write_message({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
-                    "isError": is_error,
-                },
-            })
-            continue
-
-        if method == "ping":
-            _write_message({"jsonrpc": "2.0", "id": rid, "result": {}})
-            continue
-
-        if rid is not None:
-            _write_message({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "error": {"code": -32601, "message": f"method not found: {method}"},
-            })
+            if isinstance(msg, dict) and msg.get("method") == "notifications/cancelled":
+                params = msg.get("params")
+                if isinstance(params, dict) and (call := running.get(json.dumps(params.get("requestId")))):
+                    call.set()
+            if (response := _answer(msg)) is not None:
+                _write_message(response)
+    return 0
 
 
 def main() -> None:

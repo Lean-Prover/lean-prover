@@ -1,0 +1,518 @@
+"""Run Lean inside the project that owns a file.
+
+``prove`` always works in the bundled ``lean/`` project. The file commands
+(``fill``, ``check``, ``disprove``, ``shorten``) work on the user's own files, so
+they need that project's Lean version, options and dependencies. This module
+finds the project, asks Lake for its settings, and runs our helper program
+``leantools/ProverTool.lean`` there.
+
+Everything we write goes to ``.lake/prover/`` inside the project: Lake's own
+build folder, ignored by git and writable under ``PROVER_SANDBOX``.
+"""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+
+from .lean import busy, kill_group, run_group, sandbox_cmd
+
+TOOL = Path(__file__).resolve().parent / "leantools" / "ProverTool.lean"
+_LAKEFILES = ("lakefile.toml", "lakefile.lean")
+PLAIN_SETUP = {"isModule": False, "importArts": {}, "dynlibs": [], "plugins": [], "options": {}}
+_lock = threading.Lock()
+_projects: dict[tuple, Project] = {}
+
+
+class LeanToolError(RuntimeError):
+    """Lean could not be used here. The message says what to do about it."""
+
+
+class LeanCrash(LeanToolError):
+    """Lean died of the request."""
+
+
+class LeanTimeout(LeanToolError):
+    """Lean works here, but this file took too long."""
+
+
+@dataclass(frozen=True, slots=True)
+class Project:
+    """A Lake project, ready to run its own version of Lean."""
+
+    root: Path
+    env: dict[str, str]
+    lean: str
+
+    def run(self, args: list[str], timeout: float,
+            extra_path: Path | None = None) -> tuple[int, str, str]:
+        env = dict(self.env)
+        if extra_path is not None:
+            env["LEAN_PATH"] = os.pathsep.join(filter(None, [str(extra_path), env.get("LEAN_PATH", "")]))
+        return run_group([self.lean, *args], self.root, timeout, env)
+
+    def own_modules(self) -> list[str]:
+        """How the names of the project's own modules start, such as `Demo` for `Demo.Basic`."""
+        folders = [self.root, *(d for d in self._folders() if any(d.glob("*.lean")))]
+        return sorted({*(f.stem for d in folders for f in d.glob("*.lean")), *(d.name for d in folders[1:])})
+
+    def source(self, module: str) -> Path | None:
+        """The file of a module of the project, of a package that it uses, or of Lean itself."""
+        path = Path(*module.split(".")).with_suffix(".lean")
+        others = [*sorted((self.root / ".lake" / "packages").glob("*")), Path(self.lean).parents[1] / "src" / "lean"]
+        return next((f for d in (self.root, *self._folders(), *others) if (f := d / path).is_file()), None)
+
+    def sources(self) -> dict[Path, list[str]]:
+        """The Lean files of the project, with the names each one could have as a module."""
+        found = {}
+        for folder, inner, files in os.walk(self.root):
+            inner[:] = sorted(d for d in inner if not d.startswith(".") and d not in ("lake-packages", "build", "tmp"))
+            for file in sorted(files):
+                if file.endswith(".lean") and file not in _LAKEFILES:
+                    path = Path(folder, file)
+                    parts = path.relative_to(self.root).with_suffix("").parts
+                    found[path] = [".".join(parts[i:]) for i in range(len(parts))]
+        return found
+
+    def compiled(self) -> dict[str, list[Path]]:
+        """The modules of the project that were built, with the files Lean made of each."""
+        base = self.root / ".lake" / "build" / "lib" / "lean"
+        return {".".join(f.relative_to(base).with_suffix("").parts):
+                [f, *(more for part in ("server", "private") if (more := f.with_name(f"{f.name}.{part}")).exists())]
+                for f in sorted(base.rglob("*.olean"))}
+
+    def manifest(self) -> str:
+        """Which revision of every package the project uses."""
+        try:
+            return (self.root / "lake-manifest.json").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    def states(self, modules: Iterable[str]) -> dict[str, str]:
+        """Those of the modules that can change, with the time they were compiled: the
+        project's own, and those of packages in a folder nearby."""
+        near: list[str] = []
+        with suppress(ValueError, AttributeError):
+            near = [p["dir"] for p in json.loads(self.manifest() or "{}").get("packages", []) if p.get("type") == "path"]
+        found = {}
+        for folder in (self.root / d / ".lake" / "build" / "lib" / "lean" for d in (".", *near)):
+            with suppress(OSError):
+                begin = {f.name.partition(".")[0] for f in folder.iterdir()}
+                for m in modules:
+                    path = m.replace("«", "").replace("»", "")
+                    if path.partition(".")[0] in begin:
+                        with suppress(OSError):
+                            found[m] = str((folder / f"{path.replace('.', '/')}.olean").stat().st_mtime_ns)
+        return found
+
+    def _folders(self) -> list[Path]:
+        try:
+            return sorted(d for d in self.root.iterdir() if d.is_dir() and not d.name.startswith((".", "lake-packages", "build")))
+        except OSError:
+            return []
+
+    @contextmanager
+    def workdir(self) -> Iterator[Path]:
+        """A scratch folder that is gone afterwards."""
+        base = self.root / ".lake" / "prover"
+        base.mkdir(parents=True, exist_ok=True)
+        for old in base.glob("run-*"):        # left behind by a run that was killed
+            try:
+                if time.time() - old.stat().st_mtime > 86_400:
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError:
+                pass
+        with tempfile.TemporaryDirectory(prefix="run-", dir=base, ignore_cleanup_errors=True) as tmp:
+            yield Path(tmp)
+
+
+def bundled_root() -> Path:
+    """The project shipped with prover, which has Mathlib."""
+    from .prover_loop import _resolve_lean_dir
+
+    return _resolve_lean_dir()
+
+
+def find_root(path: Path) -> Path:
+    """The Lake project a file belongs to; the bundled one for loose files."""
+    for folder in path.resolve().parents:
+        if any((folder / name).exists() for name in _LAKEFILES):
+            return folder
+    return bundled_root()
+
+
+def open_project(path: Path) -> Project:
+    """Ask Lake how to run Lean for `path`. Cached until the project changes."""
+    root = find_root(path)
+    stamp = tuple(f.stat().st_mtime_ns if (f := root / name).exists() else 0
+                  for name in (*_LAKEFILES, "lake-manifest.json", "lean-toolchain"))
+    key = (root, stamp)
+    with _lock:
+        if key in _projects:
+            return _projects[key]
+    if not root.is_dir():
+        raise LeanToolError(f"no Lean project found for {path}")
+    code, out, err = run_group(["lake", "env"], root, 180)
+    env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if code != 0 or not env.get("LEAN"):
+        if "failed to launch" in err:
+            raise LeanToolError("`lake` was not found: install Lean from https://lean-lang.org/install/")
+        raise LeanToolError(f"Lake could not open the project in {root}:\n{err.strip()[-1500:]}")
+    project = Project(root, {**os.environ, **env}, env["LEAN"])
+    with _lock:
+        _projects[key] = project
+    return project
+
+
+def file_setup(project: Project, path: Path) -> dict:
+    """The options and plugins Lake would compile `path` with.
+
+    Also makes sure its imports are built. Slow in a project with Mathlib, so
+    ask once per command. The bundled project uses no special options.
+    """
+    if project.root == bundled_root():
+        return dict(PLAIN_SETUP)
+    code, out, err = run_group(["lake", "setup-file", str(path.resolve()), "--no-build"], project.root, 300)
+    for line in out.splitlines():
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                break
+    if "no-build" in err or "out-of-date" in err or code == 3:
+        raise LeanToolError(f"the files {path.name} imports are not built yet: "
+                            f"run `lake build` in {project.root} first")
+    raise LeanToolError(f"Lake could not set up {path.name}:\n{(err or out).strip()[-1500:]}")
+
+
+_UNBUILT_RE = re.compile(r"unknown module prefix '([^']+)'|object file '[^']+' of module (\S+) does not exist")
+
+
+def _plain(text: str, root: Path) -> str:
+    """Lean lists every folder it looked in when an import is missing: say what to do instead."""
+    missing = _UNBUILT_RE.search(text)
+    return (f"`{missing[1] or missing[2]}` is imported but not built: run `lake build` in {root}. "
+            "A new library also needs an entry in the lakefile.") if missing else text
+
+
+@dataclass(frozen=True, slots=True)
+class Compiled:
+    """The result of compiling one file: messages, and whether it succeeded."""
+
+    ok: bool
+    messages: list[dict]
+
+    def errors(self) -> list[dict]:
+        return [m for m in self.messages if m["severity"] == "error"]
+
+
+def compile_file(project: Project, source: Path, setup: dict, module: str, out_dir: Path,
+                 timeout: float) -> Compiled:
+    """Compile `source` to ``<out_dir>/<module>.olean`` with Lean itself."""
+    make_room()
+    plan = {**setup, "name": module}
+    plan.pop("package", None)
+    setup_file = out_dir / f"{module}.setup.json"
+    setup_file.write_text(json.dumps(plan), encoding="utf-8")
+    code, out, err = project.run(
+        ["--json", f"--root={source.parent}", f"--setup={setup_file}", "-o", str(out_dir / f"{module}.olean"), str(source)], timeout)
+    messages = []
+    for line in out.splitlines():
+        try:
+            m = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(m, dict) and "severity" in m:
+            pos = m.get("pos") or {}
+            messages.append({"severity": m["severity"], "line": pos.get("line", 0),
+                             "col": pos.get("column", 0), "text": _plain(m.get("data", ""), project.root)})
+    if code != 0 and not any(m["severity"] == "error" for m in messages):
+        messages.append({"severity": "error", "line": 0, "col": 0,
+                         "text": (err or out).strip()[-1500:] or f"Lean stopped with exit code {code}"})
+    return Compiled(code == 0, messages)
+
+
+def _cache_dir() -> Path:
+    from .paths import ProverPaths
+
+    return ProverPaths().config_dir / "cache" / "leantool"
+
+
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """Let one process at a time through."""
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    with path.open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def _tool_dir(project: Project) -> Path:
+    """Compile the helper once per Lean version; later runs load it at once."""
+    stamp = hashlib.sha256(TOOL.read_bytes() + project.lean.encode()).hexdigest()[:20]
+    home = _cache_dir() / stamp
+    olean = home / "ProverTool.olean"
+    if olean.exists():
+        return home
+    home.mkdir(parents=True, exist_ok=True)
+    with file_lock(home / ".lock"):
+        if olean.exists():                    # another process was faster
+            return home
+        (home / "Run.lean").write_text("import ProverTool\n", encoding="utf-8")
+        partial = home / f"partial-{os.getpid()}.olean"
+        # Our own code: no sandbox, which could not write to the cache.
+        code, out, err = run_group([project.lean, f"--root={TOOL.parent}", "-o", str(partial), str(TOOL)],
+                                   project.root, 600, project.env, sandbox="off")
+        if code != 0:
+            partial.unlink(missing_ok=True)
+            raise LeanToolError(f"prover's Lean helper does not work with this Lean version "
+                                f"({project.lean}):\n{(out + err).strip()[:1500]}")
+        partial.replace(olean)
+    return home
+
+
+# ---- helpers that stay open ----
+#
+# Loading Mathlib takes longer than most requests. A helper keeps the imports of
+# one file loaded and answers request after request. Only searching happens there:
+# a finished proof is always checked again in a fresh process.
+
+MAX_HELPERS = 3
+HELPER_MEMORY = 4.5          # GB: Mathlib takes 2, the index `exact?` builds almost as much again
+MAX_REQUESTS = 80            # then start afresh, before memory adds up,
+MAX_MEMORY = 7               # and also after a problem that took this many GB: only the end of the process frees them
+IDLE_SECONDS = 600
+
+
+class _Helper:
+    """One `ProverTool --serve` process."""
+
+    def __init__(self, project: Project, home: Path) -> None:
+        path = os.pathsep.join(filter(None, [str(home), project.env.get("LEAN_PATH", "")]))
+        self.key = (project.root, home)
+        self.requests = 0
+        self.process = subprocess.Popen(
+            sandbox_cmd([project.lean, "--run", str(home / "Run.lean"), "--serve"], project.root), cwd=project.root,
+            env={**project.env, "LEAN_PATH": path}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", start_new_session=True)
+
+    def ask(self, asked: Path, answered: Path, timeout: float) -> bool:
+        """Have one request answered. False when the process did not survive it."""
+        self.requests += 1
+        clock = threading.Timer(timeout, self.close)
+        clock.daemon = True
+        clock.start()
+        try:
+            self.process.stdin.write(f"{asked}\t{answered}\n")
+            self.process.stdin.flush()
+            return any(line.strip() == "answered" for line in self.process.stdout)
+        except (OSError, ValueError):
+            return False
+        finally:
+            clock.cancel()
+
+    def close(self) -> None:
+        kill_group(self.process)
+        for stream in (self.process.stdin, self.process.stdout):
+            with suppress(OSError, ValueError):
+                stream.close()
+        with suppress(subprocess.TimeoutExpired):
+            self.process.wait(5)
+
+
+_idle: list[_Helper] = []
+_busy: set[_Helper] = set()
+_changed = threading.Condition(_lock)       # a helper finished its work or was closed
+
+
+def _gigabytes(file: str, field: str) -> float:
+    with open(file, encoding="utf-8") as fh:
+        return next(int(line.split()[1]) / 1e6 for line in fh if line.startswith(field + ":"))
+
+
+def _memory_left() -> float:
+    """GB for one more helper, once those already open have grown to full size."""
+    opened = [*_idle, *_busy]
+    try:
+        free = _gigabytes("/proc/meminfo", "MemAvailable")
+    except (OSError, StopIteration):        # not Linux: count on half of all memory
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2e9 - HELPER_MEMORY * len(opened)
+    for helper in opened:
+        with suppress(OSError, StopIteration):
+            free -= max(0.0, HELPER_MEMORY - _gigabytes(f"/proc/{helper.process.pid}/status", "RssAnon"))
+    return free
+
+
+def _borrow(project: Project, home: Path) -> _Helper | None:
+    """An idle helper for this project, a new one if there is room for it, else
+    the next one that finishes its work: too many would exhaust the memory."""
+    if os.name == "nt" or os.environ.get("PROVER_LEAN_SERVER", "1") == "0":
+        return None
+    spare = None
+    with _changed:
+        while True:
+            helper = next((h for h in _idle if h.key == (project.root, home)), None)
+            if helper is not None:
+                _idle.remove(helper)
+                break
+            opened = len(_idle) + len(_busy)
+            if opened and (opened >= MAX_HELPERS or _memory_left() < HELPER_MEMORY):
+                if not _idle:
+                    _changed.wait()
+                    continue
+                spare = _idle.pop(0)        # it serves another project
+            try:
+                helper = _Helper(project, home)
+            except OSError:
+                helper = None
+            break
+        if helper is not None:
+            _busy.add(helper)
+    if spare is not None:
+        spare.close()
+    return helper
+
+
+def _worn(helper: _Helper) -> bool:
+    """Is a fresh process better than using this one again?"""
+    try:
+        return helper.requests >= MAX_REQUESTS or _gigabytes(f"/proc/{helper.process.pid}/status", "RssAnon") > MAX_MEMORY
+    except (OSError, StopIteration):        # not Linux, or it has just ended
+        return False
+
+
+def _give_back(helper: _Helper, usable: bool) -> None:
+    usable = usable and not _worn(helper)
+    with _changed:
+        _busy.discard(helper)
+        if usable:
+            _idle.append(helper)
+        _changed.notify_all()
+    if not usable:
+        helper.close()
+        return
+    asked = helper.requests
+
+    def retire() -> None:
+        with _lock:
+            if helper not in _idle or helper.requests != asked:
+                return
+            _idle.remove(helper)
+        helper.close()
+
+    timer = threading.Timer(IDLE_SECONDS, retire)
+    timer.daemon = True
+    timer.start()
+
+
+def make_room() -> None:
+    """End the helpers that wait for work when memory is short, because Lean is
+    about to load all imports once more beside them."""
+    with _changed:
+        spare = _idle[:] if _memory_left() < HELPER_MEMORY else []
+        for helper in spare:
+            _idle.remove(helper)
+        _changed.notify_all()
+    for helper in spare:
+        helper.close()
+
+
+@atexit.register
+def close_helpers() -> None:
+    """End all helper processes."""
+    with _changed:
+        helpers = [*_idle, *_busy]
+        _idle.clear()
+        _busy.clear()
+        _changed.notify_all()
+    for helper in helpers:
+        helper.close()
+
+
+def _ask_helper(project: Project, home: Path, asked: Path, answered: Path, timeout: float) -> bool:
+    """Let an open helper answer. False when a process of its own has to do it."""
+    timeout *= busy()
+    for _ in range(2):
+        helper = _borrow(project, home)
+        if helper is None:
+            return False
+        survived, start = False, time.monotonic()
+        try:
+            survived = helper.ask(asked, answered, timeout)
+        finally:
+            _give_back(helper, survived and '"other imports"' not in _head(answered))
+        if survived and '"other imports"' not in _head(answered):
+            return True
+        if time.monotonic() - start >= timeout:
+            raise LeanTimeout(f"Lean did not answer within {timeout:.0f} s")
+        if not survived:
+            return False
+    return False
+
+
+def _head(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return fh.read(60)
+    except OSError:
+        return ""
+
+
+def unfinished(log: str | None) -> list[tuple[int, str]]:
+    """The attempts of a scan that started and did not end, the newest last."""
+    try:
+        lines = Path(log).read_text(encoding="utf-8").splitlines() if log else []
+    except OSError:
+        return []
+    running = []
+    for line in lines:
+        with suppress(json.JSONDecodeError, ValueError):
+            mark, *attempt = json.loads(line)
+            running.append(tuple(attempt)) if mark == "start" else running.remove(tuple(attempt))
+    return running
+
+
+def call(project: Project, request: dict, workdir: Path, timeout: float,
+         extra_path: Path | None = None) -> dict:
+    """Send one request to the helper program and return its answer."""
+    home = _tool_dir(project)
+    asked, answered = workdir / "request.json", workdir / "response.json"
+    asked.write_text(json.dumps(request), encoding="utf-8")
+    answered.unlink(missing_ok=True)
+    code, out, err = 0, "", ""
+    helped = request["command"] in ("scan", "names", "signatures") and _ask_helper(project, home, asked, answered, timeout)
+    if not helped and unfinished(request.get("log")):
+        raise LeanCrash("Lean stopped before answering")       # it would do so again
+    if not helped:
+        answered.unlink(missing_ok=True)
+        path = home if extra_path is None else Path(f"{home}{os.pathsep}{extra_path}")
+        code, out, err = project.run(["--run", str(home / "Run.lean"), str(asked), str(answered)],
+                                     timeout, extra_path=path)
+    try:
+        answer = json.loads(answered.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        detail = (err or out).strip()[-1500:] or f"exit code {code}"
+        if late := re.search(r"timeout after (\d+)", detail):
+            raise LeanTimeout(f"Lean did not answer within {late[1]} s") from None
+        raise LeanCrash(f"Lean stopped before answering: {detail}") from None
+    if "error" in answer:
+        raise LeanToolError(_plain(str(answer["error"]), project.root))
+    for m in answer.get("messages") or []:
+        m["text"] = _plain(m["text"], project.root)
+    return answer

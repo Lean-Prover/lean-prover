@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from .paths import ProverPaths
 
@@ -23,6 +23,41 @@ ProviderKind = Literal["openai_compatible", "anthropic", "openai_codex"]
 
 DEFAULT_PROVIDERS_PATH = "providers.json"
 _LEGACY_MODELS_FILE = "models.json"
+OPENAI_URL = "https://api.openai.com/v1"
+# Sent as the key when none is configured; the SDKs refuse an empty one.
+NO_KEY = "unused"
+
+
+def host_is_under(url: str, *domains: str) -> bool:
+    """Whether ``url`` is https on one of ``domains`` or a subdomain of it."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    return parts.scheme == "https" and any(
+        host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def same_origin(a: str, b: str) -> bool:
+    try:
+        one, two = urlsplit(a), urlsplit(b)
+        return bool(one.hostname) and (
+            (one.scheme, one.hostname, one.port) == (two.scheme, two.hostname, two.port))
+    except ValueError:
+        return False
+
+
+def vendor_env_key(vendor: str, base_url: str | None) -> str | None:
+    """``OPENAI_API_KEY`` or ``ANTHROPIC_API_KEY``, if ``base_url`` may have it.
+
+    The key belongs to the vendor's own hosts (the default without a URL) and
+    to the endpoint ``<VENDOR>_BASE_URL`` names. No other host may receive it.
+    """
+    env_url = os.environ.get(f"{vendor.upper()}_BASE_URL", "")
+    if base_url and not host_is_under(base_url, f"{vendor}.com") and not same_origin(base_url, env_url):
+        return None
+    return os.environ.get(f"{vendor.upper()}_API_KEY") or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,19 +102,13 @@ class ProviderConfig:
 
     @property
     def effective_api_key(self) -> str | None:
-        """Resolve the API key: explicit > env var > env_key-configured var."""
+        """Explicit key > the provider's own env variable > the vendor's key,
+        the last one only for hosts it belongs to (see ``vendor_env_key``)."""
         if self.api_key:
             return self.api_key
         if self.env_key and os.environ.get(self.env_key):
-            return os.environ.get(self.env_key)
-        if not self.env_key and self.base_url:
-            # OpenAI-compatible defaults: OPENAI_API_KEY for direct OpenAI.
-            for candidate in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
-                if candidate == "OPENAI_API_KEY" and os.environ.get(candidate):
-                    return os.environ.get(candidate)
-                if candidate == "OPENAI_BASE_URL" and self.base_url and "openai" in self.base_url:
-                    return os.environ.get("OPENAI_API_KEY")
-        return None
+            return os.environ[self.env_key]
+        return vendor_env_key("anthropic" if self.kind == "anthropic" else "openai", self.base_url)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,6 +126,7 @@ class ProviderConfig:
     def from_dict(cls, data: dict[str, Any]) -> ProviderConfig:
         d = data or {}
         compat = d.get("compat") or {}
+        window = d.get("max_context_window")
         return cls(
             name=str(d.get("name") or ""),
             kind=str(d.get("kind") or "openai_compatible"),  # type: ignore[assignment]
@@ -105,7 +135,7 @@ class ProviderConfig:
             env_key=str(d.get("env_key") or ""),
             headers=dict(d.get("headers") or {}),
             compat=OpenAICompatibleConfig.from_dict(compat if isinstance(compat, dict) else {}),
-            max_context_window=d.get("max_context_window"),
+            max_context_window=window if isinstance(window, int) else None,
         )
 
 
@@ -135,35 +165,44 @@ def provider_settings_from_json(data: dict[str, Any]) -> list[ProviderConfig]:
         for profile in profiles:
             if not isinstance(profile, dict) or not profile.get("name"):
                 continue
+            window = profile.get("context_window")
             providers.append(
                 ProviderConfig(
                     name=str(profile["name"]),
                     kind="openai_compatible",
                     base_url=str(profile.get("base_url") or ""),
                     api_key=profile.get("api_key") or None,
-                    max_context_window=profile.get("context_window"),
+                    # Documented: a profile without a key uses OPENAI_API_KEY.
+                    env_key="OPENAI_API_KEY",
+                    max_context_window=window if isinstance(window, int) else None,
                 )
             )
     return providers
 
 
+def _read_json(path: Path) -> Any:
+    """Parsed file, or None when it is missing or unreadable."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError, OSError):
+        return None
+
+
+def _saved_providers() -> list[ProviderConfig] | None:
+    """providers.json, or None when there is no readable one."""
+    data = _read_json(provider_settings_path())
+    return provider_settings_from_json(data) if isinstance(data, dict) else None
+
+
 def load_provider_settings() -> list[ProviderConfig]:
     """Load persisted provider configs (falls back to legacy models.json)."""
-    path = provider_settings_path()
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return provider_settings_from_json(data)
-        except (json.JSONDecodeError, OSError):
-            pass
-    legacy = ProverPaths().config_dir / _LEGACY_MODELS_FILE
-    if legacy.exists():
-        try:
-            return provider_settings_from_json(json.loads(legacy.read_text(encoding="utf-8")))
-        except (json.JSONDecodeError, OSError):
-            pass
-    return []
+    saved = _saved_providers()
+    if saved is not None:
+        return saved
+    if os.environ.get("PROVER_PROVIDERS_PATH"):
+        return []
+    legacy = _read_json(ProverPaths().config_dir / _LEGACY_MODELS_FILE)
+    return provider_settings_from_json(legacy) if isinstance(legacy, dict) else []
 
 
 def save_provider_settings(providers: list[ProviderConfig]) -> Path | None:
@@ -177,16 +216,29 @@ def save_provider_settings(providers: list[ProviderConfig]) -> Path | None:
     try:
         if path.exists():
             bak = path.with_suffix(".json.bak")
-            shutil.copyfile(path, bak)
-            # copyfile does not carry permissions; the backup holds api_key.
+            existing_bytes = path.read_bytes()
+            bak_fd, bak_tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".providers-bak-", suffix=".tmp")
             try:
-                os.chmod(bak, 0o600)
-            except OSError:
-                bak.unlink(missing_ok=True)
+                os.chmod(bak_tmp, 0o600)
+                with os.fdopen(bak_fd, "wb") as bf:
+                    bf.write(existing_bytes)
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                os.replace(bak_tmp, bak)
+            except BaseException:
+                if os.path.exists(bak_tmp):
+                    try:
+                        os.unlink(bak_tmp)
+                    except OSError:
+                        pass
+                raise
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".providers-", suffix=".tmp")
         try:
+            os.chmod(tmp, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 file.write(body)
+                file.flush()
+                os.fsync(file.fileno())
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
@@ -214,7 +266,7 @@ def _default_provider_configs() -> list[ProviderConfig]:
         ProviderConfig(
             name="openai",
             kind="openai_compatible",
-            base_url="https://api.openai.com/v1",
+            base_url=OPENAI_URL,
             env_key="OPENAI_API_KEY",
             compat=OpenAICompatibleConfig(
                 reasoning_effort=True,
@@ -225,7 +277,7 @@ def _default_provider_configs() -> list[ProviderConfig]:
         ProviderConfig(
             name="anthropic",
             kind="anthropic",
-            base_url="https://api.anthropic.com",
+            base_url=os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com",
             env_key="ANTHROPIC_API_KEY",
         ),
         ProviderConfig(
@@ -250,16 +302,24 @@ def _default_provider_configs() -> list[ProviderConfig]:
 
 
 def effective_provider_configs() -> list[ProviderConfig]:
-    """Persisted configs, falling back to built-in defaults when empty."""
+    """Persisted configs, then the built-in ones they do not replace."""
     persisted = load_provider_settings()
-    if persisted:
-        return persisted
-    return _default_provider_configs()
+    names = {p.name for p in persisted}
+    return [*persisted, *(p for p in _default_provider_configs() if p.name not in names)]
 
 
 def provider_config_from_name(name: str) -> ProviderConfig | None:
     """Look up a provider by name across persisted + built-in configs."""
     for provider in effective_provider_configs():
         if provider.name == name:
+            return provider
+    return None
+
+
+def provider_config_for_url(base_url: str) -> ProviderConfig | None:
+    """The providers.json or built-in provider at exactly this address."""
+    wanted = base_url.rstrip("/")
+    for provider in [*(_saved_providers() or []), *_default_provider_configs()]:
+        if wanted and provider.base_url.rstrip("/") == wanted:
             return provider
     return None

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from textual.events import Paste
@@ -83,14 +84,14 @@ async def test_vim_queue_works_without_search() -> None:
 
 
 @pytest.mark.anyio
-async def test_run_remaining_uses_active_pool_and_proved_ids() -> None:
+async def test_run_remaining_uses_active_pool_and_outcomes() -> None:
     app = ProverApp()
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         app.problems = list(PROBLEMS)
         app._search_text = ""
         app._filtered_problems = []
-        app._proved_ids = {"thm1", "thm3"}
+        app.outcomes = {"thm1": "proved", "thm3": "proved"}
         app._run_problems = lambda problems, workers: None  # type: ignore[method-assign]
         app._start_run = lambda problems: app._queued_prompts.extend(
             p["statement"] for p in problems
@@ -110,8 +111,35 @@ async def test_status_remaining_uses_active_pool() -> None:
         app.problems = list(PROBLEMS)
         app._search_text = ""
         app._filtered_problems = []
-        app.counts = {"proved": 1, "failed": 0, "stopped": 0}
+        app.outcomes = {PROBLEMS[0]["id"]: "proved"}
         assert "remaining 4" in app._status_text()
+
+
+@pytest.mark.anyio
+async def test_trying_a_problem_again_does_not_count_it_twice() -> None:
+    app = ProverApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.problems, app._search_text, app._filtered_problems = list(PROBLEMS), "", []
+        first, second = PROBLEMS[0]["id"], PROBLEMS[1]["id"]
+        for pid, status in [(first, "failed"), (first, "proved"), (first, "failed"), (second, "stopped")]:
+            app._finish_row(pid, status, SimpleNamespace(proved=status == "proved", proof=""))
+        # A proof stays a proof, and what is not proved can be run again.
+        assert app.counts == {"proved": 1, "failed": 0, "stopped": 1}
+        assert f"remaining {len(PROBLEMS) - 1}" in app._status_text()
+        assert [p["id"] for p in app._not_proved_yet()] == [p["id"] for p in PROBLEMS[1:]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key, shown", [("", "no model"), ("sk-test", "gpt-4o")])
+async def test_a_model_that_cannot_be_asked_is_not_shown(monkeypatch, key, shown) -> None:
+    monkeypatch.setenv("PROVER_MODEL", "gpt-4o")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    app = ProverApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        assert f" · {shown} · " in app._status_text()
 
 
 @pytest.mark.anyio
@@ -205,6 +233,55 @@ async def test_models_delete_confirms(monkeypatch, tmp_path) -> None:
         await pilot.press("y")
         await pilot.pause()
         assert [p.name for p in models_mod.load_profiles()] == ["m2"]
+
+
+
+@pytest.mark.anyio
+async def test_what_could_not_be_saved_is_not_claimed(monkeypatch, tmp_path) -> None:
+    config = tmp_path / "config"
+    monkeypatch.setenv("PROVER_CONFIG_DIR", str(config))
+    monkeypatch.delenv("PROVER_MODEL", raising=False)
+    models_mod.save_store(active="m1", profiles=[models_mod.ModelProfile(name=n) for n in ("m1", "m2")])
+    said: list[tuple[str, str]] = []
+    app = ProverApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.action_models()
+        await pilot.pause()
+        config.rename(tmp_path / "moved")
+        config.write_text("a file where the folder was")
+        for widget in (app, app.screen):
+            monkeypatch.setattr(widget, "notify", lambda text, severity="information", **_: said.append((severity, text)))
+        app.screen.query_one(OptionList).highlighted = 1
+        await pilot.pause()
+        app.screen.action_select_profile()
+        app.screen._do_delete_profile("m2")
+        app._submit_prompt("/model m2@openai")
+        app._submit_prompt("/permissions remember deny bash")
+        await pilot.pause()
+    assert [severity for severity, _ in said] == ["error"] * 4, said
+    assert all("could not be written: nothing was saved" in text for _, text in said[:3])
+    assert said[3][1].startswith("permissions not saved: ")
+    config.unlink()
+    (tmp_path / "moved").rename(config)
+    assert [p.name for p in models_mod.load_profiles()] == ["m1", "m2"]
+
+
+
+@pytest.mark.anyio
+async def test_commands_say_what_they_did_once_it_is_done(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.delenv("PROVER_MODEL", raising=False)
+    models_mod.save_store(active="m1", profiles=[models_mod.ModelProfile(name=n) for n in ("m1", "m2")])
+    said: list[str] = []
+    app = ProverApp()
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        monkeypatch.setattr(app, "notify", lambda text, **_: said.append(text))
+        for command in ("/model m2", "/model unknown", "/permissions remember deny bash"):
+            app._submit_prompt(command)
+        await pilot.pause()
+    assert said == ["Model set to m2.", "No profile named unknown — use /models to add one.", "Remembered: deny bash."]
 
 
 # ------------------------------------------------------------- settings screen
@@ -324,7 +401,7 @@ async def test_finish_custom_row_syncs_terminal_title(monkeypatch, tmp_path) -> 
         result = type("R", (), {"proved": True, "proof": "by trivial"})()
         app._finish_custom_row("custom", "proved", result)
         assert calls == [True]
-        assert "custom" in app._proved_ids
+        assert app.outcomes == {"custom": "proved"}
 
 
 # ------------------------------------------------------------- diff stacking

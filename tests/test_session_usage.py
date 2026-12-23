@@ -122,3 +122,12 @@ def test_usage_command_registered_and_dispatches(session) -> None:
     assert result.handled
     assert result.usage_requested
     assert reg.execute(session, "/usage all").usage_requested
+
+def test_a_session_without_a_recorded_model_has_no_price(monkeypatch) -> None:
+    """Pricing it like the model in use today would invent a number."""
+    monkeypatch.setenv("PROVER_MODEL", "gpt-4o")
+    usage = collect_session_usage([{"event": "llm_response", "prompt_tokens": 1000, "completion_tokens": 1000}])
+    assert usage.requests[0].model == "unknown" and usage.requests[0].estimated_cost is None
+    known = collect_session_usage([{"event": "start", "model": "gpt-4o"},
+                                   {"event": "llm_response", "prompt_tokens": 1000, "completion_tokens": 1000}])
+    assert known.requests[0].estimated_cost > 0

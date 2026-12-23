@@ -113,7 +113,7 @@ class StderrUiBridge:
         self._stderr = sys.stderr
 
     def has_ui(self) -> bool:
-        return True
+        return False
 
     def message(self, text: str) -> None:
         print(text, file=self._stderr)
@@ -256,6 +256,8 @@ class ExtensionApi:
         self._context = context
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or name == "retire":
+            raise AttributeError(name)
         return getattr(self._context, name)
 
 

@@ -27,6 +27,8 @@ def cmd_formalize(args: argparse.Namespace) -> int:
     if r.ok:
         print(r.statement)
         print(f"\nok: compiles against Mathlib ({r.attempts} attempt(s))")
+        if r.warning:
+            print(f"warning: {r.warning}")
         return 0
     print(r.statement or "(no statement produced)")
     print(f"\nfailed after {r.attempts} attempt(s): {r.diagnostics[:500]}")
@@ -47,34 +49,14 @@ def cmd_synth(args: argparse.Namespace) -> int:
 def cmd_lean_baseline(args: argparse.Namespace) -> int:
     from ..lean_baseline import main as baseline_main
 
-    rc = baseline_main(["--problems", args.problems, "--out", args.out,
-                        "--tactic", args.tactic,
-                        "--timeout", str(args.timeout),
-                        "--start", str(args.start)])
-    if getattr(args, "validate", False) and rc == 0:
-        import json as _j
-        from pathlib import Path as _P
-
-        from ..prover_loop import _resolve_lean_dir
-        from ..validate import validate_file
-
-        lean_dir = _resolve_lean_dir()
-        try:
-            data = _j.loads(_P(args.out).read_text())
-            results = data.get("results", data) if isinstance(data, dict) else data
-            if isinstance(results, dict) and "results" in data:
-                results = data["results"]
-            for r in results if isinstance(results, list) else []:
-                if r.get("proved"):
-                    lf = lean_dir / "tmp" / f"Prover_{r.get('id','')}.lean"
-                    if not lf.exists():
-                        lf = lean_dir / "src" / "Prover.lean"
-                    vr = validate_file(lf, lean_dir, expected_signature=r.get("statement",""))
-                    if not vr.ok:
-                        print(f"  validate fail {r.get('id')}: {vr.reason}")
-        except Exception as e:  # noqa: BLE001
-            print(f"validate error: {e}")
-    return rc
+    argv = ["--problems", args.problems, "--tactic", args.tactic, "--timeout", str(args.timeout), "--start", str(args.start)]
+    for flag in ("out", "parallel", "search_budget", "search_depth", "results", "report_only"):
+        value = getattr(args, flag, None)
+        if value is not None:
+            argv += [f"--{flag.replace('_', '-')}", str(value)]
+    if getattr(args, "resume", False):
+        argv.append("--resume")
+    return baseline_main(argv)
 
 
 def cmd_lean_synth(args: argparse.Namespace) -> int:
@@ -135,9 +117,8 @@ def cmd_tui(args: argparse.Namespace) -> int:
         print("TUI requires the optional 'textual' dependency: pip install 'lean-prover[tui]'")
         return 1
     extensions = getattr(args, "extensions", []) or []
-    if extensions:
-        _preload_extensions(extensions)
-    tui_main(parallel=args.parallel)
+    rt = _preload_extensions(extensions) if extensions else None
+    tui_main(parallel=args.parallel, extension_runtime=rt)
     return 0
 
 

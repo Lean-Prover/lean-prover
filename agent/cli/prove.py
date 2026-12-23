@@ -11,9 +11,33 @@ import argparse
 import json as _json
 import sys
 
-from .common import _lazy_main, _warn_model_mismatch
+from ..events import counterexample
+from ..race import race
+from .common import _lazy_main, _warn_model_mismatch, editor_link, user_notes
 
 _m = _lazy_main()
+
+
+def _run(args: argparse.Namespace, **extra):
+    """Prove ``args.statement`` the way the flags ask for."""
+    options = {"max_steps": args.max_steps, "goal_feedback": not args.no_goal_feedback,
+               "record_session": not args.no_record, "full_file": args.full_file,
+               "adaptive_steps": bool(getattr(args, "adaptive", False)), **extra}
+    if notes := user_notes(args):
+        options["notes"] = notes
+    models = [m.strip() for m in (getattr(args, "models", None) or "").split(",") if m.strip()]
+    if len(models) > 1:
+        return race(_m.prove, args.statement, models, **options)
+    if models:
+        options["model_name"] = models[0]
+    if getattr(args, "n_attempts", 1) > 1:
+        return _m.prove_best_of(args.statement, n_attempts=args.n_attempts, **options)
+    return _m.prove(args.statement, **options)
+
+
+def _exit_code(r) -> int:
+    """0 proved, 1 not proved (or false), 2 the run could not do its work."""
+    return 0 if r.proved else 2 if r.error else 1
 
 
 def cmd_prove(args: argparse.Namespace) -> int:
@@ -24,34 +48,33 @@ def cmd_prove(args: argparse.Namespace) -> int:
     if mode in ("json", "transcript"):
         # Stream output through a renderer instead of the default text summary.
         renderer = create_event_renderer(mode)
-        r = _m.prove(args.statement, max_steps=args.max_steps,
-                     goal_feedback=not args.no_goal_feedback,
-                     record_session=not args.no_record,
-                     full_file=args.full_file, adaptive_steps=args.adaptive,
-                     on_event=renderer.render, verbose=False)
-        ok = renderer.finish()
-        return 0 if ok and r.proved else 1
+        r = _run(args, on_event=renderer.render, verbose=False)
+        renderer.finish()       # what it returns is the last run's result, and there can be several
+        return _exit_code(r)
 
     print(f"Proving:\n{args.statement}\n")
-    if args.n_attempts > 1:
-        r = _m.prove_best_of(args.statement, n_attempts=args.n_attempts,
-                             max_steps=args.max_steps,
-                             goal_feedback=not args.no_goal_feedback,
-                             record_session=not args.no_record,
-                             full_file=args.full_file, adaptive_steps=args.adaptive)
-        print(f"best-of-{len(r.attempts)}: proved={r.proved} attempts={len(r.attempts)}")
-    else:
-        r = _m.prove(args.statement, max_steps=args.max_steps,
-                     goal_feedback=not args.no_goal_feedback,
-                     record_session=not args.no_record,
-                     full_file=args.full_file, adaptive_steps=args.adaptive)
+    r = _run(args)
+    if r.attempts:
+        print(f"best of {len(r.attempts)}" + (f": {r.model}" if r.model and getattr(args, "models", None) else ""))
     print(f"\nproved={r.proved} steps={r.steps} time={r.seconds:.1f}s")
     print(f"tokens: {r.total_tokens} (prompt={r.total_prompt_tokens}, completion={r.total_completion_tokens}) cost≈${r.estimated_cost_usd:.6f}")
     if r.session_path:
         print(f"session: {r.session_path}")
     if r.proved:
         print("\n" + r.proof)
-    return 0 if r.proved else 1
+        if getattr(args, "link", False):
+            print(f"\nOpen in Lean: {editor_link(r.proof)}")
+    elif r.refutation:
+        print(f"\nThis statement is false: {counterexample(r.refutation)}.")
+        if r.refutation.get("lean"):
+            print(f"Lean accepts this refutation:\n\n{r.refutation['lean']}")
+    elif r.error:
+        print(f"prover: {r.error}", file=sys.stderr)
+    elif r.best_attempt:
+        print(f"\nBest attempt:\n{r.best_attempt}")
+        if r.open_goals:
+            print(f"\nStill open:\n{r.open_goals}")
+    return _exit_code(r)
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -61,14 +84,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     stdout (parseable), any human prose goes to stderr so stdout stays clean.
     """
     _warn_model_mismatch()
-    r = _m.prove(
-        args.statement,
-        max_steps=args.max_steps,
-        goal_feedback=not args.no_goal_feedback,
-        record_session=not args.no_record,
-        full_file=args.full_file,
-        adaptive_steps=bool(getattr(args, "adaptive", False)),
-    )
+    r = _run(args, verbose=False)
     payload = {
         "proved": r.proved,
         "steps": r.steps,
@@ -79,6 +95,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
         "cost_usd": round(r.estimated_cost_usd, 6),
         "session": r.session_path,
         "proof": r.proof if r.proved else None,
+        # Only one of these is set, and only when there is no proof.
+        **({"false": r.refutation} if r.refutation else {}),
+        **({"error": r.error} if r.error else {}),
+        **({"best_attempt": r.best_attempt, "open_goals": r.open_goals} if r.best_attempt else {}),
     }
     print(_json.dumps(payload, ensure_ascii=False))
     # Human prose never pollutes stdout when --json is being consumed.
@@ -87,4 +107,4 @@ def cmd_ask(args: argparse.Namespace) -> int:
         f"tokens={r.total_tokens} cost≈${r.estimated_cost_usd:.6f}",
         file=sys.stderr,
     )
-    return 0 if r.proved else 1
+    return _exit_code(r)

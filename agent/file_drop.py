@@ -60,8 +60,11 @@ def _token_to_path(token: str) -> str | None:
         if parsed.netloc not in ("", "localhost"):
             return None
         candidate = unquote(parsed.path)
-    path = Path(candidate)
-    if not path.is_absolute() or not path.exists():
+    try:
+        path = Path(candidate)
+        if not path.is_absolute() or not path.exists():
+            return None
+    except (OSError, ValueError):
         return None
     return candidate
 
