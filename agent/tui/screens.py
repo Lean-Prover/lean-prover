@@ -480,7 +480,7 @@ def build_session_label(sp: Path, rec, recs: list[dict]) -> str:
     stats = calculate_session_stats(recs)
     title = rec.title if rec is not None and rec.title else ""
     try:
-        when = datetime.fromtimestamp(sp.stat().st_mtime).strftime("%m-%d %H:%M")  # noqa: DTZ006 — local-time session display is intentional
+        when = datetime.fromtimestamp(sp.stat().st_mtime).strftime("%m-%d %H:%M")  # local time on purpose
     except OSError:
         when = ""
     label = (f"{mark} {sp.stem:<42} {pid!s:<26} steps={steps} {secs}s"
