@@ -647,7 +647,7 @@ def build_session_label(sp: Path, rec, recs: list[dict]) -> str:
     stats = calculate_session_stats(recs)
     title = rec.title if rec is not None and rec.title else ""
     try:
-        when = datetime.fromtimestamp(sp.stat().st_mtime).strftime("%m-%d %H:%M")
+        when = datetime.fromtimestamp(sp.stat().st_mtime).strftime("%m-%d %H:%M")  # local time on purpose
     except OSError:
         when = ""
     return (f"{mark} {pid}{f'  {title[:40]}' if title else ''}\n"

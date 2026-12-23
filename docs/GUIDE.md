@@ -425,6 +425,22 @@ prover leaderboard --run --name my-model          # run and record
 prover leaderboard --show
 ```
 
+- [x] Core loop + error parsing with source context
+- [x] 100-problem graded benchmark
+- [x] Mathlib wiring
+- [x] Hammer pre-pass (`ring`/`omega`/`linarith`/… before spending LLM tokens)
+- [x] Proof-trace logging + token/cost tracking per problem
+- [x] Per-problem file isolation → parallel benchmark runs (`--parallel N`)
+- [x] Goal-state feedback (not just errors) via Lean LSP (`getInteractiveGoals`)
+- [x] MCP server wrapper (`prover mcp` — tools: prove_theorem, benchmark_score, problems)
+- [x] Local leaderboard (`prover leaderboard --run --show`)
+- [x] TUI: custom prove, session replay, parallel workers, Errors panel
+- [x] Clipboard (tau port: pyperclip + OSC-52 fallback, selection-aware)
+- [x] Slash commands (`/help` `/prove` `/branch <id> [turn]` …, tau pattern)
+- [x] Session resume + branching (index.jsonl, prove --resume from, branch_at)
+- [x] History compaction (failed-attempts summary, tau memory model)
+- [x] Live leaderboard (https://lean-prover.org/#board, served from lean-prover-web / leaderboard.json)
+
 | Problems | File | |
 |---|---|---|
 | Curated | `benchmark/problems.json` | 108: 20 trivial, 30 easy, 30 medium, 28 hard |

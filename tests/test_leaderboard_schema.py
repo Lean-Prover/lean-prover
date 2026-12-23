@@ -12,12 +12,40 @@ REQUIRED_TIER = {"proved", "total"}
 ALLOWED_TIER_NAMES = {"trivial", "easy", "medium", "hard"}
 
 
-@pytest.fixture(scope="module")
-def board():
-    path = Path("leaderboard.json")
-    if not path.exists():
-        pytest.skip("leaderboard.json not generated in this checkout")
-    return json.loads(path.read_text(encoding="utf-8"))
+@pytest.fixture(params=["recorded", "local"])
+def board(request, monkeypatch, tmp_path):
+    """A board written by `prover leaderboard --run`, and your own if you have one.
+
+    leaderboard.json is generated and not in git, so a fresh clone has none.
+    """
+    if request.param == "local":
+        local = Path("leaderboard.json")
+        if not local.exists():
+            pytest.skip("no local leaderboard.json")
+        return json.loads(local.read_text())
+
+    import argparse
+
+    from agent import main as main_mod
+    from agent.problems import statement_hash
+
+    problems = tmp_path / "problems.json"
+    problems.write_text(json.dumps([
+        {"id": f"p{i}", "difficulty": tier,
+         "statement": f"theorem p{i} : True := by\n  sorry"}
+        for i, tier in enumerate(["trivial", "easy", "easy", "medium", "hard"])]))
+
+    def fake_prove_one(pd, *_args, **_kwargs):
+        return {**pd, "statement_hash": statement_hash(pd["statement"]),
+                "proved": pd["difficulty"] != "hard"}, 0, 0.0
+
+    monkeypatch.setattr(main_mod, "_prove_one", fake_prove_one)
+    monkeypatch.setattr(main_mod, "BOARD_FILE", str(tmp_path / "leaderboard.json"))
+    for name in ("model-a", "model-b", "model-a"):  # a second run replaces the first
+        args = argparse.Namespace(run=True, problems=str(problems), max_steps=20,
+                                  name=name, set="nope")
+        assert main_mod._leaderboard_run(args) == 0
+    return json.loads(Path(main_mod.BOARD_FILE).read_text())
 
 
 def test_board_is_a_list(board) -> None:

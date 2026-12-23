@@ -11,6 +11,8 @@ a hand-written recorded session, asserting the resume contract:
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -22,17 +24,31 @@ SEED_SESSION_ID = "20260101-000000-seed"
 STATEMENT = "theorem prover_seed (n : ℕ) : n + 0 = n := by\n  sorry"
 
 
-@pytest.fixture(autouse=True)
-def _real_lean_dir(monkeypatch):
-    """These are true end-to-end tests: the real lake/Mathlib workspace must
-    be used, so undo the conftest-wide PROVER_LEAN_DIR isolation."""
-    import shutil
+MATHLIB = Path(__file__).resolve().parent.parent / "lean" / ".lake" / "packages" / "mathlib"
+needs_lean = pytest.mark.skipif(
+    shutil.which("lake") is None or not MATHLIB.is_dir(),
+    reason="needs Lean and a built lean/ workspace",
+)
 
-    lean_dir = Path(__file__).resolve().parent.parent / "lean"
-    built_support = lean_dir / ".lake" / "build" / "lib" / "lean" / "ProverSupport.olean"
-    if shutil.which("lake") is None or not built_support.exists():
-        pytest.skip("requires installed `lake` and built lean/.lake Mathlib workspace")
-    monkeypatch.delenv("PROVER_LEAN_DIR", raising=False)
+
+@pytest.fixture(autouse=True, params=["scripted", pytest.param("lean", marks=needs_lean)])
+def _build(request, monkeypatch):
+    """Run each test with a scripted build, and again with real Lean where it is built.
+
+    The scripted build accepts only the fake LLM's `ring` answer, so the resume
+    contract is also checked on machines without Lean, such as CI."""
+    if request.param == "lean":
+        # Use the real lake/Mathlib workspace: undo the conftest-wide isolation.
+        monkeypatch.delenv("PROVER_LEAN_DIR", raising=False)
+        return
+
+    def check(lean_file: Path, _lean_dir: Path) -> tuple[bool, str]:
+        if re.search(r"^\s*ring\s*$", lean_file.read_text(), re.MULTILINE):
+            return True, ""
+        return False, f"{lean_file.name}:1:1: error: goals remain\n"
+
+    monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")  # the audit needs real Lean
+    monkeypatch.setattr(loop.lean, "check_file", check)
 
 
 def _seed_session(sessions_dir: Path) -> None:
