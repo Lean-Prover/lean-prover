@@ -30,11 +30,14 @@ const folder = fs.mkdtempSync(path.join(os.tmpdir(), "prover-vscode-"));
 after(() => fs.rmSync(folder, { recursive: true }));
 const fake = path.join(folder, "prover");
 fs.writeFileSync(fake, `#!${process.execPath}
+// Register the stop handler first: a SIGINT that arrives before it would kill
+// the process by default, with no "stopped" marker to observe.
+process.on("SIGINT", () => { fs.writeFileSync(${JSON.stringify(path.join(folder, "stopped"))}, ""); process.exit(130); });
 const fs = require("node:fs"), plan = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(folder, "plan.json"))}));
 fs.appendFileSync(${JSON.stringify(path.join(folder, "calls"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
 if (plan.page) fs.writeFileSync(process.argv[process.argv.indexOf("--map") + 1], plan.page);
 process.stderr.write(plan.says ?? "");
-if (plan.waits) { process.on("SIGINT", () => { fs.writeFileSync(${JSON.stringify(path.join(folder, "stopped"))}, ""); process.exit(130); }); setInterval(() => 0, 1000); }
+if (plan.waits) { setInterval(() => 0, 1000); }
 else { process.stdout.write(typeof plan.out === "string" ? plan.out : JSON.stringify(plan.out ?? "")); process.exitCode = plan.code ?? 0; }
 `, { mode: 0o755 });
 

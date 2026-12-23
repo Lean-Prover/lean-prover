@@ -77,7 +77,8 @@ class LeanLSP:
         self._lock = threading.RLock()
 
     def _send(self, obj: dict) -> None:
-        assert self._proc and self._proc.stdin
+        if self._proc is None or self._proc.stdin is None:
+            return  # no server: callers treat the result as unavailable
         data = json.dumps(obj).encode()
         self._proc.stdin.write(b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
         self._proc.stdin.flush()
@@ -109,6 +110,8 @@ class LeanLSP:
 
     def _read_exact(self, n: int) -> bytes | None:
         """Read exactly `n` bytes; None on EOF or short read (stream lost)."""
+        if self._proc is None or self._proc.stdout is None:
+            return None
         buf = bytearray()
         while len(buf) < n:
             chunk = self._proc.stdout.read(n - len(buf))
@@ -118,7 +121,8 @@ class LeanLSP:
         return bytes(buf)
 
     def _read_msg(self) -> dict | None:
-        assert self._proc and self._proc.stdout
+        if self._proc is None or self._proc.stdout is None:
+            return None  # no server: no message to read
         headers = {}
         line = self._proc.stdout.readline()
         if not line:

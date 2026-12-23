@@ -426,7 +426,7 @@ prover leaderboard --show
 ```
 
 - [x] Core loop + error parsing with source context
-- [x] 100-problem graded benchmark
+- [x] 108-problem graded benchmark
 - [x] Mathlib wiring
 - [x] Hammer pre-pass (`ring`/`omega`/`linarith`/… before spending LLM tokens)
 - [x] Proof-trace logging + token/cost tracking per problem

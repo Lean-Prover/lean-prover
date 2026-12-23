@@ -32,6 +32,7 @@ def test_prepare_filters_sorry_and_writes_chat(tmp_path: Path) -> None:
     assert rec["id"] == "a"
     assert rec["messages"][2]["role"] == "assistant"
     assert launcher.exists() and "torch.cuda.is_available" in launcher.read_text()
+    assert "assert torch.cuda" not in launcher.read_text()  # survives `python -O`
 
 
 def test_extract_tactic_strips_fence_and_header() -> None:

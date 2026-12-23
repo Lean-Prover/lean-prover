@@ -187,17 +187,19 @@ class Result:
 
 
 def _get_lean_file(problem_id: str | None = None, lean_dir: Path | None = None) -> Path:
-    """Get a unique Lean file for this problem. Uses lean/tmp/ for isolation."""
+    """Get a unique Lean file for this problem. Uses lean/tmp/ for isolation.
+
+    Always a scratch file under lean/tmp/ — never the bundled
+    ``src/Prover.lean``, which is a committed library file: a run must not
+    rewrite the repo it works from (a baseline run did, once).
+    """
     root = lean_dir if lean_dir is not None else _resolve_lean_dir()
-    if problem_id:
-        tmp_dir = root / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        # problem_id may come from an untrusted benchmark/MCP source — never
-        # let it escape the tmp dir via `..`/`/` in the filename.
-        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", problem_id)
-        return tmp_dir / f"Prover_{safe}.lean"
-    # Fallback to original single file (for `prove` command)
-    return root / "src" / "Prover.lean"
+    tmp_dir = root / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    # problem_id may come from an untrusted benchmark/MCP source — never
+    # let it escape the tmp dir via `..`/`/` in the filename.
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", problem_id or "interactive")
+    return tmp_dir / f"Prover_{safe}.lean"
 
 
 def _claim_lean_file(path: Path):

@@ -142,6 +142,13 @@ def test_available_models_empty_without_any_endpoint(isolated_config) -> None:
     assert llm.available_models() == []
 
 
+def test_estimate_cost_qwen38_is_free() -> None:
+    """The recorded best model (`Qwen/Qwen3.8-27B`) is free-tier: its cost
+    must not fall through to a paid prefix match."""
+    assert llm._prices("Qwen/Qwen3.8-27B") == (0.0, 0.0, 0.0)
+    assert llm.estimate_cost(1_000_000, 1_000_000, "Qwen/Qwen3.8-27B") == 0.0
+
+
 def test_estimate_cost_longest_prefix_mini() -> None:
     """gpt-4o-mini must not be claimed by the shorter key gpt-4o."""
     mini = llm.estimate_cost(1_000_000, 0, "gpt-4o-mini")

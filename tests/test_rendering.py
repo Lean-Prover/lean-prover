@@ -77,7 +77,8 @@ def test_text_renderer_reports_stopped_run(capsys) -> None:
     assert "stopped by user" in capsys.readouterr().err
 
 
-def test_transcript_renderer_prints_and_styles(capsys) -> None:
+def test_transcript_renderer_prints_and_styles(capsys, monkeypatch) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)  # styling is off when NO_COLOR is set
     r = TranscriptRenderer()
     r.render(_rec("hammer", i=1, total=10, tactic="ring", ok=True))
     r.render(_rec("result", proved=True, steps=1, seconds=1.0))

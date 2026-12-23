@@ -208,6 +208,16 @@ def test_problems_nobody_can_prove_are_left_out(tmp_path) -> None:
 
 # ---- the proof loop ------------------------------------------------------
 
+def test_get_lean_file_always_uses_tmp(tmp_path) -> None:
+    """A run must never rewrite the bundled src/Prover.lean (a baseline run
+    once did). No problem_id still lands in lean/tmp/, not src/."""
+    from agent import prover_loop
+
+    assert prover_loop._get_lean_file("p1", tmp_path) == tmp_path / "tmp" / "Prover_p1.lean"
+    assert prover_loop._get_lean_file(None, tmp_path) == tmp_path / "tmp" / "Prover_interactive.lean"
+    assert prover_loop._get_lean_file("../evil", tmp_path).parent == tmp_path / "tmp"
+
+
 def test_two_runs_do_not_share_a_file(tmp_path) -> None:
     path = tmp_path / "src" / "Prover.lean"
     first, lock = prover_loop._claim_lean_file(path)

@@ -292,7 +292,10 @@ class OpenAICompatibleProvider:
                         yield TextStartEvent(content_index=active_text_idx,
                                              partial=partial)
                     text_block = partial.content[active_text_idx]
-                    assert isinstance(text_block, TextContent)
+                    if not isinstance(text_block, TextContent):
+                        # The index said a text block was open but it is not
+                        # one (corrupt stream): drop the delta, not the run.
+                        continue
                     text_block.text += content_delta
                     yield TextDeltaEvent(content_index=active_text_idx,
                                          delta=content_delta, partial=partial)
@@ -300,9 +303,9 @@ class OpenAICompatibleProvider:
                 for tcd in getattr(delta, "tool_calls", None) or []:
                     if active_text_idx is not None:
                         tb = partial.content[active_text_idx]
-                        assert isinstance(tb, TextContent)
-                        yield TextEndEvent(content_index=active_text_idx,
-                                           content=tb.text, partial=partial)
+                        if isinstance(tb, TextContent):
+                            yield TextEndEvent(content_index=active_text_idx,
+                                               content=tb.text, partial=partial)
                         active_text_idx = None
                     index = getattr(tcd, "index", None)
                     call_id = getattr(tcd, "id", None)
@@ -346,9 +349,9 @@ class OpenAICompatibleProvider:
             # Finalize: close any open text block, then emit tool-call end events.
             if active_text_idx is not None:
                 tb = partial.content[active_text_idx]
-                assert isinstance(tb, TextContent)
-                yield TextEndEvent(content_index=active_text_idx,
-                                   content=tb.text, partial=partial)
+                if isinstance(tb, TextContent):
+                    yield TextEndEvent(content_index=active_text_idx,
+                                       content=tb.text, partial=partial)
                 active_text_idx = None
             for slot in slots:
                 if slot.block is None:

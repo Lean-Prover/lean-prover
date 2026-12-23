@@ -395,6 +395,7 @@ _COST_PER_1M = {
     "Qwen/Qwen3-8B": (0.0, 0.0),
     "Qwen/Qwen3-27B": (0.0, 0.0),
     "Qwen/Qwen3-235B": (0.0, 0.0),
+    "Qwen/Qwen3.8-27B": (0.0, 0.0),  # the free-endpoint name; same family as Qwen3-27B
 }
 
 def _prices(name: str) -> tuple[float, float, float]:

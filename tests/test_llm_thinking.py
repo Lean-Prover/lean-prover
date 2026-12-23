@@ -148,3 +148,16 @@ def test_validate_model_silent_without_endpoint(monkeypatch) -> None:
 
 def test_qwen_context_window() -> None:
     assert llm.context_window_tokens("Qwen/Qwen3.8-27B") == 262_144
+
+
+def test_package_version_matches_pyproject() -> None:
+    """`agent.__version__` and `current_version()` share one source (pyproject).
+
+    Regression: `agent/__init__.py` hardcoded "0.1.0" while `version.py`
+    read pyproject — a bump would have split the two.
+    """
+    import agent
+    from agent.version import current_version
+
+    assert agent.__version__ == current_version()
+    assert agent.__version__ == "0.1.0"

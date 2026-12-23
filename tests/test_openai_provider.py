@@ -161,6 +161,21 @@ async def test_stream_reassembles_tool_call_fragments() -> None:
 
 
 @pytest.mark.anyio
+async def test_stream_text_block_mismatch_does_not_crash() -> None:
+    """A corrupt stream (tool block where the text index points) must not
+    assert-crash the run: the mismatched block is left alone (regression:
+    `assert isinstance(tb, TextContent)` under `python -O` silently wrong)."""
+    p, _ = _provider([
+        _text_delta("hi"),
+        _tool_delta(0, tid="c1", name="lean_check", arguments='{"f": 1}'),
+        _chunk(finish_reason="tool_calls"),
+    ])
+    evs = await _collect(p.stream_response(model="m", system="s", messages=[], tools=[]))
+    assert isinstance(evs[-1], AssistantDoneEvent)
+    assert evs[-1].message.text == "hi"
+
+
+@pytest.mark.anyio
 async def test_stream_forwards_tools_to_api() -> None:
     class _T:
         name = "lsp_goals"

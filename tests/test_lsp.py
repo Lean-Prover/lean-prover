@@ -146,6 +146,18 @@ def test_ensure_started_resets_opened_for_new_process(
         unstarted._proc = None
 
 
+def test_send_and_read_without_a_process_are_noops(unstarted: lsp.LeanLSP) -> None:
+    """No server yet: framing must not assert — callers treat None as unavailable.
+
+    Regression: `_send`/`_read_msg` used `assert self._proc ...`, which
+    disappears under `python -O` and raised AssertionError before that.
+    """
+    unstarted._proc = None
+    unstarted._send({"jsonrpc": "2.0", "method": "x"})  # must not raise
+    assert unstarted._read_msg() is None
+    assert unstarted._read_exact(3) is None
+
+
 def test_kill_clears_opened_flag(unstarted: lsp.LeanLSP, monkeypatch) -> None:
     """The timeout path kills the process group; `_opened` must not survive."""
     unstarted._opened = True

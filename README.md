@@ -6,7 +6,7 @@ type-checks. Ends with ∎
 
 ## Status
 
-Working agent, 100-problem benchmark, interactive TUI, MCP server,
+Working agent, 108-problem benchmark, interactive TUI, MCP server,
 session resume/branching, history compaction, theming, best-of-N search,
 local Mathlib retrieval, autoformalization, synthetic data tooling.
 Current best: **Qwen3.8-27B on Mathlib v4.33.0 scores 68/100**
@@ -97,7 +97,7 @@ prover tui            # explicit; or: prover tui -p 4 (parallel workers)
 #   /         focus search bar
 #   m/Ctrl+O  open model profiles manager
 
-# Run the benchmark (100 theorems, JSON in benchmark/problems.json)
+# Run the benchmark (108 theorems, JSON in benchmark/problems.json)
 prover bench --max-steps 20 --report report.json
 prover bench --parallel 4            # isolation makes parallelism safe
 prover bench --no-goal-feedback      # errors only, no LSP goal state
@@ -282,7 +282,7 @@ leaderboard.json    local score history (prover leaderboard; served by lean-prov
 
 ## Roadmap
 
-- [x] 100-problem graded benchmark (benchmark/problems.json)
+- [x] 108-problem graded benchmark (benchmark/problems.json)
 - [x] Better error-context extraction (surrounding source, not just line:col)
 - [x] Per-problem Lean file isolation (parallel runs)
 - [x] Proof trace logging + cost tracking

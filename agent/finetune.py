@@ -72,7 +72,8 @@ def prepare(sft: Path, chat: Path, launcher: Path) -> int:
 set -euo pipefail
 python - <<'EOF' > /dev/null 2>&1 || { echo "needs CUDA GPU on this box — no fine-tune here"; exit 1; }
 import torch
-assert torch.cuda.is_available()
+if not torch.cuda.is_available():
+    raise SystemExit("no CUDA GPU")
 EOF
 export LEAN_BASE_MODEL="${LEAN_BASE_MODEL:?set to an open chat model}"
 export DATA_FILE="${1:?usage: $0 <train_chat.jsonl>}"
