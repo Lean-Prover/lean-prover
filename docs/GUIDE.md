@@ -341,7 +341,7 @@ TUI, `/local` opens a screen with the same status/configure/doctor/use actions.
 - [x] Slash commands (`/help` `/prove` `/branch <id> [turn]` …, tau pattern)
 - [x] Session resume + branching (index.jsonl, prove --resume from, branch_at)
 - [x] History compaction (failed-attempts summary, tau memory model)
-- [x] Live leaderboard (http://100.96.13.61:8899, self-hosted from lean-prover-web / leaderboard.json)
+- [x] Live leaderboard (https://lean-prover.org/#board, served from lean-prover-web / leaderboard.json)
 
 For the full feature list (best-of-N, beam search, retrieval, routing,
 autoformalization, lemma planning, synthetic data, MiniF2F import, runTactic,
