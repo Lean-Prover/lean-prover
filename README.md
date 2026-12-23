@@ -149,7 +149,7 @@ prover rl-data --problems benchmark/problems.json --n-attempts 3 --out benchmark
 # GRPO fine-tune needs a trainable/GPU policy model — see agent/finetune.py.
 
 # Tests
-pytest tests/        # 741 tests (loop, compaction, session, TUI, commands, baselines)
+pytest tests/        # 753 tests (loop, compaction, session, TUI, commands, baselines)
 ```
 
 ## How it works
@@ -276,7 +276,7 @@ agent/              the agent (Python)
   lean_baseline.py  no-LLM baseline runner (prover lean-baseline)
   synth_lean.py     Lean-proved corpus JSONL writer (prover synth-lean)
 benchmark/          fixed theorem set + runner + import_standard.py + merge_reports.py
-tests/              pytest suite (741 tests)
+tests/              pytest suite (753 tests)
 leaderboard.json    local score history (prover leaderboard; served by lean-prover-web)
 ```
 
