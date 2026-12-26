@@ -177,3 +177,23 @@ def test_a_receipt_without_a_manifest(tmp_path):
     source.write_text("")
     found = check.receipt(leantool.Project(tmp_path, {}, "/toolchains/lean-4.33/bin/lean"), source)
     assert found["lean"] == "lean-4.33" and found["packages"] == {}
+
+
+@needs_lean
+def test_relative_spec_uses_callers_directory(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    root = make_project(tmp_path / "demo")
+    # The project-root file would incorrectly accept the substituted theorem.
+    (root / "Spec.lean").write_text("theorem t : True := by sorry\n")
+    monkeypatch.chdir(root / "Demo")
+    solution, spec = Path("Work.lean"), Path("Spec.lean")
+    solution.write_text("theorem t : True := by trivial\n")
+    spec.write_text("theorem t : False := by sorry\n")
+    report = check.check_path(solution, spec)
+    assert not report.ok and any(f.kind == "statement" for f in report.findings)
+    assert report.spec == "Spec.lean"
+    assert report.receipt["sha256"]["Spec.lean"] == hashlib.sha256(spec.read_bytes()).hexdigest()
+    spec.write_text("theorem t : True := by sorry\n")
+    accepted = check.check_path(solution, spec)
+    assert accepted.ok and accepted.replayed

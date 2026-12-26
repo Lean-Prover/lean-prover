@@ -251,7 +251,7 @@ def check_path(path: Path, against: Path | None = None, *, replay: bool = True,
     before = receipt(project, *files)
 
     def load_spec() -> Module:
-        spec = compile_spec(project, against, setup, workdir, timeout)
+        spec = compile_spec(project, against.resolve(), setup, workdir, timeout)
         if not spec.written():
             raise leantool.LeanToolError(f"{against} states nothing to compare with: it needs named theorems")
         return spec
