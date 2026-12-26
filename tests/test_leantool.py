@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import threading
 from pathlib import Path
@@ -272,3 +273,22 @@ def test_cold_warm_and_rebuilt_imports_agree(tmp_path, monkeypatch):
         assert not solved() and not solved()
     finally:
         leantool.invalidate_project(root)
+
+@pytest.mark.parametrize("error", [errno.EROFS, errno.EACCES, errno.ENOSPC])
+def test_readonly_helper_cache(monkeypatch, tmp_path, error):
+    project = leantool.Project(tmp_path, {}, "/lean")
+    cache = tmp_path / "user-cache"
+
+    def compile_tool(_, path):
+        if path.parent == cache:
+            raise OSError(error, "user cache unavailable")
+        return path
+
+    monkeypatch.setattr(leantool, "strict_sandbox", lambda: False)
+    monkeypatch.setattr(leantool, "_cache_dir", lambda: cache)
+    monkeypatch.setattr(leantool, "_compile_tool", compile_tool)
+    if error == errno.ENOSPC:
+        with pytest.raises(OSError, match="user cache unavailable"):
+            leantool._tool_dir(project)
+    else:
+        assert leantool._tool_dir(project).parent == tmp_path / ".lake/prover"

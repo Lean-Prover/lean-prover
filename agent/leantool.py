@@ -13,6 +13,7 @@ build folder, ignored by git and writable under ``PROVER_SANDBOX``.
 from __future__ import annotations
 
 import atexit
+import errno
 import hashlib
 import json
 import os
@@ -314,7 +315,18 @@ def _tool_dir(project: Project) -> Path:
     """Compile the helper once per Lean version; later runs load it at once."""
     stamp = hashlib.sha256(TOOL.read_bytes() + project.lean.encode()).hexdigest()[:20]
     # Strict workers cannot access the user's cache or write artifacts to it.
-    home = (project.root / ".lake" / "prover" if strict_sandbox() else _cache_dir()) / stamp
+    local = project.root / ".lake" / "prover" / stamp
+    if not strict_sandbox():
+        try:
+            return _compile_tool(project, _cache_dir() / stamp)
+        except OSError as exc:
+            # Agent runners often mount HOME read-only and allow writes only in the project.
+            if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                raise
+    return _compile_tool(project, local)
+
+
+def _compile_tool(project: Project, home: Path) -> Path:
     olean = home / "ProverTool.olean"
     if olean.exists():
         return home
