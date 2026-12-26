@@ -21,6 +21,8 @@ For a single goal, [continue a partial proof](docs/SEARCH.md#continue-a-partial-
 
 To [rename a theorem across modules](docs/REFACTOR.md#rename-a-theorem-across-built-modules), build the project and run `prover rename FILE FULL_NAME NEW_NAME`. Agents can preview the same changes with the `rename_project` action of `refactor`.
 
+Preview [Lean formatting](docs/REFACTOR.md#format-a-lean-file) with `prover format FILE`. Use `--check` in CI or save `--json` output for `prover review`.
+
 ## Connect a coding agent
 
 Run these commands inside a trusted Lake project after installing the CLI.

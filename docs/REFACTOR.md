@@ -46,7 +46,47 @@ check. Build all relevant targets first. Ambiguous ranges, stale builds,
 unsupported syntax and changes to other declarations' types can block a
 rename. No model is required. Project Lean and Lake code runs locally.
 
-## Single-file previews
+## Format a Lean file
+
+Use `prover format` for a read-only diff. Limit it to one declaration with
+`--declaration Calc.leftSide`. If you omit the namespace, the suffix must
+identify exactly one declaration in the file.
+
+```sh
+prover format Demo/First.lean --width 88
+prover format Demo/First.lean --width 88 --json > layout.json
+prover review layout.json --dependents
+```
+
+After inspecting the diff, use `prover review layout.json --dependents --apply`
+to approve it. Rebuild with Lake to refresh the project's compiled modules.
+The usual single-file review is also available without `--dependents`.
+
+For CI, `prover format Demo/First.lean --check` exits 0 for a clean file,
+1 for a verified change and 2 for an error or failed verification. Use the
+same width for preview and CI. The preferred width defaults to 100 and can
+range from 40 to 160. Long tokens or comments may exceed it.
+
+Agents can request the same proposal through `refactor`.
+
+```sh
+prover call refactor '{"path":"Demo/First.lean","action":"format","width":88}' --offline --no-model
+```
+
+Lean formats declaration commands in their original environments. Prover
+preserves text between commands, including imports, namespace boundaries and
+comments. It reparses the entire result and checks syntax trees and comments
+attached to tokens. The final file must compile, match the original declarations,
+pass the axiom audit and replay in the kernel. A failed check blocks approval.
+The result reports the number of declaration commands examined in `declarations`
+and the original starting line of each changed command in `changed_lines`.
+
+This action needs a saved file with named declarations, working imports and
+consistent LF or CRLF endings. It supports strings, docstrings and attributes.
+Lean's formatter can decline custom syntax. Since the whole file is checked,
+even a gap outside the selection can prevent verification.
+
+## Other single-file previews
 
 Use the `refactor` tool from the project workspace. It reads a saved Lean file,
 compiles scratch copies in the same Lake project and returns the proposed
@@ -62,7 +102,7 @@ Treat the original and any inline source as executable Lean code.
 }
 ```
 
-Use a fully qualified declaration name or a unique suffix. Supported
+Use a fully qualified declaration name or a unique suffix. For the actions below other than `format`, supported
 files can have indented declarations, nested namespaces, sections,
 variables, universe declarations, open commands and docstrings. Lean
 checks the source ranges before Prover edits them. Named theorem edits
@@ -76,8 +116,9 @@ in the diff.
 | `extract` | Keep one declaration or a comma-separated selection and transitive local dependencies, including constants used in proof terms. Preserve imports and context commands. See `included` for the resulting names in source order. |
 | `factor` | Supply a fresh `new_name`. Move a typed `have` proof or a tactic gap to a helper theorem and replace its proof with a call. See the examples below. |
 | `rename` | Supply a fresh `new_name`. Change a theorem name and its references. The compiled dependency graph identifies callers. Prover asks Lean's language server to resolve repeated references and accepts edits in this file only. |
+| `format` | Format declarations with Lean and verify the file. See [formatting](#format-a-lean-file) for the CLI and review flow. |
 | `normalize` | Set the keyword to `kind` (default `theorem`, or `lemma` where supported) and trim extra spaces. |
-| `merge` | Pass a second complete file in `source` and omit `declaration`. Both files must compile independently with identical imports and disjoint declarations. |
+| `merge` | Pass a second complete file in `source` and omit `declaration`. Both files must compile independently with disjoint declarations. Use simple imports, one per line. Every import of the second file must already appear in the destination. Import comments are retained. |
 | `exercise` | Replace one proof with `by sorry`. Save the returned source separately. The result lists `intentional_gaps` and always reports `ok: false`. |
 | `repair` | For one failing tactic line, try reflexivity, assumptions, simplification or decidability. Optionally pass a single replacement tactic as `proof`. The original diagnostics are included. |
 

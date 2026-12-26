@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import check, fill, lean, leantool
 
-_ACTIONS = ("extract", "factor", "rename", "normalize", "merge", "exercise", "repair")
+_ACTIONS = ("extract", "factor", "rename", "normalize", "format", "merge", "exercise", "repair")
 TOOL = {
     "name": "refactor",
     "description": ("Preview a checked change to simple top-level Lean declarations. "
@@ -21,10 +21,12 @@ TOOL = {
         "properties": {
             "path": {"type": "string"},
             "action": {"type": "string", "enum": [*_ACTIONS, "rename_project"]},
-            "declaration": {"type": "string", "description": "Name to change. Required except for merge."},
+            "declaration": {"type": "string", "description": "Name to change. Optional for format, omitted for merge."},
             "new_name": {"type": "string", "description": "Fresh simple identifier for rename or factor."},
+            "width": {"type": "integer", "minimum": 40, "maximum": 160,
+                      "description": "Preferred line width for format. Default 100."},
             "kind": {"type": "string", "enum": ["theorem", "lemma"], "description": "For normalize."},
-            "source": {"type": "string", "description": "Second complete file with the same imports, for merge."},
+            "source": {"type": "string", "description": "Second complete file using only imports already present, for merge."},
             "proof": {"type": "string", "description": "One replacement tactic for repair, without 'by'."},
             "base_sha256": {"type": "string"},
         },
@@ -133,14 +135,16 @@ def _proof_steps(project, setup, folder, text, d):
 def _commands(project, setup, folder, text: str, spans: list[_Decl]) -> list[_Decl]:
     """Check every editable span against the parser, also when elaboration failed."""
     commands = _ranges(project, setup, folder, text, "scan")
-    declarations = [c for c in commands if c["kind"] == "Lean.Parser.Command.declaration"]
+    kinds = {"Lean.Parser.Command.declaration", "lemma", "Batteries.Tactic.Lemma.lemmaCmd"}
+    declarations = [c for c in commands if c["kind"] in kinds]
     if len(declarations) != len(spans):
         raise ValueError("could not account for every Lean declaration")
     checked = []
     for d, command in zip(spans, declarations, strict=True):
         start, end = command["start"], command["stop"]
         prefix = lean.mask_comments(text[start:d.start]).lstrip()
-        if start > d.start or end != d.end or (prefix and not _SIMP.fullmatch(prefix)):
+        if (start > d.start or end != d.end or (prefix and not _SIMP.fullmatch(prefix))
+                or (command["kind"] != "Lean.Parser.Command.declaration" and d.kind != "lemma")):
             raise ValueError(f"unexpected declaration boundary on line {d.line}")
         checked.append(replace(d, doc=start))
     return checked
@@ -412,6 +416,72 @@ def repair_spec(project, path, setup, folder, text, declaration) -> str:
     return stub
 
 
+def _merge_sources(text: str, extra: str) -> str:
+    """Reuse the destination's built imports and retain comments on removed imports."""
+    def imports(source):
+        masked = lean.mask_comments(source)
+        for row in re.finditer(r"(?m)^ *(import) +([^\n]*)", masked):
+            name = row[2].strip()
+            if not re.fullmatch(_NAME, name):
+                raise ValueError("merge expects one simple import per line")
+            yield name, row.start(1), row.start(2)
+
+    available = {name for name, _, _ in imports(text)}
+    pieces, cursor = [], 0
+    for name, start, module in imports(extra):
+        if name not in available:
+            raise ValueError(f"merge requires {name} to be imported by the destination")
+        # Only remove the two tokens. A block comment may cross the import line.
+        pieces.append(extra[cursor:start])
+        between = extra[start + len("import"):module]
+        cursor = module + len(name)
+        if between.strip():
+            pieces.append(between)
+        else:
+            while cursor < len(extra) and extra[cursor] == " ":
+                cursor += 1
+    pieces.append(extra[cursor:])
+    newline = "\r\n" if "\r\n" in text else "\n"
+    body = "".join(pieces).replace("\r\n", "\n").lstrip("\n").replace("\n", newline)
+    separator = "" if text.endswith(newline * 2) else newline if text.endswith(newline) else newline * 2
+    return text + separator + body
+
+
+def _format(project, setup, folder, text, args, result):
+    """Use Lean's parser and formatter, independently checking the compiled revision."""
+    width = args.get("width", 100)
+    if type(width) is not int or not 40 <= width <= 160:
+        raise ValueError("expected a line width between 40 and 160")
+    if set(args) - {"path", "action", "width", "declaration", "base_sha256"}:
+        raise ValueError("unexpected arguments for format")
+    clean = text.replace("\r\n", "\n")
+    if "\r" in clean or ("\r\n" in text and clean.count("\n") != text.count("\r\n")):
+        raise ValueError("format requires consistent LF or CRLF line endings")
+    reference = folder / "Reference.lean"
+    reference.write_bytes(clean.encode())
+    spec = check.compile_spec(project, reference, setup, folder, _TIMEOUT)
+    if not spec.written():
+        raise ValueError("expected named declarations to format")
+    request = {"command": "format", "file": str(reference), "options": setup["options"], "width": width}
+    if "declaration" in args:
+        ident = args["declaration"].strip()
+        matches = [c for c in spec.written() if ident and ("." + c["name"]).endswith("." + ident)]
+        if len(matches) != 1:
+            raise ValueError(f"expected one declaration matching {ident}")
+        request["line"] = matches[0]["line"]
+    answer = leantool.call(project, request, folder, _TIMEOUT)
+    changed = answer["source"]
+    if "\r\n" in text:
+        changed = changed.replace("\n", "\r\n")
+    candidate = folder / "Candidate.lean"
+    candidate.write_bytes(changed.encode())
+    report = check.verify(project, candidate, setup, folder, spec=spec)
+    if report.ok and report.replayed is not True:
+        raise ValueError("kernel replay unavailable for formatting")
+    result.update(width=width, declarations=answer["declarations"], changed_lines=answer["changed_lines"])
+    return changed, report
+
+
 def _preview(project, path, setup, folder, text, spans, args, result):
     action = args["action"]
     spans = _commands(project, setup, folder, text, spans)
@@ -425,13 +495,7 @@ def _preview(project, path, setup, folder, text, spans, args, result):
     names = _match(spec, spans)
     if action == "merge":
         extra = args.get("source", "")
-
-        def imports(src):
-            return [line.strip() for line in lean.mask_comments(src).splitlines()
-                    if line.lstrip().startswith("import ")]
-
-        if imports(text) != imports(extra):
-            raise ValueError("merge requires identical imports")
+        changed = _merge_sources(text, extra)
         second = _commands(project, setup, folder, extra, _parse(extra))
         other = folder / "second"
         other.mkdir()
@@ -443,10 +507,6 @@ def _preview(project, path, setup, folder, text, spans, args, result):
         if conflicts:
             raise ValueError(f"conflicting declaration: {min(conflicts)}")
         spec.constants.update(more.constants)
-        body = "".join(line for line, code in zip(extra.splitlines(keepends=True), lean.mask_comments(extra).splitlines(),
-                                                   strict=True) if not code.lstrip().startswith("import "))
-        nl = "\r\n" if "\r\n" in text else "\n"
-        changed = text.rstrip() + nl * 2 + body.lstrip("\r\n")
     else:
         requested, site = args["declaration"], ""
         if action == "factor":
@@ -513,14 +573,19 @@ def handle(path: Path, args: dict) -> dict:
         if args.get("base_sha256", base) != base:
             raise ValueError("source changed since preview")
         action = args.get("action")
-        if action not in _ACTIONS or (action != "merge" and not args.get("declaration")):
+        if "width" in args and action != "format":
+            raise ValueError("width is only available for format")
+        if action not in _ACTIONS or (action not in ("merge", "format") and not args.get("declaration")):
             raise ValueError("expected a supported action and declaration")
-        spans = _parse(text)
+        spans = [] if action == "format" else _parse(text)
         project = leantool.open_project(path)
         before = check.receipt(project, path)
         setup = leantool.file_setup(project, path)
         with project.workdir() as folder:
-            source, report = _preview(project, path, setup, folder, text, spans, args, result)
+            if action == "format":
+                source, report = _format(project, setup, folder, text, args, result)
+            else:
+                source, report = _preview(project, path, setup, folder, text, spans, args, result)
         if before != check.receipt(project, path) or path.read_bytes() != raw:
             raise ValueError("source changed during verification")
         report.file, report.receipt = str(path), before

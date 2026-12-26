@@ -2361,9 +2361,88 @@ unsafe def steps (cache : Cache) (request : Json) : IO Json := do
       ("steps", .arr shown), ("left", Lean.toJson (← goals ctx i.mctxAfter i.goalsAfter))]
   return Json.mkObj [("messages", ← messagesJson messages), ("proofs", .arr proofs)]
 
+/-! ### Formatting saved declarations -/
+
+/-- Source positions may change, but a comment must stay with its token. -/
+private partial def sameComments : Syntax → Syntax → Bool
+  | .node _ _ xs, .node _ _ ys => xs.isEqv ys sameComments
+  | a, b =>
+    match a.getHeadInfo, b.getHeadInfo with
+    | .original l _ r _, .original l' _ r' _ => l.trim == l'.trim && r.trim == r'.trim
+    | .original .., _ | _, .original .. => false
+    | _, _ => true
+
+/-- The incremental parser can put the entire preceding file on the first token.
+That prefix is copied verbatim outside the edit and checked as earlier commands. -/
+private def withoutPrefix (stx : Syntax) : Syntax :=
+  match stx.getHeadInfo with
+  | .original leading pos trailing last =>
+    stx.setHeadInfo (.original { leading with startPos := leading.stopPos } pos trailing last)
+  | _ => stx
+
+/-- Format the declaration alone, leaving whitespace and comments outside its range in place. -/
+private def renderDecl (step : Step) (file : FileMap) (width column : Nat) : IO String := do
+  let scope := step.before.scopes.head!
+  let ctx : Core.Context := { fileName := "format", fileMap := file, options := scope.opts,
+                              currNamespace := scope.currNamespace, openDecls := scope.openDecls }
+  let fmt := Lean.PrettyPrinter.formatCommand (withoutPrefix step.stx.unsetTrailing)
+  let (layout, _) ← fmt.toIO ctx { env := step.before.env }
+  return (layout.pretty width column column).trimAscii.copy
+
+/-- Reparse every command against the environment in which the original was parsed.
+Comparing the syntax trees also detects layout-sensitive changes to tactics. -/
+private def checkLayout (path source : String) (commands : Array Step) : IO Unit := do
+  let inputCtx := Parser.mkInputContext source path
+  let (_, initial, headerMessages) ← Parser.parseHeader inputCtx
+  if headerMessages.hasErrors then throw <| .userError "invalid header after formatting"
+  let mut state := initial
+  for step in commands do
+    let scope := step.before.scopes.head!
+    let (parsed, next, errors) := Parser.parseCommand inputCtx
+      { env := step.before.env, options := scope.opts, currNamespace := scope.currNamespace,
+        openDecls := scope.openDecls } state {}
+    if errors.hasErrors || parsed != step.stx || !sameComments (withoutPrefix parsed) (withoutPrefix step.stx) then
+      let line := (inputCtx.fileMap.toPosition state.pos).line
+      throw <| .userError s!"formatting would change syntax or comments near line {line}"
+    state := next
+
+unsafe def formatDecls (cache : Cache) (request : Json) : IO Json := do
+  let .ok path := request.getObjValAs? String "file" | throw <| .userError "missing file"
+  let width := (request.getObjValAs? Nat "width").toOption.getD 100
+  let selected := (request.getObjValAs? Nat "line").toOption
+  let opts ← parseOptions (request.getObjValD "options")
+  let source ← IO.FS.readFile path
+  let file := FileMap.ofString source
+  let (commands, messages) ← elaborate cache source path opts
+  if messages.hasErrors then throw <| .userError "cannot format a file with elaboration errors"
+  let data := source.toUTF8
+  let mut output := ByteArray.empty
+  let mut cursor := 0
+  let mut lines := #[]
+  let mut count : Nat := 0
+  for step in commands do
+    -- Mathlib and Batteries implement lemma with distinct command parsers.
+    unless step.stx.getKind ∈ [``Parser.Command.declaration, `lemma, `Batteries.Tactic.Lemma.lemmaCmd] do continue
+    let some range := step.stx.getRange? | throw <| .userError "missing declaration range"
+    let pos := file.toPosition range.start
+    if let some line := selected then
+      unless pos.line ≤ line && line ≤ (file.toPosition range.stop).line do continue
+    count := count + 1
+    let rendered ← renderDecl step file width pos.column
+    if rendered.toUTF8 == data.extract range.start.byteIdx range.stop.byteIdx then continue
+    lines := lines.push pos.line
+    output := output ++ data.extract cursor range.start.byteIdx ++ rendered.toUTF8
+    cursor := range.stop.byteIdx
+  if count == 0 || (selected.isSome && count != 1) then
+    throw <| .userError "could not locate declarations to format"
+  let changed := String.fromUTF8! (output ++ data.extract cursor data.size)
+  checkLayout path changed commands
+  return Json.mkObj [("source", changed), ("declarations", count), ("changed_lines", Lean.toJson lines)]
+
 unsafe def dispatch (cache : Cache) (request : Json) : IO Json := do
   match request.getObjValAs? String "command" with
   | .ok "scan" => scan cache request
+  | .ok "format" => formatDecls cache request
   | .ok "names" => names cache request
   | .ok "signatures" => signatures cache request
   | .ok "inspect" => inspect request

@@ -16,6 +16,13 @@ def add_commands(sub) -> None:
 
     inbox.add_commands(sub)
 
+    p = sub.add_parser("format", help="preview Lean formatting and recheck the file")
+    p.add_argument("path", help="Lean file within the workspace")
+    p.add_argument("--declaration", help="limit formatting to one named declaration")
+    p.add_argument("--width", type=int, default=100, help="preferred line width, 40 to 160")
+    p.add_argument("--check", action="store_true", help="exit 1 if formatting would change the file")
+    p.add_argument("--json", action="store_true", help="emit a candidate for prover review")
+    p.set_defaults(fn=format_file)
     p = sub.add_parser("rename", help="preview a theorem rename across built Lake modules")
     p.add_argument("path", help="Lean file that declares the theorem")
     p.add_argument("declaration", help="fully qualified theorem name")
@@ -76,6 +83,30 @@ def initialize(args: argparse.Namespace) -> int:
     if args.dir:
         print(f"export PROVER_LEAN_DIR={shlex.quote(str(path))}")
     return 0
+
+
+def format_file(args: argparse.Namespace) -> int:
+    from .. import mcp
+
+    request = {"action": "format", "path": args.path, "width": args.width}
+    if args.declaration is not None:
+        request["declaration"] = args.declaration
+    result, failed = mcp._call_tool("refactor", request)
+    if failed or not result.get("ok"):
+        findings = result.get("check", {}).get("findings") or []
+        error = result.get("error") or (findings[0]["text"] if findings else "formatting failed verification")
+        if args.json:
+            print(json.dumps({"ok": False, "written": False, "error": error, "findings": findings}))
+            return 2
+        raise ValueError(error)
+    if args.json:
+        print(json.dumps(result))
+    elif result["diff"]:
+        print(result["diff"])
+        print("Preview only. Save the --json output and use prover review to approve changes.")
+    else:
+        print("Already formatted")
+    return int(args.check and bool(result["diff"]))
 
 
 def capabilities(args: argparse.Namespace) -> int:

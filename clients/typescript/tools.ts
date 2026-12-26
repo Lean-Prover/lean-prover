@@ -17,7 +17,7 @@ export interface StdioArguments {
   check_file: { path: string; against?: string }
   disprove: { statement: string }
   find_lemmas: { query: string; path?: string; limit?: number }
-  refactor: { path: string; action: "extract" | "factor" | "rename" | "normalize" | "merge" | "exercise" | "repair" | "rename_project"; declaration?: string; new_name?: string; kind?: "theorem" | "lemma"; source?: string; proof?: string; base_sha256?: string }
+  refactor: { path: string; action: "extract" | "factor" | "rename" | "normalize" | "format" | "merge" | "exercise" | "repair" | "rename_project"; declaration?: string; new_name?: string; width?: number; kind?: "theorem" | "lemma"; source?: string; proof?: string; base_sha256?: string }
   proof_steps: { path: string; line?: number; declaration?: string }
   shorten_proofs: { path: string; declaration?: string; seconds?: number }
   formalize: { text: string; max_attempts?: number }

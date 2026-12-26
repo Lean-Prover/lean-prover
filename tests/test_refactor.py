@@ -224,3 +224,51 @@ def test_factor_generalizes_local_definition(lab):
     out = preview(lab / "Locals.lean", text, action="factor", declaration="twice:stable", new_name="stableHelper")
     assert out["ok"] and out["check"]["replayed"], out.get("error", out.get("check"))
     assert out["factor"]["captured"] == ["n"]
+
+
+def test_merge_preserves_comments_and_destination_line_endings():
+    base = "import Demo.Basic\r\ntheorem a : True := trivial  \r\n"
+    extra = ("import Demo.Basic -- module note\n"
+             "/- import Fake\n   not a command -/\n"
+             "theorem b : True := trivial\n")
+    merged = refactor._merge_sources(base, extra)
+    assert merged == (base + "\r\n-- module note\r\n/- import Fake\r\n   not a command -/\r\n"
+                      "theorem b : True := trivial\r\n")
+    with pytest.raises(ValueError, match="imported by the destination"):
+        refactor._merge_sources(base, "import Other.Basic\ntheorem b : True := trivial")
+    with pytest.raises(ValueError, match="one simple import"):
+        refactor._merge_sources(base, "import Demo.Basic Other.Basic\ntheorem b : True := trivial")
+
+
+@needs_lean
+def test_merge_import_subset_and_conflict(lab):
+    path = lab / "Combine.lean"
+    out = preview(path, EXAMPLE, action="merge", source="theorem extra : True := trivial\n")
+    assert out["ok"] and out["check"]["replayed"], out
+    assert out["source"].startswith(EXAMPLE) and out["source"].count("import Demo.Basic") == 1
+    rejected = preview(path, EXAMPLE, action="merge", source="theorem Sample.swapped : True := trivial\n")
+    assert not rejected["ok"] and "conflicting declaration" in rejected["error"]
+    assert not rejected["diff"] and rejected["source"] == EXAMPLE
+
+
+@pytest.mark.parametrize("kind", ["lemma", "Batteries.Tactic.Lemma.lemmaCmd"])
+def test_resolve_lemma_command_kind(monkeypatch, kind):
+    text = "lemma saved : True := trivial"
+    command = {"kind": kind, "start": 0, "stop": len(text)}
+    monkeypatch.setattr(refactor, "_ranges", lambda *_: [command])
+    decl, = refactor._commands(None, None, None, text, refactor._parse(text))
+    assert decl.kind == "lemma" and decl.name == "saved"
+    unexpected = text.replace("lemma", "theorem")
+    command["stop"] = len(unexpected)
+    with pytest.raises(ValueError, match="unexpected declaration boundary"):
+        refactor._commands(None, None, None, unexpected, refactor._parse(unexpected))
+
+
+def test_merge_multiple_imports_and_interleaved_block_comments():
+    base = "import Demo.Basic\nimport Demo.Second\ntheorem base : True := trivial\n"
+    extra = ("import  /- basic -/ Demo.Basic -- source\n"
+             "import Demo.Second /- shared\n   header -/\ntheorem nextOne : True := trivial\n")
+    merged = refactor._merge_sources(base, extra)
+    assert merged.startswith(base)
+    assert merged.count("import ") == 2
+    assert all(merged.count(note) == 1 for note in ["/- basic -/", "-- source", "/- shared\n   header -/"])
