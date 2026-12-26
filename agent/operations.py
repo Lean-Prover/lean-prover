@@ -288,6 +288,10 @@ def handle(name, args, progress, stop, workspace):
                 "exit_code": code, "stdout": out[-32000:], "stderr": err[-8000:]}
     path = _lean_file(args["path"])
     if name == "refactor":
+        if args["action"] == "rename_project":
+            from . import rename
+
+            return rename.prepare(args, workspace, progress, stop).result
         return refactor.handle(path, args)
     if name == "inspect_position":
         return _inspect(path, args)

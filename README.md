@@ -19,6 +19,8 @@ The last command checks the changes and the built modules that import them, then
 
 For a single goal, [continue a partial proof](docs/SEARCH.md#continue-a-partial-proof) with `try_proofs`. The agent can supply an opening tactic and use Lean's remaining goals to finish it. Run `prover compare-search FILE.lean --explore --attempts 8` to compare five local strategies.
 
+To [rename a theorem across modules](docs/REFACTOR.md#rename-a-theorem-across-built-modules), build the project and run `prover rename FILE FULL_NAME NEW_NAME`. Agents can preview the same changes with the `rename_project` action of `refactor`.
+
 ## Connect a coding agent
 
 Run these commands inside a trusted Lake project after installing the CLI.

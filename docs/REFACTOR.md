@@ -1,5 +1,53 @@
 # Lean refactoring previews
 
+## Rename a theorem across built modules
+
+In a trusted Lake project, first build every target you want checked. Use the
+file that declares the theorem, its full Lean name and a new short identifier.
+For example, if `Demo/First.lean` declares `Calc.leftSide`, run
+
+```sh
+lake build
+prover rename Demo/First.lean Calc.leftSide zeroPlus
+```
+
+Review the diffs, including modules with no text changes. To write, repeat
+the command with `--apply REVISION`, substituting the digest from the preview.
+The CLI repeats verification, matches the revision and checks write permissions
+before replacing files. It attempts to restore earlier files if a later write
+fails. Run `lake build` again after applying. Add `--json` for structured output.
+
+Agents can request the same preview via MCP, RPC, Code Mode or the CLI.
+
+```sh
+prover call refactor '{"action":"rename_project","path":"Demo/First.lean","declaration":"Calc.leftSide","new_name":"zeroPlus"}' --offline --no-model
+```
+
+The result contains `files` with per-module diffs and checks, a `revision`
+and `written: false`. This action accepts an optional `base_sha256` for the
+declaring file. Only the CLI rename command accepts approval. Do not submit
+one file from a rename as a standalone patch.
+
+Prover follows the local import graph from a successful standard
+[Lake build](https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Lake/).
+It regenerates Lean's [reference index](https://lean-lang.org/doc/api/Lean/Server/References.html)
+from saved files. A [rename range](https://lean-lang.org/doc/api/Lean/Server/Watchdog.html#Lean.Server.Watchdog.handleRename)
+can include the namespace. Prover checks the [UTF-16 positions](https://lean-lang.org/doc/api/Lean/Data/Lsp/Utf16.html)
+and changes just the final name. It stages modules in import order, checks the
+original specifications allowing only the requested theorem name to change,
+and requires kernel replay. It then uses fresh references to reverse the edit
+in memory. A call captured by a local variable fails this check even when
+the proof still compiles.
+
+Scope is named theorems and lemmas with simple identifiers in the built
+project, using Lean 4.33 reference index version 5. Unbuilt targets, other
+packages, editor buffers and names constructed dynamically are outside the
+check. Build all relevant targets first. Ambiguous ranges, stale builds,
+unsupported syntax and changes to other declarations' types can block a
+rename. No model is required. Project Lean and Lake code runs locally.
+
+## Single-file previews
+
 Use the `refactor` tool from the project workspace. It reads a saved Lean file,
 compiles scratch copies in the same Lake project and returns the proposed
 `source`, a unified `diff`, the original `base_sha256` and `written: false`.

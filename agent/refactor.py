@@ -14,12 +14,13 @@ _ACTIONS = ("extract", "factor", "rename", "normalize", "merge", "exercise", "re
 TOOL = {
     "name": "refactor",
     "description": ("Preview a checked change to simple top-level Lean declarations. "
+                    "Use rename_project with a fully qualified theorem and new_name to check built importers. "
                     "Never writes. An exercise deliberately fails proof verification."),
     "inputSchema": {
         "type": "object", "required": ["path", "action"],
         "properties": {
             "path": {"type": "string"},
-            "action": {"type": "string", "enum": list(_ACTIONS)},
+            "action": {"type": "string", "enum": [*_ACTIONS, "rename_project"]},
             "declaration": {"type": "string", "description": "Name to change. Required except for merge."},
             "new_name": {"type": "string", "description": "Fresh simple identifier for rename or factor."},
             "kind": {"type": "string", "enum": ["theorem", "lemma"], "description": "For normalize."},
@@ -191,7 +192,7 @@ def _extract(text, selection, spans, spec, uses):
 
 def _semantic_rename(project, path, text, start, short, new):
     """Resolve repeated references with Lean rather than rewriting all matching words."""
-    from .lsp import LeanLSP, apply_text_edits
+    from .lsp import LeanLSP
 
     line = text.count("\n", 0, start)
     prefix = text[text.rfind("\n", 0, start) + 1:start]
@@ -206,16 +207,32 @@ def _semantic_rename(project, path, text, start, short, new):
         if not client.has_revision(text, version) or set(edit) != {"changes"} or set(edit["changes"]) != {client.uri}:
             raise ValueError("rename requires local single-file edits from Lean")
         edits = edit["changes"][client.uri]
-    # Lean can select the entire qualified name. Keep the qualifier in the source.
+    if not edits or any(edit["newText"] != new for edit in edits):
+        raise ValueError("unexpected rename edits from Lean")
+    ranges = []
+    for edit in edits:
+        left, right = edit["range"]["start"], edit["range"]["end"]
+        ranges.append((left["line"], left["character"], right["line"], right["character"]))
+    return rename_edits(text, ranges, short, new)
+
+
+def rename_edits(text, ranges, short, new):
+    """Apply Lean's UTF-16 reference spans while preserving explicit qualifiers."""
+    from .lsp import apply_text_edits
+
     width = len(short.encode("utf-16-le")) // 2
-    for item in edits:
-        left, right = item["range"]["start"], item["range"]["end"]
-        if (left["line"] != right["line"] or right["character"] - left["character"] < width
-                or item["newText"] != new):
+    edits, expected = [], []
+    for line, start, end_line, end in ranges:
+        if line != end_line or start < 0 or end - start < width:
             raise ValueError("unexpected rename range from Lean")
-        left["character"] = right["character"] - width
-    if not edits or apply_text_edits(text, [{**item, "newText": short} for item in edits]) != text:
-        raise ValueError("unexpected text edits from Lean")
+        # If Lean selected a qualifier, check the separating dot as well as the name.
+        dot = "." if start < end - width else ""
+        span = {"start": {"line": line, "character": end - width - len(dot)},
+                "end": {"line": line, "character": end}}
+        expected.append({"range": span, "newText": dot + short})
+        edits.append({"range": span, "newText": dot + new})
+    if apply_text_edits(text, expected) != text:
+        raise ValueError("reference text does not match the theorem name")
     return apply_text_edits(text, edits)
 
 

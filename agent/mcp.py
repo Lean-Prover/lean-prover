@@ -146,7 +146,7 @@ _OUTPUTS = {
     "check_file": {"ok": "boolean"}, "disprove": {"verdict": "string"},
     "find_lemmas": {"lemmas": "array"}, "proof_steps": {"proofs": "array"},
     "shorten_proofs": {"changes": "array"}, "formalize": {"compiled": "boolean", "proved": "boolean"},
-    "refactor": {"ok": "boolean", "source": "string", "written": "boolean"},
+    "refactor": {"ok": "boolean", "source": "string", "written": "boolean", "revision": "string", "files": "array"},
     "inspect_position": {"action": "string"}, "diagnostics": {"compiled": "boolean"},
     "review_patch": {"ok": "boolean", "check": "object"}, "build_project": {"ok": "boolean"},
     "compare_challenge": {"ok": "boolean"}, "code_mode": {"trace": "array"}, "workflow": {"trace": "array"},

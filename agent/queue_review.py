@@ -127,7 +127,7 @@ def _state(project, entries, imports=()):
     return check.receipt(project, *paths)
 
 
-def _stage(original, project, entry, initial_setup, setup, folder, overlay):
+def _stage(original, project, entry, initial_setup, setup, folder, overlay, rename=None):
     """Audit under the original spec, then export a real module for later imports."""
     # The original declaration must retain its meaning even if a preceding
     # proposal changes notation or instances in an imported module.
@@ -139,6 +139,8 @@ def _stage(original, project, entry, initial_setup, setup, folder, overlay):
         reference = folder / "RepairSpec.lean"
         reference.write_bytes(stub.encode())
     spec = check.compile_spec(original, reference, initial_setup, folder, 300)
+    if rename:
+        rename.adjust_spec(setup["name"], spec)
     if entry.changed and not spec.written():
         raise ValueError(f"no named declarations in {entry.path}")
     source = folder / "Candidate.lean"
@@ -152,10 +154,16 @@ def _stage(original, project, entry, initial_setup, setup, folder, overlay):
     out.parent.mkdir(parents=True, exist_ok=True)
     plan = folder / "module.setup.json"
     plan.write_text(json.dumps(setup), encoding="utf-8")
+    index = folder / "Candidate.ilean"
+    flags = ["-i", str(index)] if rename else []
     code, stdout, stderr = project.run(
-        [f"--root={folder}", f"--setup={plan}", "-o", str(out), str(source)], 300)
+        [f"--root={folder}", f"--setup={plan}", "-o", str(out), *flags, str(source)], 300)
     if code or not out.is_file():
         raise ValueError(f"could not rebuild {module}: {(stderr or stdout)[-2000:]}")
+    if rename:
+        if report.replayed is not True:
+            raise ValueError(f"kernel replay unavailable for {module}")
+        rename.validate(entry, module, index)
     return report.as_dict()
 
 
@@ -220,7 +228,7 @@ class Review:
 
 
 def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=False, stop=lambda: False,
-           progress=lambda _: None) -> Review:
+           progress=lambda _: None, rename=None) -> Review:
     """No checkpoint verdict, receipt, diff or module graph is trusted."""
     workspace = workspace or Path.cwd()
     entries = _entries(data, workspace, allow_unchanged=allow_unchanged)
@@ -245,6 +253,10 @@ def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=Fals
                     raise ValueError("permission denied for dependent file")
                 text = path.read_bytes().decode()
                 entries.append(Entry(path, text, text))
+        if rename:
+            if len(selected) != 1 or not graph or any(e.changed or e.repair_declaration for e in entries):
+                raise ValueError("rename requires a single unedited file and dependent discovery")
+            rename = replace(rename, owner=saved_setups[entries[0].path]["name"])
         receipt = _state(project, entries)
         if any(receipt["sha256"][str(e.path)] != digest(e.original) for e in entries):
             raise ValueError("source changed during setup")
@@ -269,6 +281,7 @@ def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=Fals
         receipt = _state(project, entries, imports)
         deps = {k: set(s["importArts"]) & modules.keys() for k, s in setups.items()}
         files = []
+        reviewed = []
         with project.workdir() as folder:
             overlay = folder / "lib"
             overlay.mkdir()
@@ -289,7 +302,10 @@ def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=Fals
                     setup["importArts"][dep] = _redirect(arts, old, overlay)
                 temp = folder / str(index)
                 temp.mkdir()
-                report = _stage(project, staged, entry, initial, setup, temp, overlay)
+                if rename:
+                    entry = rename.propose(project, entry, initial, temp, workspace)
+                reviewed.append(entry)
+                report = _stage(project, staged, entry, initial, setup, temp, overlay, rename)
                 relative = str(entry.path.relative_to(workspace))
                 files.append({"path": relative, "module": module, "check": report, "dependent": entry.path not in selected,
                               "sha256": digest(entry.source), "diff": fill.diff(relative, entry.original, entry.source)})
@@ -301,7 +317,7 @@ def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=Fals
             raise ValueError("project or build changed during dependent review")
         verdict = {"ok": True, "receipt": receipt, "files": files, "written": False,
                    "scope": "built_dependents" if graph else "selected"}
-        return Review(entries, project, verdict, imports, graph.revision if graph else None)
+        return Review(reviewed if rename else entries, project, verdict, imports, graph.revision if graph else None)
     except leantool.LeanToolError as exc:
         raise ValueError(str(exc)) from exc
 

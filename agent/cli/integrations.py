@@ -12,10 +12,17 @@ from pathlib import Path
 
 
 def add_commands(sub) -> None:
-    from .. import inbox, review
+    from .. import inbox, rename, review
 
     inbox.add_commands(sub)
 
+    p = sub.add_parser("rename", help="preview a theorem rename across built Lake modules")
+    p.add_argument("path", help="Lean file that declares the theorem")
+    p.add_argument("declaration", help="fully qualified theorem name")
+    p.add_argument("new_name", help="new short identifier in the same namespace")
+    p.add_argument("--apply", metavar="REVISION", help="recheck and write only this preview revision")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=rename.command)
     p = sub.add_parser("review", help="recheck a proposed Lean patch before applying it")
     p.add_argument("patch", help="candidate JSON or - for stdin")
     p.add_argument("--dependents", action="store_true", help="also recheck built modules that import the selected files")
@@ -134,6 +141,9 @@ def connect(args: argparse.Namespace) -> int:
 Run `prover call NAME - --no-model` with a JSON argument object on stdin, or use the
 lean-prover MCP tools. Start with project_status. Inspect proof_steps, find_lemmas
 and try_proofs before proposing edits. Use fill_gaps with write=false for a diff.
+For cross-module theorem renames, preview refactor with action rename_project,
+the fully qualified declaration and a new short name in new_name. Show the user
+all file diffs and the revision for approval with prover rename.
 Check the finished file with check_file against the original trusted specification.
 Report remaining goals or errors. A proposed tactic or successful tool invocation
 is not verification. Never edit a specification to pass the check.
