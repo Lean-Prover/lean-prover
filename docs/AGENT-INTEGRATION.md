@@ -54,6 +54,14 @@ prover reply /path/to/new-inbox TURN --message "Please review this proof." --can
 
 The second form takes a proposal file or `-` for stdin. It accepts a CLI or MCP result envelope and keeps only `path`, `base_sha256` and `source`. A reply is never permission to edit. A human inspects the proposal and explicitly requests a fresh Lean check before saving a reviewed candidate. For statements and tasks with a separate specification, use a text reply.
 
+For a gap in a trusted local project, the agent can search and reply in one command. Run this from the project root with the matching file revision. In this example, `g` is a hypothesis whose conclusion matches the goal.
+
+```bash
+prover reply /path/to/new-inbox TURN --search beam --seed "apply g" --attempts 8
+```
+
+Choose `beam`, `sketch` or `best_of_n`. Omit `--seed` to use built-in tactics or repeat it for several openings. The search accepts 1–24 attempts and defaults to eight. It runs offline without a model and ignores commands, tactics and source supplied in the brief. Only a successful whole-file check with kernel replay posts a proposal. The CLI returns the check and candidate hash to the agent. The recipient gets a message and an unapplied proposal for independent review. A failed search returns a nonzero exit code and JSON diagnostics. You can retry or answer with text while the turn is open.
+
 The first reply wins. **End turn** closes a pending question to later CLI replies. Disconnecting stops browser polling. The directory retains sent questions, briefs, messages and attachments until removed. A separate agent may have its own network access. The launcher neither starts the agent nor supplies it with a provider key.
 
 ## A checked handoff
