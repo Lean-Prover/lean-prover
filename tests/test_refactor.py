@@ -70,7 +70,7 @@ def test_real_lean(lab, action, name, opts, expected):
     (EXAMPLE, {"base_sha256": "stale"}),
     ("axiom pretend : False\n", {}),
     ("example : True := trivial\n", {}),
-    ("@[simp] theorem t : True := trivial\n", {}),
+    ("@[unknown] theorem t : True := trivial\n", {}),
     ('def msg := "theorem a : True := trivial"\n', {}),
     ("theorem t : True := trivial\n#check True\n", {}),
 ])
@@ -199,3 +199,28 @@ def test_utf8_positions_with_mixed_line_endings(monkeypatch, tmp_path):
     monkeypatch.setattr(leantool, "call", scan)
     d, = refactor._commands(None, {"options": {}}, tmp_path, text, refactor._parse(text))
     assert text[d.start:d.end] == "theorem π : True := trivial"
+
+
+@needs_lean
+def test_extract_preserves_selected_simp_and_removes_others(lab):
+    text = """namespace Extract
+@[simp] theorem plusZero (x : Nat) : x + 0 = x := rfl
+@[simp] theorem unused (x : Nat) : x * 1 = x := Nat.mul_one x
+theorem useIt (x : Nat) : x + 0 = x := plusZero x
+end Extract
+"""
+    out = preview(lab / "Attributes.lean", text, action="extract", declaration="useIt")
+    assert out["ok"] and out["check"]["replayed"], out.get("error", out.get("check"))
+    assert out["source"].count("@[simp]") == 1 and "unused" not in out["source"]
+
+
+@needs_lean
+def test_factor_generalizes_local_definition(lab):
+    text = """theorem twice (x : Nat) : x + 1 = x + 1 := by
+  let n := x + 1
+  have stable : n = n := rfl
+  exact stable
+"""
+    out = preview(lab / "Locals.lean", text, action="factor", declaration="twice:stable", new_name="stableHelper")
+    assert out["ok"] and out["check"]["replayed"], out.get("error", out.get("check"))
+    assert out["factor"]["captured"] == ["n"]

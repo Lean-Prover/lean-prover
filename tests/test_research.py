@@ -202,3 +202,73 @@ def test_model_fill_requires_explicit_use_and_reports_metering(monkeypatch):
     assert run("--fill", "--use-model") == 1
     doc = json.loads(Path("prover-project.json").read_text())
     assert (doc["model_calls"], doc["total_tokens"], doc["total_cost_usd"]) == (2, 9, None)
+
+
+def test_evaluation_suppresses_retrieval_growth_and_resume_per_worker(monkeypatch):
+    from agent import retrieval
+
+    monkeypatch.setenv("PROVER_EMBED", "1")
+    calls = []
+
+    def call(name, args, **kw):
+        calls.append((name, retrieval.enabled()))
+        if args["statement"] == A["statement"]:
+            assert not retrieval.enabled()
+            assert not retrieval.search_lemmas("True", index=[{"signature": "True"}])
+            assert not retrieval.search_lemmas_embed("True", embed=pytest.fail)
+            assert not retrieval.corpus_append(Path.cwd(), A["statement"], "trivial")
+        else:
+            assert retrieval.enabled()
+        return {"ok": True, "result": {"ok": True, "outcome": "verified", "proof": "by trivial"}}
+
+    monkeypatch.setattr(sdk, "call", call)
+    plan({**A, "split": "evaluation"}, {**B, "depends_on": []})
+    assert run() == run("--resume") == 0
+    assert calls.count(("prove_theorem", False)) == 2
+    assert calls.count(("validate_proof", True)) == 1 and retrieval.enabled()
+    assert json.loads(Path("prover-project.json").read_text())["evaluation"]["outcomes"] == {"a": "verified"}
+
+
+def test_decompose_and_require_parent_replay(monkeypatch):
+    statement = "theorem joint (n : Nat) : n = n ∧ n + 0 = n ∧ True"
+    plan({**A, "statement": statement}, B)
+    allow = False
+
+    def call(name, args, **kw):
+        if name == "prove_theorem":
+            assert args["statement"] != statement
+            return {"ok": True, "result": {"outcome": "verified", "proof": args["statement"] + " := by\n  trivial"}}
+        assert name == "validate_proof"
+        assert args["statement"] == statement and args["lean_code"].count("constructor") == 2
+        assert "_part" not in args["lean_code"]
+        return {"ok": allow, "result": {"ok": allow}}
+
+    monkeypatch.setattr(sdk, "call", call)
+    assert run("--decompose") == 1
+    assert not json.loads(Path("prover-project.json").read_text())["complete"]
+    assert [t["status"] for t in read()] == ["verified"] * 3 + ["unresolved", "blocked"]
+    allow = True
+    assert run("--decompose", "--out", "second.json") == 0
+
+
+@pytest.mark.parametrize("target", ["True → True ∧ False", "True ∨ False ∧ True", "(True ∧ True)",
+                                   "True ∧ True := by sorry", "∀ x : Nat, x = x ∧ True"])
+def test_decompose_does_not_split_under_binders_or_change_precedence(target):
+    assert research._conjuncts({"statement": "theorem test : " + target}) == []
+
+
+def test_merge_conflict_prevents_complete_status(monkeypatch):
+    from agent import queue_review
+
+    Path("A.lean").write_text("theorem a : True := by sorry")
+    plan({"id": "a", "path": "A.lean"})
+    monkeypatch.setattr(research, "_run", lambda *a: {"status": "verified"})
+
+    def reject(data, *, dependents, allow_unchanged, stop):
+        assert dependents and allow_unchanged and not stop()
+        raise ValueError("modified importer")
+
+    monkeypatch.setattr(queue_review, "verify", reject)
+    assert run("--fill", "--check-merged") == 1
+    result = json.loads(Path("prover-project.json").read_text())
+    assert not result["complete"] and result["merged"]["error"] == "modified importer"

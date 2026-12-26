@@ -19,7 +19,7 @@ files can have indented declarations, nested namespaces, sections,
 variables, universe declarations, open commands and docstrings. Lean
 checks the source ranges before Prover edits them. Named theorem edits
 require an explicit statement ending in `:=` and allow multiline signatures.
-Attributes, strings, quoted syntax, tabs and complex statements with
+A same-line `@[simp]` prefix is supported. Other attributes, strings, quoted syntax, tabs and complex statements with
 embedded assignments are unsupported. Review comments and whitespace
 in the diff.
 
@@ -32,6 +32,8 @@ in the diff.
 | `merge` | Pass a second complete file in `source` and omit `declaration`. Both files must compile independently with identical imports and disjoint declarations. |
 | `exercise` | Replace one proof with `by sorry`. Save the returned source separately. The result lists `intentional_gaps` and always reports `ok: false`. |
 | `repair` | For one failing tactic line, try reflexivity, assumptions, simplification or decidability. Optionally pass a single replacement tactic as `proof`. The original diagnostics are included. |
+
+A local definition can be passed to a helper as an explicit argument. If the proof needs to unfold that definition, Lean can reject the generalized helper. Review the preview before using it.
 
 ## Factor a local fact
 

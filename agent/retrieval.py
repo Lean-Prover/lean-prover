@@ -23,7 +23,22 @@ import os
 import re
 import sys
 import textwrap
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+
+_held_out = ContextVar("held_out", default=False)
+
+
+@contextmanager
+def holdout():
+    """Do not use or expand proof-time indices for an evaluation worker."""
+    token = _held_out.set(True)
+    try:
+        yield
+    finally:
+        _held_out.reset(token)
+
 
 DECL_RE = re.compile(
     r"^(?P<kw>theorem|lemma|def)\s+(?P<name>[A-Za-z0-9_'.]+)"
@@ -198,6 +213,8 @@ def corpus_append(lean_dir: Path, statement: str, proof: str) -> bool:
     """
     import hashlib
 
+    if _held_out.get():
+        return False
     from .synth_lean import append_lines
 
     m = re.search(r"(?:theorem|lemma|def|example)\s+([A-Za-z0-9_'.]+)", statement)
@@ -242,6 +259,8 @@ def load_corpus(lean_dir: Path) -> list[dict]:
     with the tactic that closed them. Missing or unparseable corpus files
     are simply skipped — retrieval stays best-effort.
     """
+    if _held_out.get():
+        return []
     f = corpus_path(lean_dir)
     if not f.exists():
         return []
@@ -269,6 +288,8 @@ def search_lemmas(
     k: int = DEFAULT_K,
     lean_dir: Path | None = None,
     index: list[dict] | None = None,
+    *,
+    keyword_only: bool = False,
 ) -> list[dict]:
     """Return the top-k most relevant Mathlib lemma signatures for a statement.
 
@@ -277,7 +298,9 @@ def search_lemmas(
     back to keyword overlap. Retrieval is always best-effort — a neural
     failure never raises into the proof loop.
     """
-    if os.getenv("PROVER_EMBED") == "1":
+    if _held_out.get():
+        return []
+    if not keyword_only and os.getenv("PROVER_EMBED") == "1":
         try:
             hits = search_lemmas_embed(statement, k=k, lean_dir=lean_dir)
             if hits:
@@ -373,6 +396,8 @@ def search_lemmas_embed(
     embed=None,
 ) -> list[dict]:
     """Top-k lemmas by embedding cosine similarity with `statement`."""
+    if _held_out.get():
+        return []
     from .prover_loop import _resolve_lean_dir
 
     lean_dir = lean_dir or _resolve_lean_dir()
@@ -394,7 +419,7 @@ def search_lemmas_embed(
 
 def enabled() -> bool:
     """True when proof-time retrieval is on (PROVER_RETRIEVE=1 or PROVER_EMBED=1)."""
-    return os.getenv("PROVER_RETRIEVE") == "1" or os.getenv("PROVER_EMBED") == "1"
+    return not _held_out.get() and (os.getenv("PROVER_RETRIEVE") == "1" or os.getenv("PROVER_EMBED") == "1")
 
 
 def main(argv: list[str] | None = None) -> int:

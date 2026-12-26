@@ -59,6 +59,9 @@ class _Decl:
         return head + sep, proof
 
 
+_SIMP = re.compile(r"^@\[simp\] +")
+
+
 def _parse(text: str) -> list[_Decl]:
     """Find editable spans. Fail if we cannot account for a top-level command."""
     masked = lean.mask_comments(text)
@@ -68,7 +71,7 @@ def _parse(text: str) -> list[_Decl]:
     indent = 0
     for row in re.finditer(r"(?m)^( *)(\S.*)", masked):
         code = row[2].rstrip()
-        if _DECL.match(code) or _CONTEXT.fullmatch(code):
+        if _DECL.match(_SIMP.sub("", code)) or _CONTEXT.fullmatch(code):
             commands.append(row)
             indent = len(row[1])
         elif (len(row[1]) <= indent or not commands
@@ -78,12 +81,14 @@ def _parse(text: str) -> list[_Decl]:
     result = []
     lines, last = 1, 0
     for i, match in enumerate(commands):
-        start = match.start(2)
+        attr = _SIMP.match(match[2])
+        offset = attr.end() if attr else 0
+        start = match.start(2) + offset
         lines += text.count("\n", last, start)
         last = start
         stop = commands[i + 1].start() if i + 1 < len(commands) else len(text)
         end = start + len(masked[start:stop].rstrip())
-        if decl := _DECL.match(match[2]):
+        if decl := _DECL.match(match[2][offset:]):
             result.append(_Decl(decl[2], decl[1], lines, start, end))
         elif end > match.end() and not match[2].startswith("variable"):
             raise ValueError(f"unsupported command on line {lines}")
@@ -133,7 +138,8 @@ def _commands(project, setup, folder, text: str, spans: list[_Decl]) -> list[_De
     checked = []
     for d, command in zip(spans, declarations, strict=True):
         start, end = command["start"], command["stop"]
-        if (start > d.start or end != d.end or lean.mask_comments(text[start:d.start]).strip()):
+        prefix = lean.mask_comments(text[start:d.start]).lstrip()
+        if start > d.start or end != d.end or (prefix and not _SIMP.fullmatch(prefix)):
             raise ValueError(f"unexpected declaration boundary on line {d.line}")
         checked.append(replace(d, doc=start))
     return checked
@@ -170,7 +176,7 @@ def _extract(text, selection, spans, spec, uses):
             raise ValueError(f"missing dependencies for {current}")
         keep.add(current)
         todo.extend(uses[current])
-    for key, span in reversed(list(spans.items())):
+    for key, span in sorted(spans.items(), key=lambda pair: pair[1].start, reverse=True):
         if key not in keep:
             start = span.doc if span.doc is not None else span.start
             line = text.rfind("\n", 0, start) + 1
@@ -251,7 +257,10 @@ def _context(goal: str) -> tuple[list[tuple[list[str], str]], str]:
             groups[-1] = names, body + " " + line.strip()
             continue
         names, sep, body = line.partition(" : ")
-        if not sep or not names or ":=" in body:
+        # A local definition can be generalized to an explicit argument. Lean
+        # rejects the helper if its proof depends on unfolding the definition.
+        body = body.partition(" := ")[0]
+        if not sep or not names or not body or ":=" in body:
             raise ValueError("cannot capture this local context")
         groups.append((names.split(), body))
     return groups, target.strip()
@@ -293,7 +302,7 @@ def _factor(text: str, d: _Decl, new: str, steps: list[dict], site: str, args: d
         elif code == "sorry" and site == "sorry":
             choices.append((step, None))
     if not choices or (site and len(choices) != 1):
-        raise ValueError("select a typed have or one tactic gap using declaration:local_name or declaration:sorry")
+        raise ValueError("select a typed have or tactic gap using declaration:local_name or declaration:sorry")
     step, have = choices[0]
     if not step["goals"]:
         raise ValueError("the selected step has no goal")

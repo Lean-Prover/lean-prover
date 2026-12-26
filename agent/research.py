@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import textwrap
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -13,7 +14,7 @@ from contextvars import copy_context
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-from . import lean, llm, sdk
+from . import lean, llm, retrieval, sdk
 from .cli.bench import _atomic_write_text
 from .operations import digest
 
@@ -34,6 +35,8 @@ def add_commands(sub) -> None:
     p.add_argument("--control", type=Path, help='live JSON control file with "pause" and "cancel" fields')
     p.add_argument("--events", type=Path, help="append task transitions and progress to a local JSONL log")
     p.add_argument("--use-model", action="store_true", help="also send unresolved --fill gaps to the selected model")
+    p.add_argument("--decompose", action="store_true", help="split simple conjunctions into parallel proof tasks and recheck the combined theorem")
+    p.add_argument("--check-merged", action="store_true", help="with --fill, stage and verify all files and built dependents together")
     p.add_argument("--fill", action="store_true", help="try to fill gaps in memory and check candidate files")
     p.add_argument("--export-traces", type=Path, help="export proof steps for explicitly marked training files")
     p.set_defaults(fn=command)
@@ -90,7 +93,58 @@ def _folder_tasks(source: Path) -> list[dict]:
     return items
 
 
-def tasks_for(source: Path) -> list[dict]:
+def _conjuncts(task):
+    """Only split unambiguous top-level conjunctions with simple explicit binders."""
+    statement = task.get("statement", "").strip()
+    if ("∧" not in statement or lean.mask_comments(statement) != statement
+            or any(c in statement for c in '"`«»\n') or ":=" in statement or "->" in statement):
+        return []
+    head = re.fullmatch(r"(theorem|lemma) +([A-Za-z_]\w*)((?: *\([^()]*\))*) *: *(.+)", statement)
+    if not head:
+        return []
+    target = head[4]
+    start = depth = 0
+    parts = []
+    for i, char in enumerate(target):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0 and char in "→↔∀∃∨,;:[]{}|>":
+            return []
+        elif depth == 0 and char == "∧":
+            parts.append(target[start:i].strip())
+            start = i + 1
+        if depth < 0:
+            return []
+    parts.append(target[start:].strip())
+    if depth or not 2 <= len(parts) <= 8 or not all(parts):
+        return []
+    return [f"{head[1]} {head[2]}_part{i}{head[3]} : {part}" for i, part in enumerate(parts, 1)]
+
+
+def _combine(task, by_id, stopped):
+    """Reassemble only the tactic bodies. Lean judges the original reviewed statement."""
+    from .prover_loop import HEADER
+
+    tactics = []
+    for key in task["parts"]:
+        helper = by_id[key]
+        _, sep, body = helper.get("proof", "").rpartition(lean.split_signature(helper["statement"]))
+        if not sep or not body.strip():
+            return {"status": "unresolved", "error": f"cannot isolate the proof of {key}"}
+        tactics.append(textwrap.dedent(body.strip("\n")).strip())
+    proof = tactics.pop()
+    for tactic in reversed(tactics):
+        proof = "constructor\n· " + textwrap.indent(tactic, "  ").lstrip() + "\n· " + textwrap.indent(proof, "  ").lstrip()
+    source = HEADER + lean.split_signature(task["statement"]) + "\n" + textwrap.indent(proof, "  ") + "\n"
+    checked = sdk.call("validate_proof", {"statement": task["statement"], "lean_code": source}, cancelled=stopped)
+    if not checked["ok"] or not checked["result"]["ok"]:
+        return {"status": "unresolved", "error": checked.get("error") or "combined proof failed verification"}
+    return {"status": "verified", "proof": source, "check": checked["result"]}
+
+
+def tasks_for(source: Path, *, decompose=False) -> list[dict]:
     if source.is_dir():
         items = _folder_tasks(source)
     else:
@@ -126,6 +180,19 @@ def tasks_for(source: Path) -> list[dict]:
                     task[field + "_sha256"] = digest(_file(task[field]).read_bytes().decode())
                     if entry.get(field + "_sha256", task[field + "_sha256"]) != task[field + "_sha256"]:
                         raise ValueError(f"pinned {field} changed for {key}")
+        if decompose and (parts := _conjuncts(task)):
+            task["parts"] = []
+            for i, part in enumerate(parts, 1):
+                part_id = f"{key}/part-{i}"
+                if part_id in by_id:
+                    raise ValueError(f"duplicate task {part_id}")
+                by_id[part_id] = {**{k: task[k] for k in ("split", "hint") if k in task},
+                                  "id": part_id, "parent": key, "statement": part,
+                                  "statement_sha256": digest(part), "depends_on": deps}
+                task["parts"].append(part_id)
+            task["depends_on"] = task["parts"]
+        if len(by_id) >= 10000:
+            raise ValueError("too many project tasks after decomposition")
         by_id[key] = task
     _split_check(by_id.values())
     deps = {k: t["depends_on"] for k, t in by_id.items()}
@@ -259,7 +326,12 @@ def command(args: argparse.Namespace) -> int:
         raise ValueError("--use-model requires --fill without --no-model")
     limits = (args.max_model_calls, args.token_budget, args.cost_budget_usd)
     budget = llm.ModelBudget(*limits) if any(limit is not None for limit in limits) else None
-    tasks = tasks_for(args.manifest)
+    tasks = tasks_for(args.manifest, decompose=args.decompose)
+    if args.decompose and not any("statement" in t for t in tasks):
+        raise ValueError("--decompose requires a manifest with statement tasks")
+    if args.check_merged and (not args.fill or not all("path" in t for t in tasks)):
+        raise ValueError("--check-merged requires --fill and file tasks in one project")
+    merged = None
     by_id = {t["id"]: t for t in tasks}
     if set(args.skip) - by_id.keys():
         raise ValueError("unknown task in --skip")
@@ -317,6 +389,15 @@ def command(args: argparse.Namespace) -> int:
     def snapshot(finished=False):
         rows = [saved(t) for t in tasks]
         extra = {}
+        if any(t["split"] == "evaluation" for t in rows):
+            extra["evaluation"] = {
+                "retrieval": False, "reuse_proofs": False, "corpus_growth": False,
+                "workers": args.workers, "max_steps": args.max_steps, "seconds": args.seconds,
+                "outcomes": {t["id"]: t["status"] for t in rows if t["split"] == "evaluation"},
+            }
+        if merged is not None:
+            extra["merged"] = merged
+            finished = finished and merged["ok"]
         if budget:
             state, usage = budget.snapshot()
             rows = [{**t, **usage.get(t["id"], {})} for t in rows]
@@ -360,8 +441,13 @@ def command(args: argparse.Namespace) -> int:
         def stop():
             return stopped() or pauses[key].is_set()
 
-        with budget.task(key, stop) if budget else nullcontext():
-            return _run(task, args, cache.get(key, {}), stop, lambda msg: event(key, "progress", msg))
+        evaluation = task["split"] == "evaluation"
+        with (budget.task(key, stop) if budget else nullcontext(),
+              retrieval.holdout() if evaluation else nullcontext()):
+            if task.get("parts"):
+                return _combine(task, by_id, stop)
+            prior = {} if evaluation else cache.get(key, {})
+            return _run(task, args, prior, stop, lambda msg: event(key, "progress", msg))
 
     def controls():
         nonlocal paused
@@ -425,7 +511,18 @@ def command(args: argparse.Namespace) -> int:
     for key in pending:
         by_id[key]["status"] = "cancelled" if stopped() else "paused" if paused else "blocked"
         event(key, by_id[key]["status"])
-    print(snapshot(not stopped() and not skipped and not paused))
+    verified = all(t["status"] == "verified" for t in tasks)
+    if args.check_merged and verified and not stopped() and not paused:
+        from .queue_review import Rejected, verify
+
+        try:
+            reviewed = verify({"tasks": tasks}, dependents=True, allow_unchanged=True, stop=stopped)
+            merged = reviewed.result
+        except Rejected as exc:
+            merged = exc.result()
+        except (ValueError, OSError) as exc:
+            merged = {"ok": False, "error": str(exc)}
+    print(snapshot(verified and not stopped() and not skipped and not paused))
     if cancelled.is_set():
         return 130
     if paused:
@@ -434,4 +531,4 @@ def command(args: argparse.Namespace) -> int:
         rows = "".join(json.dumps(row) + "\n" for row in _training_rows(tasks))
         with args.export_traces.open("x", encoding="utf-8") as output:
             output.write(rows)
-    return 0 if all(t["status"] == "verified" for t in tasks) else 1
+    return 0 if verified and not stopped() and (not args.check_merged or merged and merged["ok"]) else 1

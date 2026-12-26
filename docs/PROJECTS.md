@@ -95,7 +95,7 @@ The first command only displays the plan. The second can contact your selected p
 | Flag | Enforcement |
 | --- | --- |
 | `--max-model-calls N` | A hard limit of N generation attempts. Workers reserve a slot before dispatch. A timeout or failed attempt still consumes its slot. |
-| `--token-budget N` | A soft limit on reported input and output tokens. Missing usage blocks subsequent calls. |
+| `--token-budget N` | A limit on reported input and output tokens. Each request caps output to the remaining allowance. Input can push the total over the limit. Missing usage blocks subsequent calls. |
 | `--cost-budget-usd AMOUNT` | A soft limit on estimated spend. An unpriced model is blocked before dispatch. Missing usage or an unavailable estimate stops subsequent requests. |
 
 All limits accept zero. Lean can continue checking a final answer, revalidating cached work or solving tasks through automation. Under a token or cost limit, only one generation runs at a time, while Lean checks can still run in parallel. The last response can exceed the threshold. Actual invoices may differ because provider prices, caches and reported usage vary. Use a provider-side spending cap for a financial guarantee. With any model budget active, Prover disables automatic generation retries and falls back to keyword retrieval instead of requesting embeddings.
@@ -103,3 +103,29 @@ All limits accept zero. Lean can continue checking a final answer, revalidating 
 The checkpoint records `model_calls`, `total_tokens`, `total_cost_usd` and `pricing_status`. If `budget.token_usage_complete` is false, the token count includes only available data. Missing costs remain null. `budget.in_flight` counts outstanding attempts in a snapshot. `budget.exhausted` can be set even when the last allowed call proves the final theorem. When a task actually needs another call and is denied, inspect its `termination` and the run's first budget stop. Possible reasons are `model_call_budget`, `token_budget`, `cost_budget`, `unknown_price` and `unknown_usage`. A time limit reports `time_budget`.
 
 A resume starts a fresh allowance. Review prior usage before choosing limits for the next invocation. See [model pricing and provider diagnostics](PROVIDERS.md).
+
+## Split conjunctions and verify the combined proof
+
+For a statement manifest, add `--decompose`. For example, put this in `tasks.json`.
+
+```json
+{"tasks":[{"id":"chain","split":"evaluation","statement":"theorem paired (n : Nat) : n + 0 = n ∧ 0 + n = n ∧ n = n"}]}
+```
+
+```bash
+prover project tasks.json --decompose --plan
+prover project tasks.json --decompose --workers 2 --no-model --offline --out paired.json
+```
+
+The planner creates `chain/part-1`, `chain/part-2` and `chain/part-3` under the same worker and model allowances. Each part inherits the original prerequisites. The parent assembles the tactic bodies and calls `validate_proof` on the original theorem. Failure to extract or check the combined proof blocks downstream tasks. This covers simple one-line theorem and lemma statements with explicit parenthesized binders and two to eight top-level conjuncts. More complex statements stay intact. Use the same flags on resume.
+
+Evaluation tasks skip proof retrieval, corpus growth and saved proof reuse, even on resume. Their outcomes and configured limits appear under `evaluation`. The split applies to the built-in proof corpus and task runner. Imports, user hints, external tools and model pretraining still require independent checks for benchmark leakage.
+
+## Check a proposed project before approval
+
+```bash
+prover project Demo --fill --workers 2 --check-merged --no-model --offline --out batch.json
+prover review --project batch.json --dependents
+```
+
+Use one built Lake project with file tasks. The first command proposes changes, stages them together and rechecks compiled importers. It writes a checkpoint without applying source changes. Check `merged.ok` and the per-module replay reports in `merged.files`. A failed combined check returns a nonzero exit code and sets `complete` to false even when each task passed individually. Any later approval rechecks the batch.

@@ -66,7 +66,7 @@ def _path(name, workspace):
     return path
 
 
-def _entries(data: dict, workspace: Path | None = None) -> list[Entry]:
+def _entries(data: dict, workspace: Path | None = None, *, allow_unchanged=False) -> list[Entry]:
     workspace = workspace or Path.cwd()
     entries = {}
     for task in data["tasks"]:
@@ -97,7 +97,7 @@ def _entries(data: dict, workspace: Path | None = None) -> list[Entry]:
         if digest(text) != task.get("path_sha256"):
             raise ValueError(f"{path} changed since the checkpoint")
         entries[path] = Entry(path, text, args.get("source", text), args.get("repair_declaration"))
-    if not any(e.changed for e in entries.values()):
+    if not entries or (not allow_unchanged and not any(e.changed for e in entries.values())):
         raise ValueError("no proposed changes to review")
     return list(entries.values())
 
@@ -219,10 +219,11 @@ class Review:
         self.result["written"] = True
 
 
-def verify(data: dict, *, workspace=None, dependents=False, stop=lambda: False, progress=lambda _: None) -> Review:
+def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=False, stop=lambda: False,
+           progress=lambda _: None) -> Review:
     """No checkpoint verdict, receipt, diff or module graph is trusted."""
     workspace = workspace or Path.cwd()
-    entries = _entries(data, workspace)
+    entries = _entries(data, workspace, allow_unchanged=allow_unchanged)
     selected = {entry.path for entry in entries}
     root = leantool.find_root(entries[0].path)
     if not root.is_relative_to(workspace) or any(leantool.find_root(e.path) != root for e in entries):
