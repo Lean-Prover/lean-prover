@@ -27,6 +27,8 @@ def add_commands(sub) -> None:
     p.add_argument("--max-steps", type=int, default=20, help="model steps per proof")
     p.add_argument("--max-model-calls", type=int, help="hard limit on model attempts across this invocation")
     p.add_argument("--token-budget", type=int, help="stop new calls after this many reported tokens")
+    p.add_argument("--reserve-input", action="store_true",
+                   help="reserve prompt bytes before authorizing output under a token or cost budget")
     p.add_argument("--cost-budget-usd", type=float, help="stop new calls at this estimated USD cost or unknown pricing")
     p.add_argument("--seconds", type=int, default=3600, help="cooperative time budget for this run")
     p.add_argument("--resume", action="store_true", help="recheck saved proofs and retry incomplete tasks")
@@ -203,11 +205,18 @@ def tasks_for(source: Path, *, decompose=False) -> list[dict]:
         order = list(TopologicalSorter(deps).static_order())
     except CycleError as exc:
         raise ValueError(f"dependency cycle: {exc.args[1]}") from exc
-    for key in order:
-        task = by_id[key]
-        task["revision"] = _hash([task, [by_id[d]["revision"] for d in deps[key]]])
-        task["status"] = "blocked" if deps[key] else "ready"
-    return [by_id[k] for k in order]
+    tasks = [by_id[k] for k in order]
+    _revisions(tasks)
+    return tasks
+
+
+def _revisions(tasks):
+    by_id = {task["id"]: task for task in tasks}
+    for task in tasks:
+        task.pop("revision", None)
+        task.pop("status", None)
+        task["revision"] = _hash([task, [by_id[d]["revision"] for d in task["depends_on"]]])
+        task["status"] = "blocked" if task["depends_on"] else "ready"
 
 
 def _split_check(tasks):
@@ -231,6 +240,7 @@ def _training_rows(tasks):
     """Only export explicitly shared, fully replayed files with no generated changes."""
     for task in tasks:
         if (task["split"] != "train" or not task.get("path") or task.get("candidate", {}).get("source")
+                or task.get("staged_imports")
                 or task["status"] != "verified" or task.get("check", {}).get("replayed") is not True):
             continue
         path = _file(task["path"])
@@ -274,7 +284,8 @@ def _run(task, args, cached, stopped, progress):
                     resumed = True
             if proposal is None:
                 proposal = call("fill_gaps", path=path, base_sha256=task["path_sha256"], write=False,
-                                use_model=args.use_model, max_steps=min(args.max_steps, 100))
+                                use_model=args.use_model, max_steps=min(args.max_steps, 100),
+                                **({"hint": task["hint"]} if "hint" in task else {}))
                 usage = {k: proposal[k] for k in ("tokens", "cost_usd", "model", "provider",
                                                   "model_calls", "pricing_status", "termination") if k in proposal}
         if resumed:
@@ -325,7 +336,8 @@ def command(args: argparse.Namespace) -> int:
     if args.use_model and (not args.fill or os.getenv("PROVER_NO_MODEL") == "1"):
         raise ValueError("--use-model requires --fill without --no-model")
     limits = (args.max_model_calls, args.token_budget, args.cost_budget_usd)
-    budget = llm.ModelBudget(*limits) if any(limit is not None for limit in limits) else None
+    metered = args.reserve_input or any(limit is not None for limit in limits)
+    budget = llm.ModelBudget(*limits, reserve_input=args.reserve_input) if metered else None
     tasks = tasks_for(args.manifest, decompose=args.decompose)
     if args.decompose and not any("statement" in t for t in tasks):
         raise ValueError("--decompose requires a manifest with statement tasks")
@@ -342,6 +354,21 @@ def command(args: argparse.Namespace) -> int:
         raise ValueError("use distinct paths for inputs, checkpoints and logs")
     if args.events and (args.events.suffix != ".jsonl" or args.events.is_symlink()):
         raise ValueError("use a .jsonl file for events")
+    if args.out.exists() and not args.resume and not args.plan:
+        raise ValueError("checkpoint exists, choose another --out or --resume")
+    start = time.monotonic()
+    cancelled = threading.Event()
+
+    def stopped():
+        return cancelled.is_set() or time.monotonic() - start >= args.seconds
+
+    stage = None
+    if args.check_merged and len(tasks) > 1 and not args.plan:
+        from .project_stage import ProjectStage
+
+        stage = ProjectStage(tasks, stopped)
+        _revisions(tasks)
+        by_id = {t["id"]: t for t in tasks}
     cache = {}
     if args.resume:
         prior = json.loads(args.out.read_text(encoding="utf-8"))
@@ -360,14 +387,6 @@ def command(args: argparse.Namespace) -> int:
                 if isinstance(proposal := old.get("candidate"), dict):
                     previous.update({k: proposal[k] for k in ("diff", "gaps") if k in proposal})
                 task["previous"] = previous
-    elif args.out.exists() and not args.plan:
-        raise ValueError("checkpoint exists, choose another --out or --resume")
-    start = time.monotonic()
-    cancelled = threading.Event()
-
-    def stopped():
-        return cancelled.is_set() or time.monotonic() - start >= args.seconds
-
     paused = False
     skipped = set(args.skip)
     pauses = {}
@@ -447,7 +466,16 @@ def command(args: argparse.Namespace) -> int:
             if task.get("parts"):
                 return _combine(task, by_id, stop)
             prior = {} if evaluation else cache.get(key, {})
-            return _run(task, args, prior, stop, lambda msg: event(key, "progress", msg))
+
+            def progress(msg):
+                event(key, "progress", msg)
+
+            def execute():
+                return _run(task, args, prior, stop, progress)
+
+            if stage:
+                return stage.run(folder, task, by_id, execute, stop, progress)
+            return execute()
 
     def controls():
         nonlocal paused
@@ -460,7 +488,7 @@ def command(args: argparse.Namespace) -> int:
 
     controls()
     snapshot()
-    with ThreadPoolExecutor(args.workers) as pool:
+    with (stage.project.workdir() if stage else nullcontext()) as folder, ThreadPoolExecutor(args.workers) as pool:
         try:
             while pending or running:
                 controls()
@@ -516,8 +544,12 @@ def command(args: argparse.Namespace) -> int:
         from .queue_review import Rejected, verify
 
         try:
+            if stage:
+                stage.current()
             reviewed = verify({"tasks": tasks}, dependents=True, allow_unchanged=True, stop=stopped)
             merged = reviewed.result
+            if any(f["check"].get("replayed") is not True for f in merged["files"]):
+                merged.update(ok=False, error="kernel replay unavailable for one or more modules")
         except Rejected as exc:
             merged = exc.result()
         except (ValueError, OSError) as exc:

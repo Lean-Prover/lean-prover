@@ -149,22 +149,45 @@ def _stage(original, project, entry, initial_setup, setup, folder, overlay, rena
     report.file = str(entry.path)
     if not report.ok:
         raise Rejected(entry.path, report.as_dict())
+    index = export_module(project, setup, source, overlay, references=bool(rename))
+    if rename:
+        if report.replayed is not True:
+            raise ValueError(f"kernel replay unavailable for {setup['name']}")
+        rename.validate(entry, setup["name"], index)
+    return report.as_dict()
+
+
+def export_module(project, setup, source, overlay, *, references=False):
+    """Publish a checked source in scratch space under its actual Lake module name."""
+    folder = source.parent
     module = setup["name"]
     out = overlay.joinpath(*module.split(".")).with_suffix(".olean")
     out.parent.mkdir(parents=True, exist_ok=True)
     plan = folder / "module.setup.json"
     plan.write_text(json.dumps(setup), encoding="utf-8")
     index = folder / "Candidate.ilean"
-    flags = ["-i", str(index)] if rename else []
+    flags = ["-i", str(index)] if references else []
     code, stdout, stderr = project.run(
         [f"--root={folder}", f"--setup={plan}", "-o", str(out), *flags, str(source)], 300)
     if code or not out.is_file():
         raise ValueError(f"could not rebuild {module}: {(stderr or stdout)[-2000:]}")
-    if rename:
-        if report.replayed is not True:
-            raise ValueError(f"kernel replay unavailable for {module}")
-        rename.validate(entry, module, index)
-    return report.as_dict()
+    return index
+
+
+def with_overlay(project, overlay):
+    env = {**project.env, "LEAN_PATH": str(overlay) + os.pathsep + project.env.get("LEAN_PATH", "")}
+    return replace(project, env=env, transient=True)
+
+
+def staged_setup(project, initial, deps, overlay):
+    old = project.root / ".lake/build/lib/lean"
+    setup = {**initial, "importArts": dict(initial["importArts"])}
+    for dep in deps:
+        arts = setup["importArts"][dep]
+        if str(old) not in json.dumps(arts):
+            raise ValueError(f"unsupported import layout for {dep}")
+        setup["importArts"][dep] = _redirect(arts, old, overlay)
+    return setup
 
 
 class Rejected(ValueError):
@@ -285,21 +308,14 @@ def verify(data: dict, *, workspace=None, dependents=False, allow_unchanged=Fals
         with project.workdir() as folder:
             overlay = folder / "lib"
             overlay.mkdir()
-            old = project.root / ".lake/build/lib/lean"
-            env = {**project.env, "LEAN_PATH": str(overlay) + os.pathsep + project.env.get("LEAN_PATH", "")}
-            staged = replace(project, env=env)
+            staged = with_overlay(project, overlay)
             for index, module in enumerate(TopologicalSorter(deps).static_order()):
                 if stop():
                     raise ValueError("cancelled")
                 progress(f"Checking {module} ({index + 1}/{len(modules)})")
                 entry = modules[module]
                 initial = setups[module]
-                setup = {**initial, "importArts": dict(initial["importArts"])}
-                for dep in deps[module]:
-                    arts = setup["importArts"][dep]
-                    if str(old) not in json.dumps(arts):
-                        raise ValueError(f"unsupported import layout for {dep}")
-                    setup["importArts"][dep] = _redirect(arts, old, overlay)
+                setup = staged_setup(project, initial, deps[module], overlay)
                 temp = folder / str(index)
                 temp.mkdir()
                 if rename:

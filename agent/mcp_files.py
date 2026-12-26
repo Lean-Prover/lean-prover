@@ -49,6 +49,7 @@ TOOLS = [
             "properties": {
                 "path": _PATH, "line": _LINE,
                 "declaration": {"type": "string", "description": "Only the gaps of this theorem"},
+                "hint": {"type": "string", "maxLength": 20000, "description": "Author notes for the optional model."},
                 "use_model": {"type": "boolean", "default": False,
                               "description": "Also let prover's own model work on the open gaps"},
                 "max_steps": {"type": "integer", "default": 8, "minimum": 1, "maximum": 100},
@@ -181,7 +182,7 @@ def fill_gaps(args: dict, progress: Progress, stop: Stop) -> dict:
         progress(f"line {gap.line}: {gap.status if event != 'tried' else f'attempt {len(gap.failures)} did not work'}")
 
     outcome = fill.fill_file(path, args.get("line"), args.get("declaration"), ask=ask if model else None,
-                             rounds=args.get("max_steps", 8), on_event=tell, should_stop=stop)
+                             rounds=args.get("max_steps", 8), notes=args.get("hint", ""), on_event=tell, should_stop=stop)
     changed = outcome.text != outcome.original
     written = False
     if digest(outcome.original) != base:

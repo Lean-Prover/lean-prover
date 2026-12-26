@@ -22,3 +22,6 @@ agent-calls.jsonl
 synth.jsonl
 index.jsonl
 lean_proved.jsonl
+# Local Python build output
+/build/
+/dist/

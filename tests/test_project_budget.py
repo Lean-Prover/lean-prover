@@ -209,3 +209,76 @@ def test_reserved_call_shows_in_flight_and_is_not_double_counted():
     state, rows = budget.snapshot()
     assert state["in_flight"] == 0 and state["token_usage_complete"]
     assert rows["active"]["tokens"] == 6 and rows["active"]["cost_usd"] == 0.1
+
+
+def test_preflight_rejects_prompt_before_any_generation(server):
+    report = _run("--token-budget", "10", "--reserve-input", count=1)
+    assert not server.seen and report["model_calls"] == 0 and report["total_tokens"] == 0
+    assert report["budget"]["reserve_input"] and report["termination"] == "token_budget"
+    reservation = report["tasks"][0]["last_reservation"]
+    assert reservation["denied"] == "token_budget" and reservation["prompt_bytes"] > 10
+    assert "theorem" not in json.dumps(reservation)
+
+
+def test_preflight_limits_cost_and_accounts_for_usage(server):
+    prompt = llm.prompt_reserve("prove", [])
+    # Leave room for seven output tokens at the built-in estimate plus a small margin.
+    cost = (prompt * 1.25 * 5 + 7.4 * 15) / 1_000_000
+    budget = llm.ModelBudget(None, 2000, cost, reserve_input=True)
+    with budget.task("a", lambda: False):
+        assert llm.chat("prove", []).content == "rfl"
+        assert llm.chat("prove", []).content == "rfl"
+        assert llm.chat("prove", []).termination == "cost_budget"
+    assert [json.loads(req.content)["max_tokens"] for req in server.seen] == [7, 4]
+    assert budget.snapshot()[0]["termination"] == "cost_budget"
+
+
+def test_reservation_requires_limit_and_known_price(server):
+    _run("--reserve-input", expected=2)
+    blocked = _run("--reserve-input", "--cost-budget-usd", "0.10", "--model", "unpriced", count=1)
+    assert not server.seen and blocked["termination"] == "unknown_price"
+
+
+def test_project_hint_reaches_file_workers(server, monkeypatch):
+    def gaps(path, *a, notes, ask, **kw):
+        assert notes == "use the identity"
+        assert ask("prove", [{"role": "user", "content": notes}]) == "rfl"
+        return fill.Outcome(path.read_text(), path.read_text(), [])
+
+    monkeypatch.setattr(fill, "fill_file", gaps)
+    Path("One.lean").write_text("theorem eq : True := by sorry")
+    Path("tasks.json").write_text(json.dumps({"tasks": [{"id": "one", "path": "One.lean", "hint": "use the identity"}]}))
+    with pytest.raises(SystemExit) as result:
+        cli(["project", "tasks.json", "--fill", "--use-model", "--max-model-calls", "1"])
+    assert result.value.code == 1 and len(server.seen) == 1
+    assert b"use the identity" in server.seen[0].content
+
+
+def test_file_sdk_shares_allowance_across_gap_workers(server, monkeypatch):
+    from agent import sdk
+
+    def gaps(path, *a, notes, ask, rounds, **kw):
+        assert notes == "Unicode 𝕟" and rounds == 2
+        with ThreadPoolExecutor(3) as pool:
+            calls = list(pool.map(lambda _: ask("prove", []), range(4)))
+        assert calls.count("rfl") == 1
+        return fill.Outcome(path.read_text(), path.read_text(), [])
+
+    monkeypatch.setattr(fill, "fill_file", gaps)
+    Path("One.lean").write_text("theorem eq : True := by sorry")
+    reply = sdk.fill("One.lean", use_model=True, hint="Unicode 𝕟", max_model_calls=1, max_steps=2,
+                     token_budget=1000, reserve_input=True)
+    assert reply["ok"], reply
+    data = reply["result"]
+    assert data["tokens"] == 6 and data["model_calls"] == len(server.seen) == 1
+    assert data["termination"] == data["budget"]["termination"] == "model_call_budget"
+    assert not data["written"] and data["budget"]["in_flight"] == 0
+
+
+def test_sdk_zero_model_allowance_does_not_contact_provider(server):
+    from agent import sdk
+
+    result = sdk.prove("theorem t (n : Nat) : n = n", max_model_calls=0)
+    assert result["ok"] and not server.seen
+    assert result["result"]["termination"] == "model_call_budget"
+    assert result["result"]["model_calls"] == 0

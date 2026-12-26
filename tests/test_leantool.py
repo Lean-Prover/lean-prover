@@ -124,7 +124,7 @@ def helpers(monkeypatch):
     left = [100.0]
     monkeypatch.setattr(leantool, "_memory_left", lambda: left[0])
     leantool.close_helpers()
-    yield (lambda name="a": leantool._borrow(SimpleNamespace(root=Path(name)), Path("home"))), left
+    yield (lambda name="a": leantool._borrow(leantool.Project(Path(name), {}, "lean"), Path("home"))), left
     leantool.close_helpers()
 
 
@@ -292,3 +292,13 @@ def test_readonly_helper_cache(monkeypatch, tmp_path, error):
             leantool._tool_dir(project)
     else:
         assert leantool._tool_dir(project).parent == tmp_path / ".lake/prover"
+
+
+def test_transient_build_never_reuses_project_helpers(helpers):
+    borrow, _ = helpers
+    ordinary = borrow()
+    leantool._give_back(ordinary, True)
+    staged = leantool.Project(Path("a"), {}, "lean", transient=True)
+    assert leantool._borrow(staged, Path("home")) is None
+    assert borrow() is ordinary
+    leantool._give_back(ordinary, True)

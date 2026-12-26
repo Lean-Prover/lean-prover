@@ -1,0 +1,12 @@
+{
+  "project": "leanprover-community/batteries",
+  "revision": "4488d40d070b9700d4d5a6aa342f0d40c31b2a2d",
+  "toolchain": "leanprover/lean4:v4.33.0",
+  "module": "Batteries.Data.List.Count",
+  "source_sha256": "9c4c45eeb15a282196454d324f1896b484722b216f4aca91cde82c6c833c4fb1",
+  "header_through": 27,
+  "declarations": [
+    {"name": "count_singleton'", "start": 28, "end": 28},
+    {"name": "count_concat", "start": 31, "end": 32}
+  ]
+}

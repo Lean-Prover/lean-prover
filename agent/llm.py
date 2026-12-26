@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -268,14 +269,25 @@ class LLMResponse:
 _budget_scope: ContextVar[tuple | None] = ContextVar("project_model_budget", default=None)
 
 
+def prompt_reserve(system: str, messages: list[dict]) -> int:
+    """Local admission estimate in UTF-8 bytes, independent of the provider tokenizer."""
+    envelope = {"system": system, "messages": messages}
+    return len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode())
+
+
 class ModelBudget:
     """Per-project generation limits. Only model turns serialize when usage controls admission."""
 
-    def __init__(self, max_model_calls: int | None, token_budget: int | None, cost_budget_usd: float | None):
+    def __init__(self, max_model_calls: int | None, token_budget: int | None, cost_budget_usd: float | None,
+                 *, reserve_input=False):
         self.limits = {"max_model_calls": max_model_calls, "token_budget": token_budget,
                        "cost_budget_usd": cost_budget_usd}
         if any(x is not None and (x < 0 or isinstance(x, float) and not math.isfinite(x)) for x in self.limits.values()):
             raise ValueError("model budgets must be finite and nonnegative")
+        if reserve_input and token_budget is None and cost_budget_usd is None:
+            raise ValueError("reserve_input requires a token or cost budget")
+        self.reserve_input = reserve_input
+        self._reservations = {}
         self._lock = threading.Lock()
         self._serial = threading.Lock() if token_budget is not None or cost_budget_usd is not None else nullcontext()
         self._calls = self._tokens = self._pending = 0
@@ -307,14 +319,40 @@ class ModelBudget:
                 return "cost_budget"
         return ""
 
-    def generate(self, key, cancelled, name, invoke) -> LLMResponse:
+    def _allowance(self, name, reserved):
+        """Compute the request ceiling while the usage lock is held."""
+        reason = self._limit()
+        if reason:
+            return reason, None
+        tokens = self.limits["token_budget"]
+        ceiling = None if tokens is None else tokens - self._tokens - reserved
+        if ceiling is not None and ceiling < 1:
+            return "token_budget", 0
+        cost = self.limits["cost_budget_usd"]
+        if cost is not None:
+            prices = _prices(name)
+            if prices is None:
+                return "unknown_price", None
+            if self.reserve_input:
+                # Include the cache-write premium when estimating the prompt.
+                incoming, outgoing, cached = prices
+                balance = (cost - self._cost) * 1_000_000 - reserved * max(incoming * 1.25, cached)
+                if balance < outgoing:
+                    return "cost_budget", 0
+                if outgoing and math.isfinite(balance / outgoing):
+                    affordable = math.floor(balance / outgoing)
+                    ceiling = affordable if ceiling is None else min(ceiling, affordable)
+        return "", ceiling
+
+    def generate(self, key, cancelled, name, invoke, *, reserved=0) -> LLMResponse:
         with self._serial:
             if cancelled():
                 return LLMResponse("[LLM error: cancelled]", termination="cancelled")
             with self._lock:
-                reason = self._limit()
-                if not reason and self.limits["cost_budget_usd"] is not None and _prices(name) is None:
-                    reason = "unknown_price"
+                reason, ceiling = self._allowance(name, reserved)
+                if self.reserve_input:
+                    self._reservations[key] = {"prompt_bytes": reserved, "output_ceiling": ceiling,
+                                               "denied": reason or None}
                 rows = self._rows.setdefault(key, [])
                 if reason:
                     self._denied.setdefault(key, reason)
@@ -327,8 +365,7 @@ class ModelBudget:
                 self._pending += 1
             charge = {}
             try:
-                cap = self.limits["token_budget"]
-                with settings.output_limit(None if cap is None else cap - self._tokens):
+                with settings.output_limit(ceiling):
                     reply = invoke()
                 counted = reply.prompt_tokens + reply.completion_tokens
                 charge = {**response_cost(reply, name), "tokens": max(reply.total_tokens, counted),
@@ -352,9 +389,11 @@ class ModelBudget:
                 usage[key] = {"tokens": sum(r["tokens"] for r in rows),
                               "token_usage_complete": all(r["token_usage_complete"] for r in rows),
                               "cost_usd": summary.pop("total_cost_usd"), **summary}
+                if key in self._reservations:
+                    usage[key]["last_reservation"] = self._reservations[key]
                 if key in self._denied:
                     usage[key]["termination"] = self._denied[key]
-            return ({**self.limits, "in_flight": self._pending, "exhausted": self._limit() or None,
+            return ({**self.limits, "reserve_input": self.reserve_input, "in_flight": self._pending, "exhausted": self._limit() or None,
                      "token_usage_complete": self._usage_complete and not self._pending,
                      "termination": next(iter(self._denied.values()), None)}, usage)
 
@@ -445,7 +484,9 @@ def chat(
     if scope := _budget_scope.get():
         budget, key, cancelled = scope
         # One admitted attempt maps to at most one provider generation, even for transient failures.
-        return budget.generate(key, cancelled, name, lambda: _chat(system, messages, temperature, 0, name, timeout))
+        reserved = prompt_reserve(system, messages) if budget.reserve_input else 0
+        return budget.generate(key, cancelled, name, lambda: _chat(system, messages, temperature, 0, name, timeout),
+                               reserved=reserved)
     return _chat(system, messages, temperature, retries, name, timeout)
 
 

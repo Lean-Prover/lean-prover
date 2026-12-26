@@ -6,13 +6,13 @@ export interface ToolArguments {
   diagnostics: { path: string; base_sha256?: string; seconds?: number }
 }
 export interface StdioArguments {
-  prove_theorem: { statement: string; max_steps?: number; goal_feedback?: boolean; use_model?: boolean; hint?: string; seconds?: number; token_budget?: number; statement_sha256?: string }
+  prove_theorem: { statement: string; max_steps?: number; goal_feedback?: boolean; use_model?: boolean; hint?: string; statement_sha256?: string; seconds?: number; max_model_calls?: number; token_budget?: number; cost_budget_usd?: number; reserve_input?: boolean }
   benchmark_score: { problems?: string; max_steps?: number; limit?: number }
   problems: { difficulty?: "trivial" | "easy" | "medium" | "hard" }
   validate_proof: { lean_code: string; statement?: string }
   loogle_search: { query: string; limit?: number }
   project_status: { path: string }
-  fill_gaps: { path: string; line?: number; declaration?: string; use_model?: boolean; max_steps?: number; base_sha256?: string; write?: boolean }
+  fill_gaps: { path: string; line?: number; declaration?: string; hint?: string; use_model?: boolean; max_steps?: number; base_sha256?: string; write?: boolean; seconds?: number; max_model_calls?: number; token_budget?: number; cost_budget_usd?: number; reserve_input?: boolean }
   try_proofs: { path: string; line: number; search?: "best_of_n" | "beam" | "sketch"; attempts?: number; beam_width?: number; seconds?: number; base_sha256?: string; proofs?: Array<string> }
   check_file: { path: string; against?: string }
   disprove: { statement: string }

@@ -447,3 +447,22 @@ def test_doctor_matrix_scopes_aliases_and_requires_capabilities(requests, capsys
     assert not any("private-key" in str(r.headers) for r in requests if r.url.port == 11434)
     requests.clear()
     assert run_cli(*opts, "--live", "--route", "missing-profile", "test") == 2 and not requests
+
+
+@pytest.mark.parametrize("name", ["openai", "responses", "anthropic", "ollama", "lmstudio", "llama.cpp", "vllm"])
+def test_prompt_reservation_precedes_provider_request(requests, monkeypatch, name):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("PROVER_PROVIDER", name)
+    monkeypatch.setenv("PROVER_MAX_TOKENS", "512")
+    messages = [{"role": "user", "content": "∀ 𝕟 : Nat, 𝕟 = 𝕟"}]
+    prompt = llm.prompt_reserve("prove", messages)
+    with llm.ModelBudget(None, prompt, None, reserve_input=True).task("a", lambda: False):
+        assert llm.chat("prove", messages).termination == "token_budget"
+        assert not requests
+    budget = llm.ModelBudget(None, prompt + 13, None, reserve_input=True)
+    with budget.task("a", lambda: False):
+        assert not llm.chat("prove", messages).content.startswith("[LLM error")
+    field = "max_output_tokens" if name == "responses" else "max_tokens"
+    assert json.loads(requests[0].content)[field] == 13
+    assert budget.snapshot()[1]["a"]["last_reservation"]["prompt_bytes"] == prompt

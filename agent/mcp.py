@@ -60,10 +60,6 @@ TOOLS = [
                 "goal_feedback": {"type": "boolean", "default": True},
                 "use_model": {"type": "boolean", "default": True},
                 "hint": {"type": "string", "maxLength": 20000},
-                "seconds": {"type": "integer", "minimum": 1, "maximum": 7200,
-                            "description": "Cooperative time limit checked between steps"},
-                "token_budget": {"type": "integer", "minimum": 1, "maximum": 10000000,
-                                 "description": "Stop after a model reply reaches this cumulative usage"},
                 "statement_sha256": {"type": "string", "description": "Reject any change to this reviewed statement."},
             },
             "required": ["statement"],
@@ -152,8 +148,20 @@ _OUTPUTS = {
     "review_patch": {"ok": "boolean", "check": "object"}, "build_project": {"ok": "boolean"},
     "compare_challenge": {"ok": "boolean"}, "code_mode": {"trace": "array"}, "workflow": {"trace": "array"},
 }
+_LIMITS = {
+    "seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "description": "Cooperative time limit"},
+    "max_model_calls": {"type": "integer", "minimum": 0, "maximum": 10000,
+                        "description": "Maximum generation attempts, including retries and helper calls"},
+    "token_budget": {"type": "integer", "minimum": 0, "maximum": 10000000,
+                     "description": "Cumulative reported tokens. Limits the next request's output."},
+    "cost_budget_usd": {"type": "number", "minimum": 0, "description": "Estimated spend limit in USD"},
+    "reserve_input": {"type": "boolean", "description": "Reserve prompt bytes under a token or cost budget"},
+}
 for _spec in TOOLS:
     _name = _spec["name"]
+    if _name in ("prove_theorem", "fill_gaps"):
+        _spec["inputSchema"]["properties"].update(_LIMITS)
+        _OUTPUTS[_name].update(budget="object", termination="string")
     _spec["_meta"] = {"effects": _EFFECTS.get(_name, ["lean"]), "version": "1"}
     _spec["outputSchema"] = {"type": "object", "properties": {
         key: {"type": kind} for key, kind in _OUTPUTS[_name].items()}}
@@ -313,27 +321,23 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         def limit():
             if "seconds" in args and time.monotonic() - started >= args["seconds"]:
                 return "time_budget"
-            if "token_budget" in args and tokens >= args["token_budget"]:
+            if tokens and "token_budget" in args and tokens >= args["token_budget"]:
                 return "token_budget"
             return None
 
         options = dict(proof_options or {})
         options.setdefault("problem_id", re.sub(r"\W+", "_", statement.split()[1])[:40]
                            if len(statement.split()) > 1 else None)
-        from . import llm
-
-        allowance = llm.ModelBudget(None, args["token_budget"], None) if "token_budget" in args else None
-        with allowance.task("proof", stop) if allowance else nullcontext():
-            r = prove(
-                statement,
-                notes=args.get("hint", ""),
-                max_steps=int(args.get("max_steps", 20)) if args.get("use_model", True) else 0,
-                verbose=False,
-                **options,
-                goal_feedback=bool(args.get("goal_feedback", True)),
-                on_event=tell,
-                should_stop=lambda: stop() or limit() is not None,
-            )
+        r = prove(
+            statement,
+            notes=args.get("hint", ""),
+            max_steps=int(args.get("max_steps", 20)) if args.get("use_model", True) else 0,
+            verbose=False,
+            **options,
+            goal_feedback=bool(args.get("goal_feedback", True)),
+            on_event=tell,
+            should_stop=lambda: stop() or limit() is not None,
+        )
         payload = _result_json(r, statement)
         if not r.proved and not r.error and not r.refutation and not stop() and (reason := limit()):
             payload.update(outcome="unresolved", termination=reason)
@@ -467,6 +471,33 @@ def _read_denied(args: dict, root: Path) -> bool:
                for key in ("path", "against") if key in args)
 
 
+def _metered(name, args, progress, stop, proof_options):
+    """Share one allowance across all helper calls and file gaps in this request."""
+    from . import llm
+
+    limits = (args.get("max_model_calls"), args.get("token_budget"), args.get("cost_budget_usd"))
+    reserve = args.get("reserve_input", False)
+    budget = llm.ModelBudget(*limits, reserve_input=reserve) if reserve or any(v is not None for v in limits) else None
+    deadline = time.monotonic() + args["seconds"] if "seconds" in args else None
+
+    def timed_out():
+        return deadline is not None and time.monotonic() >= deadline
+
+    def stopped():
+        return stop() or timed_out()
+
+    with budget.task(name, stopped) if budget else nullcontext():
+        payload, failed = _handle_tool(name, args, progress, stopped, proof_options=proof_options)
+    if budget:
+        state, usage = budget.snapshot()
+        payload.update(budget=state, **usage.get(name, {}))
+    if timed_out() and not stop() and not failed and not payload.get("proved") and not payload.get("written"):
+        payload["termination"] = "time_budget"
+        if name == "prove_theorem" and not payload.get("counterexample"):
+            payload["outcome"] = "unresolved"
+    return payload, failed
+
+
 def _call_tool(name, args, progress: Callable[[str], None] = lambda _: None,
                stop: Callable[[], bool] = lambda: False, *, workspace: Path | None = None,
                proof_options: dict | None = None) -> tuple[dict, bool]:
@@ -497,6 +528,8 @@ def _call_tool(name, args, progress: Callable[[str], None] = lambda _: None,
             return {"error": "server started with --no-model"}, True
         if any(t["name"] == name for t in operations.TOOLS):
             return operations.handle(name, args, progress, stop, root), False
+        if name in ("prove_theorem", "fill_gaps") and args.keys() & _LIMITS.keys():
+            return _metered(name, args, progress, stop, proof_options)
         return _handle_tool(name, args, progress, stop, proof_options=proof_options)
     except Exception as e:  # noqa: BLE001 — report tool crashes as MCP results
         return {"error": str(e)}, True

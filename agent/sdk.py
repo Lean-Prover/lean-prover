@@ -67,9 +67,11 @@ def call(name: str, arguments: dict | None = None, *, workspace: Path | None = N
 
 def prove(statement: str, *, max_steps: int = 20, use_model: bool = True, hint: str = "",
           seconds: int | None = None, token_budget: int | None = None, statement_sha256: str | None = None,
-          **options) -> dict:
+          max_model_calls: int | None = None, cost_budget_usd: float | None = None,
+          reserve_input: bool | None = None, **options) -> dict:
     args = {"statement": statement, "max_steps": max_steps, "use_model": use_model, "hint": hint,
-            "seconds": seconds, "token_budget": token_budget, "statement_sha256": statement_sha256}
+            "seconds": seconds, "token_budget": token_budget, "statement_sha256": statement_sha256,
+            "max_model_calls": max_model_calls, "cost_budget_usd": cost_budget_usd, "reserve_input": reserve_input}
     return call("prove_theorem", {k: v for k, v in args.items() if v is not None}, **options)
 
 
@@ -77,8 +79,14 @@ def check(path: str, *, against: str | None = None, **options) -> dict:
     return call("check_file", {"path": path, **({"against": against} if against else {})}, **options)
 
 
-def fill(path: str, *, write: bool = False, use_model: bool = False, **options) -> dict:
-    return call("fill_gaps", {"path": path, "write": write, "use_model": use_model}, **options)
+def fill(path: str, *, write: bool = False, use_model: bool = False, hint: str | None = None,
+         max_steps: int | None = None, seconds: int | None = None, token_budget: int | None = None,
+         max_model_calls: int | None = None, cost_budget_usd: float | None = None,
+         reserve_input: bool | None = None, **options) -> dict:
+    args = {"path": path, "write": write, "use_model": use_model, "hint": hint, "max_steps": max_steps,
+            "seconds": seconds, "token_budget": token_budget, "max_model_calls": max_model_calls,
+            "cost_budget_usd": cost_budget_usd, "reserve_input": reserve_input}
+    return call("fill_gaps", {k: v for k, v in args.items() if v is not None}, **options)
 
 
 @dataclass(frozen=True, slots=True)

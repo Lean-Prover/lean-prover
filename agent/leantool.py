@@ -25,6 +25,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,6 +58,7 @@ class Project:
     root: Path
     env: dict[str, str]
     lean: str
+    transient: bool = False
 
     def run(self, args: list[str], timeout: float,
             extra_path: Path | None = None) -> tuple[int, str, str]:
@@ -200,8 +202,23 @@ def invalidate_project(root: Path) -> None:
         helper.close()
 
 
+_worker_setup: ContextVar[tuple[Path, Project, dict] | None] = ContextVar("worker_setup", default=None)
+
+
+@contextmanager
+def worker_setup(path: Path, project: Project, setup: dict):
+    """Use a worker's private build for this one file across SDK and review calls."""
+    token = _worker_setup.set((path, project, setup))
+    try:
+        yield
+    finally:
+        _worker_setup.reset(token)
+
+
 def open_project(path: Path) -> Project:
     """Ask Lake how to run Lean for `path`. Cached until the project changes."""
+    if (worker := _worker_setup.get()) and worker[0] == path.resolve():
+        return worker[1]
     root = find_root(path)
     stamp = _configuration(root)
     with _lock:
@@ -230,6 +247,8 @@ def file_setup(project: Project, path: Path) -> dict:
     Also makes sure its imports are built. Slow in a project with Mathlib, so
     ask once per command. The bundled project uses no special options.
     """
+    if (worker := _worker_setup.get()) and worker[1] is project and worker[0] == path.resolve():
+        return worker[2]
     if project.root == bundled_root():
         return dict(PLAIN_SETUP)
     code, out, err = run_group(["lake", "setup-file", str(path.resolve()), "--no-build"], project.root, 300)
@@ -424,7 +443,8 @@ def _memory_left() -> float:
 def _borrow(project: Project, home: Path) -> _Helper | None:
     """An idle helper for this project, a new one if there is room for it, else
     the next one that finishes its work: too many would exhaust the memory."""
-    if os.name == "nt" or os.environ.get("PROVER_LEAN_SERVER", "1") == "0":
+    # A warm helper may already have the original module with the same name loaded.
+    if project.transient or os.name == "nt" or os.environ.get("PROVER_LEAN_SERVER", "1") == "0":
         return None
     state = build_state(project.root)
     spare = None

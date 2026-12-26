@@ -100,7 +100,9 @@ prover call check_file '{"path":"Main.lean","against":"Spec.lean"}' --no-model -
 
 ## Programmatic access
 
-The CLI, SDK, RPC and MCP share the tool dispatcher. For MCP, read `isError` and `structuredContent` or the JSON text fallback. For the CLI and SDK, read the outer `ok` and then `result`. A proof attempt has an `outcome` of `verified`, `refuted`, `unresolved`, `cancelled` or `error`. Check `termination` for cooperative time or token limits. These limits act between steps. An in-flight model request can finish over budget. Unknown model prices can yield a zero estimate.
+The CLI, SDK, RPC and MCP share the tool dispatcher. For MCP, read `isError` and `structuredContent` or the JSON text fallback. For the CLI and SDK, read the outer `ok` and then `result`. A proof attempt has an `outcome` of `verified`, `refuted`, `unresolved`, `cancelled` or `error`. Check `termination` for cooperative time or token limits. These limits act between steps. An in-flight model request can finish over budget. An unknown price blocks generation when a cost budget is active.
+
+Both `prove_theorem` and `fill_gaps` accept `hint`, `max_model_calls`, `seconds`, `token_budget`, `cost_budget_usd` and `reserve_input`. One request shares its allowance across helpers and gaps. Set `max_model_calls` to zero for automation only. Set `reserve_input` to true with a token or cost limit to account for estimated prompt size before dispatch. Inspect `budget` and, when present, `last_reservation` and `termination`. See the [accounting rules](PROJECTS.md#shared-model-budgets).
 
 ```python
 from pathlib import Path

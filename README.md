@@ -66,6 +66,20 @@ prover tui
 prover ask --no-model --offline 'theorem add_zero_test (n : Nat) : n + 0 = n'
 ```
 
+### Build both repositories locally
+
+Use sibling checkouts named `lean-prover` and `lean-prover-web`, or set `PROVER_WEB_DIR` to the web checkout. Use Python 3.11+, uv, Node 20+, npm, Elan and a trusted Lean project. From the prover checkout, prepare the dependencies once.
+
+```bash
+uv venv
+uv pip install -e '.[all]'
+(cd lean && lake exe cache get)
+(cd clients/typescript && npm ci)
+(cd ../lean-prover-web && npm ci)
+```
+
+Run `./scripts/build-local.sh` to build both Lean targets, the wheel, the TypeScript client and the Astro site. The script runs lint, editor, client and site checks and validates the published tool schemas and examples against the installed CLI. It accepts additional arguments for `uv build`, including `--offline` when the build dependencies are cached. Outputs are in `dist/`, `clients/typescript/dist/` and the web checkout's `dist/`. Run `.venv/bin/pytest tests/` for Python tests. The [project guide](docs/PROJECTS.md#reproduce-the-offline-batteries-sample) includes a pinned offline proof sample.
+
 ### Optional model
 
 In `prover tui`, press **m** then **p** for [provider setup](docs/PROVIDERS.md#choose-a-provider-in-the-terminal). Select a provider, type a model ID or choose **List IDs**, then **Use model**. The optional **Test** sends sample requests after confirmation. For Lean automation alone, run `prover tui --offline --no-model`.
@@ -200,7 +214,7 @@ prover rl-data --problems benchmark/problems.json --n-attempts 3 --out benchmark
 # GRPO fine-tune needs a trainable/GPU policy model — see agent/finetune.py.
 
 # Tests
-pytest tests/        # 753 tests (loop, compaction, session, TUI, commands, baselines)
+pytest tests/        # Loop, compaction, session, TUI, commands and baselines
 ```
 
 ## How it works
@@ -327,7 +341,7 @@ agent/              the agent (Python)
   lean_baseline.py  no-LLM baseline runner (prover lean-baseline)
   synth_lean.py     Lean-proved corpus JSONL writer (prover synth-lean)
 benchmark/          fixed theorem set + runner + import_standard.py + merge_reports.py
-tests/              pytest suite (753 tests)
+tests/              pytest suite
 leaderboard.json    local score history (prover leaderboard; served by lean-prover-web)
 ```
 

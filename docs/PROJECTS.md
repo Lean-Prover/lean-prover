@@ -87,7 +87,7 @@ The project runner can limit model requests across all workers. The optional lim
 ```bash
 prover project tasks.json --plan --max-model-calls 6 --token-budget 20000
 prover project tasks.json --workers 4 --max-model-calls 6 --token-budget 20000 \
-  --cost-budget-usd 0.50 --events attempts.jsonl
+  --cost-budget-usd 0.50 --reserve-input --events attempts.jsonl
 ```
 
 The first command only displays the plan. The second can contact your selected provider and incur charges.
@@ -97,8 +97,11 @@ The first command only displays the plan. The second can contact your selected p
 | `--max-model-calls N` | A hard limit of N generation attempts. Workers reserve a slot before dispatch. A timeout or failed attempt still consumes its slot. |
 | `--token-budget N` | A limit on reported input and output tokens. Each request caps output to the remaining allowance. Input can push the total over the limit. Missing usage blocks subsequent calls. |
 | `--cost-budget-usd AMOUNT` | A soft limit on estimated spend. An unpriced model is blocked before dispatch. Missing usage or an unavailable estimate stops subsequent requests. |
+| `--reserve-input` | Requires a token or cost budget. Reserve one estimated input token per UTF-8 byte of the compact system and message JSON. Reduce the output ceiling before dispatch. If no output fits, skip the request. |
 
-All limits accept zero. Lean can continue checking a final answer, revalidating cached work or solving tasks through automation. Under a token or cost limit, only one generation runs at a time, while Lean checks can still run in parallel. The last response can exceed the threshold. Actual invoices may differ because provider prices, caches and reported usage vary. Use a provider-side spending cap for a financial guarantee. With any model budget active, Prover disables automatic generation retries and falls back to keyword retrieval instead of requesting embeddings.
+With reservations enabled, each metered task reports its `last_reservation` with `prompt_bytes`, `output_ceiling` and a possible `denied` reason. The cost estimate reserves the higher of the cached input rate and the ordinary input rate with a 25% cache-write premium. Model-specific wrappers and tokenizers can vary. Only reported usage counts toward the next turn. A manifest's `hint` reaches both statement proofs and file gap prompts.
+
+All numeric limits accept zero. Lean can continue checking a final answer, revalidating cached work or solving tasks through automation. Under a token or cost limit, only one generation runs at a time, while Lean checks can still run in parallel. The last response can exceed the threshold. Actual invoices may differ because provider prices, caches and reported usage vary. Use a provider-side spending cap for a financial guarantee. With any model budget active, Prover disables automatic generation retries and falls back to keyword retrieval instead of requesting embeddings.
 
 The checkpoint records `model_calls`, `total_tokens`, `total_cost_usd` and `pricing_status`. If `budget.token_usage_complete` is false, the token count includes only available data. Missing costs remain null. `budget.in_flight` counts outstanding attempts in a snapshot. `budget.exhausted` can be set even when the last allowed call proves the final theorem. When a task actually needs another call and is denied, inspect its `termination` and the run's first budget stop. Possible reasons are `model_call_budget`, `token_budget`, `cost_budget`, `unknown_price` and `unknown_usage`. A time limit reports `time_budget`.
 
@@ -129,3 +132,20 @@ prover review --project batch.json --dependents
 ```
 
 Use one built Lake project with file tasks. The first command proposes changes, stages them together and rechecks compiled importers. It writes a checkpoint without applying source changes. Check `merged.ok` and the per-module replay reports in `merged.files`. A failed combined check returns a nonzero exit code and sets `complete` to false even when each task passed individually. Any later approval rechecks the batch.
+
+
+For multiple files, workers use the last successful Lake build to augment the manifest dependencies. Run `lake build` first. Each verified producer exports its compiled module to a temporary directory. Downstream workers import the new proof, even if the compiled module on disk still uses `sorry`. Independent files can run concurrently. Prover removes the temporary directory after the workers finish and performs a separate combined check.
+
+The checkpoint records each exported source's `module_source_sha256`. Consumers map module names to those hashes in `staged_imports`. A stale build, a conflict with the manifest order, missing replay, or a change during the run prevents a successful combined check. `--plan` shows the static dependencies without opening Lake. Execution resolves the effective dependencies before checking for reusable work.
+
+## Reproduce the offline Batteries sample
+
+From the prover repository, with the package installed and its pinned dependencies built, run the following command.
+
+```bash
+LEAN_NUM_THREADS=3 python benchmark/holdout.py lean/.lake/packages/batteries --seconds 600
+```
+
+The runner checks the pinned revision, toolchain and source digest. It copies the header and two theorem statements from `Batteries.Data.List.Count` to a fresh temporary module, replaces both proofs with gaps and excludes the rest of the file. It rejects any import of the original module. Evaluation disables model requests, proof retrieval, corpus writes and checkpoint reuse. Normal imported library lemmas and Lean automation remain available. The local checkout and its build artifacts must be trusted.
+
+Exit 0 means both gaps were filled and replayed. Exit 1 means a valid attempt remained unresolved. Exit 2 signals a setup or isolation failure. The JSON includes the pin, environment, tactics, proof terms, budget and axioms. This small sample measures offline automation on two related list identities. It cannot establish performance across projects or models.
