@@ -350,7 +350,11 @@ class LocalScreen(ModalScreen[None]):
         model = self._discovered_ids[cursor.row]
         backend = self._backend()
         from ..models import load_profiles, selection_warning
+        from ..provider_config import models_disabled
 
+        if self.app._run_active or models_disabled():
+            self.notify("Switching models is disabled during a run or with --no-model.", severity="warning")
+            return
         if warning := selection_warning(model, backend.id):
             self.notify(warning, severity="warning")
             return
@@ -362,6 +366,7 @@ class LocalScreen(ModalScreen[None]):
         if not save_models(self, active=model, profiles=existing):
             return
         backend.configure(model=model)
+        self.app.lean_only = False
         if hasattr(self.app, "_refresh_model_cache"):
             self.app._refresh_model_cache()
         self._refresh()
@@ -1165,6 +1170,8 @@ class ModelsScreen(ModalScreen[None]):
     CSS_PATH: ClassVar[str] = "screens.tcss"
 
     BINDINGS: ClassVar[list[Binding]] = [
+        Binding("p", "provider_setup", "Providers", show=False),
+        Binding("l", "lean_only", "Lean only", show=False),
         Binding("enter", "select_profile", "Select", show=False),
         Binding("a", "add_profile", "Add", show=False),
         Binding("e", "edit_profile", "Edit", show=False),
@@ -1185,7 +1192,7 @@ class ModelsScreen(ModalScreen[None]):
         yield dialog("models-box", "model profiles",
                      Static("", id="models-title"), search,
                      OptionList(id="models-list", classes="dialog-body"),
-                     hint="enter use · a add · e edit · d delete · q close", size="-tall")
+                     hint="p providers · l Lean only · enter use · a add · e edit · d delete · q close", size="-tall")
 
     def on_mount(self) -> None:
         self._reload()
@@ -1198,17 +1205,27 @@ class ModelsScreen(ModalScreen[None]):
             self._reload()
 
     def _reload(self) -> None:
-        from agent import models as models_mod
+        from .. import models as models_mod
+        from ..provider_config import endpoint_origin, models_disabled
+        from .setup import active_route
 
         self._profiles = models_mod.load_profiles()
         self._active = models_mod.resolved_model_name()
-        self.query_one("#models-title", Static).update(
-            Text.assemble("active: ", (self._active or "none", "cyan")))
+        if models_disabled():
+            title = "Lean only · model access disabled at launch"
+        elif self.app.lean_only:
+            title = "Lean only · select a model to resume assisted proofs"
+        elif config := active_route():
+            route = config.public_info()
+            title = f"{self._active} · {route['name']} · {route['kind']} · {route['origin']}"
+        else:
+            title = "Lean only · saved provider unavailable · press p to choose another"
+        self.query_one("#models-title", Static).update(Text(title, style="cyan"))
         opt_list = self.query_one(OptionList)
         marked = opt_list.highlighted
         opt_list.clear_options()
         if not self._profiles:
-            opt_list.add_option(Option("no profiles yet — press a to add one", id=None))
+            opt_list.add_option(Option("no profiles yet — press p to choose a provider", id=None))
             return
         profiles = self._profiles
         if self._search:
@@ -1223,7 +1240,7 @@ class ModelsScreen(ModalScreen[None]):
                 ("▸ " if active else "  ", "bold cyan"),
                 (profile.name, "bold cyan" if active else ""),
                 f"  {label}" if label else "",
-                (f"  {profile.provider or profile.base_url or 'endpoint from the environment'}", "dim"),
+                (f"  {profile.provider or (endpoint_origin(profile.base_url) if profile.base_url else 'automatic')}", "dim"),
             ), id=profile.name))
         if marked is None:
             marked = next((i for i, p in enumerate(profiles) if p.name == self._active), 0)
@@ -1246,17 +1263,43 @@ class ModelsScreen(ModalScreen[None]):
             return None
         return next((p for p in self._profiles if p.name == option.id), None)
 
+    def action_provider_setup(self) -> None:
+        from .setup import ProviderScreen
+
+        self.app.push_screen(ProviderScreen(), lambda _: self._reload())
+
+    def action_lean_only(self) -> None:
+        if self.app._run_active:
+            self.notify("Wait for the proof run to finish.", severity="warning")
+            return
+        self.app.lean_only = True
+        self.app._refresh_model_cache()
+        self._reload()
+
     def action_select_profile(self) -> None:
+        from ..provider_config import models_disabled
+
+        if self.app._run_active or models_disabled():
+            self.notify("Switching models is disabled during a run or with --no-model.", severity="warning")
+            return
         profile = self._current()
         if profile is None:
             return
         from ..models import selection_warning
+        from ..provider_config import require_provider
 
+        if profile.provider:
+            try:
+                require_provider(profile.provider)
+            except ValueError:
+                self.notify("Provider unavailable. Press p to choose another.", severity="warning")
+                return
         if warning := selection_warning(profile.name, profile.provider):
             self.notify(warning, severity="warning")
             return
         if not save_models(self, active=profile.name, profiles=self._profiles):
             return
+        self.app.lean_only = False
         self.notify(f"Active model: {profile.name}")
         if hasattr(self.app, "_refresh_model_cache"):
             self.app._refresh_model_cache()

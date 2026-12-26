@@ -425,6 +425,6 @@ def _build_parser() -> argparse.ArgumentParser:
         command.add_argument("--offline", action="store_true", help="disable remote model, search and update calls")
         if name in ("mcp", "rpc", "acp", "call", "codemode"):
             command.add_argument("--workspace", help="run in this Lean project directory")
-        if name in ("prove", "ask", "mcp", "rpc", "call", "codemode", "bench", "acp", "project"):
+        if name in ("prove", "ask", "mcp", "rpc", "call", "codemode", "bench", "acp", "project", "tui"):
             command.add_argument("--no-model", action="store_true", help="Lean automation only")
     return ap

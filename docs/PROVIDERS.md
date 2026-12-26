@@ -7,7 +7,18 @@ prover providers --json
 prover doctor --provider ollama --model qwen3:8b --offline --json
 ```
 
-Both commands inspect local configuration. The model ID in this example must match one your server serves. Run `PROVER_OFFLINE=1 prover providers --models ollama` to ask the loopback server for IDs. Prover leaves starting the server and loading weights to its operator.
+Both commands inspect local configuration. The model ID in this example must match one your server serves. Run `prover providers --offline --models ollama` to ask the loopback server for IDs. Prover leaves starting the server and loading weights to its operator.
+
+## Choose a provider in the terminal
+
+Run `prover tui` and press **m** in the problem list, or enter `/models`. The header shows the active model, provider, API kind and destination origin. A gateway's private path and query string stay out of the header.
+
+1. Press **p**. Choose a named provider. Configure its endpoint and credentials in the environment or `providers.json` before launching. Changing the provider clears the old model ID and discovery results.
+2. Type an ID or choose **List IDs** to query the selected endpoint. Select a result with the arrow keys and Enter. Manual entry works with gateways that omit discovery.
+3. **Test** asks before sending sample requests, which may incur charges. It reports discovery, generation, streaming and tool support separately. It never runs the requested tool or sends a theorem. Esc leaves setup and stops subsequent probes. An in-flight request can finish.
+4. **Use model** saves the ID and provider reference. It works without running a test. Switching a saved ID to another provider requires confirmation. A profile with its own endpoint or key must be edited explicitly. Launch overrides can prevent activation.
+
+Press **l** in the profiles screen for Lean-only proof runs in this session. Select a profile to resume assisted proofs. Launch with `prover tui --no-model` to disable even explicit model probes for the process. Add `--offline` to block other remote requests. With `--offline` alone, loopback model servers remain available.
 
 ## Routes
 

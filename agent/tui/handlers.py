@@ -110,7 +110,7 @@ class ProverRunMixin:
         self.call_from_thread(self._set_row_status, pid, "running")
         result = prove(
             problem["statement"],
-            max_steps=20,
+            max_steps=self.proof_steps,
             verbose=False,
             problem_id=pid,
             goal_feedback=True,
@@ -283,7 +283,7 @@ class ProverRunMixin:
         result = SimpleNamespace(proved=False, stopped=False, proof="")
         try:
             summary = None
-            if branch_at is not None and os.environ.get("PROVER_BRANCH_SUMMARY", "1") != "0":
+            if self.proof_steps and branch_at is not None and os.environ.get("PROVER_BRANCH_SUMMARY", "1") != "0":
                 from agent.branch_summary import summarize_branch_with_model
 
                 summary = summarize_branch_with_model(records)
@@ -296,7 +296,7 @@ class ProverRunMixin:
                         "[dim]branch summary unavailable — continuing with "
                         "recorded history only[/dim]")
             result = prove(
-                statement, max_steps=20, verbose=False,
+                statement, max_steps=self.proof_steps, verbose=False,
                 problem_id=pid, goal_feedback=True,
                 on_event=lambda ev: self._probe_event(pid, ev),
                 should_stop=lambda: self._stop_flag,

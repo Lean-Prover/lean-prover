@@ -24,7 +24,8 @@ def add_provider_commands(sub) -> None:
     providers = sub.add_parser("providers", help="list providers without contacting them")
     providers.add_argument("--models", metavar="NAME", help="query one provider for model IDs")
     providers.add_argument("--json", action="store_true")
-    providers.set_defaults(fn=_providers)
+    providers.add_argument("--offline", action="store_true", help="only query loopback endpoints")
+    providers.set_defaults(fn=_providers, ai_options=True)
     doctor = sub.add_parser("doctor", help="check Lean and model configuration")
     doctor.add_argument("--provider", help="provider to inspect")
     doctor.add_argument("--model", help="model ID to inspect")
@@ -115,14 +116,19 @@ async def _stream_probe(config: ProviderConfig, model: str, tools: bool) -> str:
     return "incomplete"
 
 
-def _live(config: ProviderConfig, model: str) -> dict:
+def live_probe(config: ProviderConfig, model: str, *, stop=lambda: False) -> dict:
+    """Send explicit sample probes, checking for cancellation between requests."""
     result = dict.fromkeys(("discovery", "completion", "streaming", "tools"), "not tested")
+    if stop():
+        return result
     if problem := llm.missing_key(model):
         result["completion"] = _failure(problem)
         return result
     ids = llm.available_models(timeout=10, model_name=model)
     result["discovery"] = "ok" if ids else "unavailable"
     result["listed"] = model in ids if ids else None
+    if stop():
+        return result
     reply = llm.chat("Test the API.", [{"role": "user", "content": "Reply with OK."}],
                      model_name=model, retries=0, timeout=30)
     if reply.content.startswith("[LLM error"):
@@ -132,6 +138,8 @@ def _live(config: ProviderConfig, model: str) -> dict:
     else:
         result["completion"] = "ok"
     for key in ("streaming", "tools"):
+        if stop():
+            break
         try:
             result[key] = asyncio.run(asyncio.wait_for(_stream_probe(config, model, key == "tools"), 30))
         except TimeoutError:
@@ -198,7 +206,7 @@ def _doctor(args: argparse.Namespace) -> int:
         if not lean["mathlib"]:
             fixes.append("Install the project's Mathlib dependencies and obtain the build cache.")
         report = {"lean": lean, "provider": config.public_info(), "model": model,
-                  "offline": offline(), "fixes": fixes, "live": _live(config, model) if args.live else None}
+                  "offline": offline(), "fixes": fixes, "live": live_probe(config, model) if args.live else None}
         if args.repair:
             repair = {"status": "not tested", "seed_rejected": False, "verified": False}
             if report["live"]["completion"] == "ok" and not fixes:

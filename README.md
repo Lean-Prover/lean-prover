@@ -62,6 +62,8 @@ prover ask --no-model --offline 'theorem add_zero_test (n : Nat) : n + 0 = n'
 
 ### Optional model
 
+In `prover tui`, press **m** then **p** for [provider setup](docs/PROVIDERS.md#choose-a-provider-in-the-terminal). Select a provider, type a model ID or choose **List IDs**, then **Use model**. The optional **Test** sends sample requests after confirmation. For Lean automation alone, run `prover tui --offline --no-model`.
+
 Select the endpoint separately from the model name. Set the matching key in the environment for authenticated endpoints. Use model IDs served by that endpoint.
 
 | Provider flag | Endpoint | Key |
@@ -75,7 +77,7 @@ Select the endpoint separately from the model name. Set the matching key in the 
 | `--provider vllm` | `VLLM_BASE_URL`, default loopback port 8000 | `VLLM_API_KEY` |
 
 ```bash
-prover providers --models ollama
+prover providers --offline --models ollama
 prover doctor --offline --provider ollama --model "$LOCAL_MODEL" --live
 prover ask --provider anthropic --model "$CLAUDE_MODEL" 'theorem test : True'
 prover code --provider openai --model "$MODEL_ID" --json 'Inspect Main.lean and explain any remaining goals'

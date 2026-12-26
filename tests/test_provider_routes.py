@@ -332,3 +332,69 @@ def test_repair_rejects_untrusted_output_and_setup_failure(tmp_path, monkeypatch
     monkeypatch.setattr(lean, "check_file", lambda *a, **k: (False, "toolchain failed"))
     monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("seed was not checked"))
     assert _repair_probe("alias", tmp_path)["status"] == "seed check failed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("provider", "port", "suffix"), [
+    ("anthropic", 8111, "/messages"), ("openai", 8112, "/chat/completions"),
+    ("responses", 8112, "/responses"), ("ollama", 11434, "/chat/completions"),
+])
+async def test_terminal_tests_selected_route_before_activation(requests, monkeypatch, provider, port, suffix):
+    """Use real transports with simulated HTTP, including the TUI's background worker."""
+    from textual.widgets import Input, Select, Static
+
+    from agent.tui import ProverApp
+    from agent.tui.setup import ProviderScreen
+
+    monkeypatch.setenv("PROVER_OFFLINE", "1")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8111/proxy/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8112/proxy/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "alice-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "bob-key")
+    monkeypatch.setattr("agent.tui.PROBLEMS_FILE", models.models_store_path().with_name("none"))
+    app = ProverApp()
+    async with app.run_test(size=(90, 28)) as pilot:
+        await pilot.pause()
+        screen = ProviderScreen()
+        await app.push_screen(screen)
+        screen.query_one(Select).value = provider
+        await pilot.pause()
+        screen.query_one("#setup-id", Input).value = "alias"
+        assert not requests
+        await pilot.click("#setup-test")
+        assert not requests
+        await pilot.press("y")
+        for _ in range(150):
+            await pilot.pause(0.03)
+            if not screen.pending:
+                break
+        summary = str(screen.query_one("#setup-result", Static).content)
+        assert "completion ok" in summary and "key" not in summary
+        assert len(requests) == 4
+        assert all(r.url.host == "127.0.0.1" and r.url.port == port for r in requests)
+        assert all(r.url.path.endswith(suffix) for r in requests if r.method == "POST")
+        assert not models.models_store_path().exists()
+        await pilot.click("#setup-use")
+        await pilot.pause()
+        assert llm.provider_for_run("alias").name == provider
+        saved = models.load_profiles()[0]
+        assert saved.provider == provider and not saved.api_key and not saved.base_url
+        assert not any(k in models.models_store_path().read_text() for k in ("alice-key", "bob-key"))
+
+
+def test_probe_stops_after_discovery(requests):
+    from agent.cli.providers import live_probe
+
+    with models.provider_scope("ollama") as config:
+        report = live_probe(config, "alias", stop=lambda: bool(requests))
+    assert len(requests) == 1 and requests[0].method == "GET"
+    assert report["discovery"] == "ok" and report["completion"] == "not tested"
+
+
+def test_offline_provider_listing(requests, monkeypatch, capsys):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://chat.example/v1")
+    assert run_cli("providers", "--offline", "--models", "openai", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["models"] == [] and not requests
+    assert run_cli("providers", "--offline", "--models", "ollama", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["models"] == ["alias"]
+    assert len(requests) == 1 and requests[0].url.host == "127.0.0.1"

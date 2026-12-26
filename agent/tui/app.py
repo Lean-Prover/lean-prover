@@ -184,6 +184,7 @@ class ProverApp(ProverRunMixin, App):
         self.command_registry = create_default_command_registry()
         self._live_tokens: int = 0
         self._live_cost: float = 0.0
+        self.lean_only = False
         self._status_model: str = self._model_label
         self._run_active: bool = False
         self._stop_flag: bool = False
@@ -280,7 +281,18 @@ class ProverApp(ProverRunMixin, App):
         """The model as the user should see it: without a key there is none to ask."""
         from agent import llm
 
+        if self.proof_steps == 0:
+            return "Lean only"
         return "no model" if llm.missing_key(self.model) else self.model
+
+    @property
+    def proof_steps(self) -> int:
+        """The process-wide no-model option always wins over a session choice."""
+        from agent.provider_config import models_disabled
+
+        from .setup import active_route
+
+        return 0 if self.lean_only or models_disabled() or active_route() is None else 20
 
     @property
     def session_dir(self) -> Path:
@@ -1062,20 +1074,26 @@ class ProverApp(ProverRunMixin, App):
                 return
         self._branch_run(current, turn)
 
-    def _switch_model(self, name: str, provider: str | None = None) -> None:
+    def _switch_model(self, name: str, provider: str | None = None) -> bool:
         """/model <name>[@provider] — activate a model profile, optionally bound
         to a named provider's endpoint."""
         from agent import models as models_mod
-        from agent.provider_config import provider_config_from_name
+        from agent.provider_config import models_disabled, provider_config_from_name
 
+        if models_disabled():
+            self.notify("Model access is disabled at launch.", severity="warning")
+            return False
+        if self._run_active:
+            self.notify("Wait for the proof run to finish before switching models.", severity="warning")
+            return False
         if warning := models_mod.selection_warning(name, provider):
             self.notify(warning, severity="warning")
-            return
+            return False
         if provider:
             pc = provider_config_from_name(provider)
             if pc is None:
                 self.notify(f"No provider named {provider}.", severity="warning")
-                return
+                return False
             profiles = models_mod.load_profiles()
             existing = next((p for p in profiles if p.name == name), None)
             profile = ModelProfile(
@@ -1089,21 +1107,27 @@ class ProverApp(ProverRunMixin, App):
             )
             profiles = [p for p in profiles if p.name != name] + [profile]
             if not save_models(self, active=name, profiles=profiles):
-                return
+                return False
             self._log(f"model set to [bold]{escape(name)}[/bold] "
                       f"via [cyan]{escape(provider)}[/cyan]")
             self.notify(f"Model set to {name} ({provider}).")
         else:
-            profile = models_mod.profile_for(name)
+            try:
+                profile = models_mod.profile_for(name)
+            except ValueError:
+                self.notify("This provider is unavailable. Open /models and press p.", severity="warning")
+                return False
             if profile is None:
                 self.notify(f"No profile named {name} — use /models to add one.",
                             severity="warning")
-                return
+                return False
             if not save_models(self, active=name):
-                return
+                return False
             self._log(f"model set to [bold]{escape(name)}[/bold]")
             self.notify(f"Model set to {name}.")
+        self.lean_only = False
         self._refresh_model_cache()
+        return True
 
     def _switch_session(self, session_id: str) -> None:
         """Make a recorded session the active/current one (live session switch)."""

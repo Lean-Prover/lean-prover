@@ -43,9 +43,13 @@ def is_loopback(url: str) -> bool:
         return False
 
 
+def models_disabled() -> bool:
+    return os.getenv("PROVER_NO_MODEL", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def check_endpoint(url: str) -> None:
     """Validate the endpoint before resolving OAuth or issuing any request."""
-    if os.getenv("PROVER_NO_MODEL", "").lower() in {"1", "true", "yes", "on"}:
+    if models_disabled():
         raise ValueError("model access disabled by PROVER_NO_MODEL")
     try:
         parts = urlsplit(url)
@@ -396,10 +400,12 @@ def _default_provider_configs() -> list[ProviderConfig]:
     ]
 
 
-def effective_provider_configs() -> list[ProviderConfig]:
+def effective_provider_configs(*, include_legacy: bool = True) -> list[ProviderConfig]:
     """Persisted configs, then the built-in ones they do not replace."""
     defaults = _default_provider_configs()
     persisted = _saved_providers()
+    if persisted is None and not include_legacy:
+        return defaults
     if persisted is None:
         # Old model names must not replace built-in provider identities.
         reserved = {p.name for p in defaults}
