@@ -116,3 +116,11 @@ def test_scaled_squares_survive_colliding_monomials(expression):
 def test_negative_remainder_is_never_silently_discarded():
     assert poly._scaled_square(p("(x + y) ^ 4 - 1")) is None
     assert poly._scaled_square(p("-(x + y) ^ 4")) is None
+
+
+@pytest.mark.parametrize("offset", [7, -3])
+def test_expanded_power_with_constant_remainder(offset):
+    expanded = p(f"(x + y) ^ 4 + ({offset})")
+    forms, rest = poly.squares(expanded)
+    assert rest == offset and len(forms) == 1
+    assert poly.add(expanded, poly.mul(forms[0], forms[0]), -1) == {(): Fraction(offset)}

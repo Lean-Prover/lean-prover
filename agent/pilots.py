@@ -10,6 +10,7 @@ import json
 import math
 import operator
 import re
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -30,6 +31,9 @@ def add_commands(sub) -> None:
     suggest.add_argument("ranker", type=Path)
     suggest.add_argument("statement")
     suggest.set_defaults(fn=_run)
+    serve = actions.add_parser("serve", help="serve arithmetic suggestions over local JSON lines on stdin")
+    serve.add_argument("ranker", type=Path)
+    serve.set_defaults(fn=_run)
     verify = sub.add_parser("verify-function", help="check a Python integer expression against an equality contract")
     verify.add_argument("source", type=Path)
     verify.add_argument("--spec", required=True, help="expected result using argument names and +, -, *")
@@ -145,6 +149,7 @@ def _train(corpus: Path, out: Path) -> dict:
     held_out = rows[::5]
     train = [row for i, row in enumerate(rows) if i % 5]
     ranker = _fit(train)
+    ranker["train_sha256"] = [hashlib.sha256(g.encode()).hexdigest() for g, _ in train]
     baseline = max(sorted(ranker["counts"]), key=ranker["counts"].get)
     metrics = {
         "train": len(train), "held_out": len(held_out), "skipped": skipped,
@@ -157,16 +162,35 @@ def _train(corpus: Path, out: Path) -> dict:
     return {"ok": True, "status": "trained", **metrics}
 
 
+def _serve(ranker):
+    _rank(ranker, "")
+    for line in sys.stdin:
+        try:
+            if len(line) > 8192:
+                raise ValueError("request exceeds 8192 characters")
+            data = json.loads(line)
+            if not isinstance(data, dict) or not isinstance(data.get("statement"), str):
+                raise TypeError("expected a statement")
+            goal = _goal(data["statement"])
+            result = {"ok": True, "tactics": _rank(ranker, goal), "verified": False}
+        except (TypeError, ValueError, RecursionError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        print(json.dumps(result), flush=True)
+    return 0
+
+
 def _run(args: argparse.Namespace) -> int:
     try:
         if args.action == "train":
             result = _train(args.corpus, args.out)
+        elif args.action == "serve":
+            return _serve(json.loads(args.ranker.read_bytes()))
         elif args.action == "suggest":
             ranker = json.loads(args.ranker.read_text(encoding="utf-8"))
             result = {"ok": True, "status": "suggestions", "tactics": _rank(ranker, _goal(args.statement))}
         else:
             result = _verify(args.source.read_text(encoding="utf-8"), args.spec)
-    except (ValueError, TypeError, SyntaxError, OSError, KeyError, RecursionError) as exc:
+    except (ValueError, TypeError, SyntaxError, OSError, KeyError, RecursionError, OverflowError) as exc:
         print(json.dumps({"ok": False, "status": "invalid input", "error": str(exc)}))
         return 2
     print(json.dumps(result))
@@ -214,9 +238,9 @@ def _verify(source: str, expected: str) -> dict:
     if (function.decorator_list or getattr(function, "type_params", None)
             or not 1 <= len(params.args) <= 6 or params.defaults or params.kwonlyargs
             or params.kwarg or params.vararg or params.posonlyargs
-            or len(function.body) != 1 or not isinstance(function.body[0], ast.Return)
-            or not function.body[0].value):
-        raise ValueError("expected one plain function with 1–6 arguments and only a return statement")
+            or len(function.body) > 7 or not isinstance(function.body[-1], ast.Return)
+            or not function.body[-1].value):
+        raise ValueError("expected one plain function with 1–6 arguments, up to six locals and a final return")
     annotations = [function.returns, *(p.annotation for p in params.args)]
     if not all(isinstance(a, ast.Name) and a.id == "int" for a in annotations):
         raise ValueError("annotate every argument and the result as int")
@@ -225,14 +249,43 @@ def _verify(source: str, expected: str) -> dict:
         raise ValueError("duplicate parameter names")
     if sum(1 for tree in (program, specification) for _ in ast.walk(tree)) > 128:
         raise ValueError("function and specification exceed 128 syntax nodes")
-    implementation = _expression(function.body[0].value, names)
+    # Reusing a local many times can expand a small AST exponentially.
+    sizes = dict.fromkeys(names, 1)
+
+    def expanded_size(expr):
+        size = sum(sizes.get(n.id, 1) if isinstance(n, ast.Name) else 1 for n in ast.walk(expr))
+        if size > 384:
+            raise ValueError("expanded expression exceeds the verification limit")
+        return size
+
+    variables = names.copy()
+    locals_ = []
+    bindings = []
+    for item in function.body[:-1]:
+        if (not isinstance(item, ast.Assign) or len(item.targets) != 1
+                or not isinstance(item.targets[0], ast.Name) or item.targets[0].id in variables):
+            raise ValueError("expected one fresh name per integer assignment")
+        value = _expression(item.value, variables)
+        sizes[item.targets[0].id] = expanded_size(item.value)
+        locals_.append(value)
+        bindings.append(f"let v{len(variables)} : Int := {value.lean}")
+        variables.append(item.targets[0].id)
+    expanded_size(function.body[-1].value)
+    implementation = _expression(function.body[-1].value, variables)
+
+    def run(inputs):
+        for local in locals_:
+            inputs += (local.evaluate(inputs),)
+        return implementation.evaluate(inputs)
+
     spec = _expression(specification.body, names)
     arguments = " ".join(f"v{i}" for i in range(len(names)))
     binder = f"({arguments} : Int)"
-    code = (f"import Mathlib.Tactic.Ring\n\ndef pilotImplementation {binder} : Int := {implementation.lean}\n"
+    body = "\n  ".join([*bindings, implementation.lean])
+    code = (f"import Mathlib.Tactic.Ring\n\ndef pilotImplementation {binder} : Int :=\n  {body}\n"
             f"def pilotSpecification {binder} : Int := {spec.lean}\n")
     inputs = itertools.product((0, 1, -1, 2, -2), repeat=len(names))
-    witness = next((xs for xs in inputs if implementation.evaluate(xs) != spec.evaluate(xs)), None)
+    witness = next((xs for xs in inputs if run(xs) != spec.evaluate(xs)), None)
     if witness:
         concrete = " ".join(f"({x} : Int)" for x in witness)
         code += (f"theorem pilotCounterexample : pilotImplementation {concrete} ≠ "
@@ -243,12 +296,15 @@ def _verify(source: str, expected: str) -> dict:
                  "  ring\n")
     checked, log = _check(code)
     result = {"ok": checked and witness is None, "function": function.name,
+              "spec_sha256": hashlib.sha256(expected.encode()).hexdigest(), "spec": expected,
+              "assumptions": ["All arguments are mathematical integers", "Resource limits and exceptions are excluded"],
+              "bindings": {name: f"v{i}" for i, name in enumerate(variables)},
               "status": "unverified", "lean": code, "source_sha256": hashlib.sha256(source.encode()).hexdigest()}
     if not checked:
         result["diagnostics"] = log[-1500:]
     elif witness:
         result.update(status="counterexample", inputs=dict(zip(names, witness, strict=True)),
-                      actual=implementation.evaluate(witness), expected=spec.evaluate(witness))
+                      actual=run(witness), expected=spec.evaluate(witness))
     else:
         result["status"] = "verified translation"
     return result

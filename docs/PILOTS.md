@@ -50,7 +50,7 @@ prover verify-function square_inc.py --spec 'x*x + 2*x'
 
 In the same local run, Lean verified the first translated contract for every integer. For the second, it checked the counterexample `x = 0`, where the function returns 1 and the specification expects 0.
 
-The input must contain one undecorated function with one to six ordinary parameters, all annotated `int`, an `int` result and a single return statement. Expressions support parameters, integer literals below one billion, parentheses, unary minus, addition, subtraction and multiplication. The combined inputs are limited to 8,192 characters and 128 syntax nodes. Calls, effects, branches, defaults and loops are excluded.
+The input must contain one undecorated function with one to six ordinary parameters, all annotated `int`, an `int` result, up to six assignments to fresh local names and a final return statement. The specification uses only the original arguments. Each local becomes a typed integer binding in Lean. Expansion of repeated local references is bounded. Expressions support parameters, integer literals below one billion, parentheses, unary minus, addition, subtraction and multiplication. The combined inputs are limited to 8,192 characters and 128 syntax nodes. Calls, effects, branches, defaults and loops are excluded.
 
 The translator reads the Python syntax tree without executing the function. It maps positional parameters to `v0`, `v1` and so on, and treats inputs as mathematical integers. The result includes the generated Lean source and the digest of the input source for review. Trust in the translation and the expected result remains with the reviewer. The result makes no claim about Python subclasses, overloaded operators, resource exhaustion or other programs.
 
@@ -62,3 +62,14 @@ The translator reads the Python syntax tree without executing the function. It m
 | `invalid input` | 2 | The program or specification falls outside the supported subset, or setup failed. |
 
 Candidate counterexamples come from the Cartesian product of 0, 1, −1, 2 and −2. The absence of a witness in that range never counts as a proof.
+
+## Use and evaluate the trained ranker
+
+```bash
+echo '{"statement":"theorem probe (x : Nat) : x + 39 = 39 + x"}' | prover tactic-ranker serve ranker.json
+prover compare-search ranked.lean --ranker ranker.json --attempts 4 --seconds 5
+```
+
+The first command starts a local JSON-lines process. It returns unverified suggestions, one response per line, and exits on EOF. For the comparison, copy `benchmark/projects/ranked.lean` into a built Lean project. Use the path to the trained model from that folder. The comparison rejects matches to recorded normalized training goals and compares the trained ordering with a frequency ordering under the same attempt cap. The model digest and Lean replays appear in the JSON. Use trusted ranker files. The overlap check covers exact normalized goals, without ruling out similar theorem families.
+
+Both orderings solved the four included examples with four attempts available per goal. This small regression set showed no advantage over frequency ordering.

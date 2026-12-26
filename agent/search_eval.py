@@ -18,6 +18,7 @@ def add_commands(sub):
     p.add_argument("path", type=Path)
     p.add_argument("--attempts", type=int, choices=range(1, 9), default=4, help="attempts per gap per ordering")
     p.add_argument("--seconds", type=int, default=10, help="Lean budget per attempt, adjusted for system load")
+    p.add_argument("--ranker", type=Path, help="compare a locally trained arithmetic ranker on unseen goals")
     p.add_argument("--candidates", type=Path, help="optional JSON of additional named strategies keyed by gap line")
     p.add_argument("--explore", action="store_true", help="include best-of-N, beam and sketch completion")
     p.add_argument("--beam-width", type=int, choices=range(1, 9), help="branches kept per depth with --explore (default 2)")
@@ -72,7 +73,27 @@ def _explore(session, original, gaps, groups, mode, limit, seconds, width):
     return {"gaps": rows, "mode": mode, "attempts_used": sum(len(r["trace"]) for r in rows)}
 
 
-def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=False, beam_width=None):
+def _ranked(gaps, ranker, attempts):
+    from .pilots import _goal, _rank
+
+    if not isinstance(ranker, dict) or not isinstance(ranker.get("train_sha256"), list) or not ranker["train_sha256"]:
+        raise ValueError("retrain the ranker to record its training set digests")
+    plans = {"ranked": [], "frequency": []}
+    for gap in gaps:
+        context, sep, target = gap.goals[0].partition("⊢")
+        if not sep:
+            raise ValueError("expected an arithmetic goal")
+        goal = _goal(f"theorem test ({context.strip()}) : {target.strip()}")
+        if digest(goal) in ranker["train_sha256"]:
+            raise ValueError(f"training overlap at line {gap.line}")
+        tactics = _rank(ranker, goal)
+        frequent = sorted(tactics, key=lambda t: (-ranker["counts"][t], t))
+        for label, ordering in (("ranked", tactics), ("frequency", frequent)):
+            plans[label].append(list(dict.fromkeys([*ordering, *BASELINE]))[:attempts])
+    return plans
+
+
+def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=False, beam_width=None, ranker=None):
     if beam_width is not None and (not explore or not 1 <= beam_width <= 8):
         raise ValueError("--beam-width needs --explore and a width of 1–8")
     width = beam_width or 2
@@ -94,6 +115,10 @@ def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=Fals
         if not 1 <= len(gaps) <= 100:
             raise ValueError("expected a file with 1–100 gaps")
         plans = _plans(gaps, attempts, extra, explore=explore)
+        if ranker is not None:
+            if {"ranked", "frequency"} & plans.keys():
+                raise ValueError("strategy names ranked and frequency are reserved with --ranker")
+            plans.update(_ranked(gaps, ranker, attempts))
         effective_seconds = round(seconds * leantool.busy())
         for label, groups in plans.items():
             started = time.monotonic()
@@ -141,7 +166,9 @@ def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=Fals
     if check.receipt(project, path) != receipt or path.read_bytes() != original.encode():
         raise ValueError("file changed during search")
     receipt["sha256"] = {path.name: digest(original)}
-    return {"receipt": receipt, "system": platform.platform(), "model_calls": 0, "gaps": len(gaps),
+    if ranker is not None:
+        receipt["ranker_sha256"] = digest(json.dumps(ranker, sort_keys=True, allow_nan=False))
+    return {"receipt": receipt, "system": platform.platform(), "machine": platform.machine(), "model_calls": 0, "gaps": len(gaps),
             "attempt_limit": attempts, "seconds_per_attempt": seconds, "effective_seconds": effective_seconds, "parallel": 1,
             **({"beam_width": width} if explore else {}), "strategies": results, "replays": audits}
 
@@ -161,12 +188,13 @@ def command(args):
     try:
         extra = json.loads(args.candidates.read_bytes()) if args.candidates else None
         report = compare(args.path.resolve(), args.attempts, args.seconds, extra,
-                         explore=args.explore, beam_width=args.beam_width)
+                         explore=args.explore, beam_width=args.beam_width,
+                         ranker=json.loads(args.ranker.read_bytes()) if args.ranker else None)
         if args.proposal:
             candidate = proposal(report, args.proposal, args.path.resolve())
             print(json.dumps(candidate, allow_nan=False))
             return 0 if candidate["ok"] else 1
-    except (OSError, ValueError, leantool.LeanToolError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, leantool.LeanToolError) as exc:
         print(json.dumps({"error": str(exc)}))
         return 2
     print(json.dumps(report, allow_nan=False))

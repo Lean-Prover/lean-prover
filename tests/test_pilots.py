@@ -88,3 +88,50 @@ def test_contract_requires_a_proof_for_success_and_counterexample(monkeypatch):
     invalid = pilots._verify(source, "x-y")
     assert invalid["status"] == "counterexample" and "≠" in invalid["lean"]
     assert invalid["actual"] != invalid["expected"] and not invalid["ok"]
+
+
+def test_local_assignment_translation_and_counterexample(monkeypatch):
+    monkeypatch.setattr(pilots, "_check", lambda _: (True, ""))
+    source = "def diff(x:int, y:int)->int:\n    a = x+y\n    b = x-y\n    return a*b"
+    result = pilots._verify(source, "x*x-y*y")
+    assert result["ok"] and "let v3 : Int := (v0 - v1)" in result["lean"]
+    bad = pilots._verify(source, "x*x+y*y")
+    assert bad["status"] == "counterexample" and bad["inputs"]["y"] != 0
+    for statement in ("x = x+1", "a = z", "a, b = x,y", "a = abs(x)", "a = x\n    a = y"):
+        with pytest.raises(ValueError):
+            pilots._verify(f"def f(x:int, y:int)->int:\n    {statement}\n    return a", "x")
+    with pytest.raises(ValueError):
+        pilots._verify(source, "a*b")
+
+
+def test_ranker_serves_multiple_requests_and_guards_holdout(tmp_path, monkeypatch, capsys):
+    import io
+    from types import SimpleNamespace
+
+    from agent import search_eval
+
+    monkeypatch.setattr(pilots, "_check", lambda _: (True, ""))
+    out = tmp_path / "ranker.json"
+    pilots._train(_corpus(tmp_path), out)
+    ranker = json.loads(out.read_text())
+    assert len(ranker["train_sha256"]) == 4
+    request = '{"statement":"theorem test (x : Nat) : x + 22 = 22 + x"}'
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{request}\n[]\n{request}\n"))
+    assert _run("tactic-ranker", "serve", str(out)) == 0
+    a, b, c = map(json.loads, capsys.readouterr().out.splitlines())
+    assert a == c and not a["verified"] and not b["ok"]
+    gap = SimpleNamespace(goals=["x : ℕ\n⊢ x + 22 = 22 + x"], line=2)
+    plans = search_eval._ranked([gap], ranker, 2)
+    assert plans["ranked"][0] == a["tactics"][:2] and len(plans["frequency"][0]) == 2
+    ranker["train_sha256"].append(search_eval.digest(pilots._goal(json.loads(request)["statement"])))
+    with pytest.raises(ValueError, match="overlap"):
+        search_eval._ranked([gap], ranker, 2)
+
+
+def test_integer_constants_in_local_bindings_do_not_default_to_nat(monkeypatch):
+    monkeypatch.setattr(pilots, "_check", lambda _: (True, ""))
+    result = pilots._verify("def f(x:int)->int:\n    a = 1-2\n    return a+x", "x-1")
+    assert "let v1 : Int := (1 - 2)" in result["lean"] and result["ok"]
+    repeated = "\n".join(f"    a{i+1} = a{i} * a{i} * a{i}" for i in range(6)).replace("a0", "x")
+    with pytest.raises(ValueError, match="expanded expression"):
+        pilots._verify(f"def f(x:int)->int:\n{repeated}\n    return a6", "x")
