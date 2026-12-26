@@ -9,7 +9,7 @@ from . import fill, mcp_files, sdk
 from .operations import digest
 
 
-def load(filename: str) -> dict:
+def load(filename: str, *, unapplied: bool = False) -> dict:
     if filename == "-":
         text = sys.stdin.read(4_194_305)
     else:
@@ -25,6 +25,8 @@ def load(filename: str) -> dict:
     keys = ("path", "source", "base_sha256")
     if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in keys):
         raise ValueError("expected a candidate with path, source and base_sha256")
+    if unapplied and any(data.get(key) for key in ("written", "write", "dependents", "repair_declaration")):
+        raise ValueError("expected an unapplied, single-file proposal without repairs")
     # Discard all supplied status, diff and verification fields.
     if "dependents" in data:
         if not isinstance(data["dependents"], bool):

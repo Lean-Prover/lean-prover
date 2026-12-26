@@ -38,6 +38,8 @@ The commands print configuration. Merge the relevant entry into your client. Gen
 
 [Compare MCP and Node clients](clients/README.md) · [Configure a model](docs/PROVIDERS.md) · [Review a formalization](docs/ALIGNMENT.md) · [Inspect live goals](docs/LSP.md) · [Compose tools](docs/CODEMODE.md) · [Compare tactics](docs/SEARCH.md)
 
+For two-way communication with a local coding agent, [enable a private agent inbox](docs/AGENT-INTEGRATION.md#local-agent-conversation). The agent can answer questions and attach a proposal. You control when Lean checks the file.
+
 ## What is covered
 
 The [66-item comparison](docs/COVERAGE.csv) records local checks, simulated integrations, partial implementations and remaining evaluations. [Project checkpoints](docs/AGENT-INTEGRATION.md#project-checkpoints), [refactoring](docs/REFACTOR.md), the [loopback API](docs/SERVICE.md) and [local experiments](docs/PILOTS.md) document their limits.
