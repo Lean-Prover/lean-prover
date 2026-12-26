@@ -22,7 +22,24 @@ jobs:
       - name: Install ruff
         run: pip install ruff==0.17.8
       - name: Lint
-        run: ruff check agent/ tests/ benchmark/
+        run: ruff check agent/ tests/ benchmark/ clients/
+
+  node-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build and test the typed clients
+        working-directory: clients/typescript
+        run: |
+          npm ci
+          npm run build
+          npm test
 
   test:
     runs-on: ubuntu-latest
@@ -47,3 +64,21 @@ jobs:
           prover sessions
           prover leaderboard --show
           echo '{"type":"get_state","id":1}' | prover rpc
+          prover connect mcp --test
+          prover capabilities --json > "$RUNNER_TEMP/lean-tools.json"
+          echo '{"difficulty":"trivial"}' | prover call problems - --no-model --offline
+      - name: Verify packaged data in a clean environment
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/dist" .
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          source "$RUNNER_TEMP/wheel-env/bin/activate"
+          cd "$RUNNER_TEMP"
+          python -m pip install dist/*.whl
+          prover init --demo
+          (cd prover-demo && prover project Demo --plan --offline --no-model > plan.json)
+          python -c 'import json; t=json.load(open("prover-demo/plan.json"))["tasks"]; assert t[1]["depends_on"] == ["First.lean"]'
+          prover init --dir lean-starter
+          test -f lean-starter/src/ProverSupport/ProverSupport.lean
+          prover connect mcp --test
+          prover call problems '{}' --no-model --offline > problems.json
+          python -c 'import json; assert json.load(open("problems.json"))["result"]["problems"]'

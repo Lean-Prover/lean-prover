@@ -111,7 +111,7 @@ def _denies(pattern: str, args: str | dict, cwd: Path) -> bool:
     return any(form in text for form in (pattern, expanded) for text in texts)
 
 
-def _allows(pattern: str, args: str | dict, cwd: Path) -> bool:
+def _allows(tool: str, pattern: str, args: str | dict, cwd: Path) -> bool:
     """Whether an allow pattern covers the call.
 
     The model writes the arguments, so text it can add freely (a comment, the
@@ -120,7 +120,9 @@ def _allows(pattern: str, args: str | dict, cwd: Path) -> bool:
     if isinstance(args, str):
         return pattern in args
     command, path = args.get("command"), args.get("path")
-    if isinstance(command, str):
+    if tool == "bash":
+        if not isinstance(command, str):
+            return False
         command = command.strip()
         rest = command[len(pattern):]
         # The word a pattern ends with must end there: "ls" is not "lsof" or "ls/x".
@@ -132,6 +134,8 @@ def _allows(pattern: str, args: str | dict, cwd: Path) -> bool:
         return real.startswith(os.path.expanduser(pattern)) or (
             not relative.startswith("..")
             and (pattern in relative or pattern in _as_json({"path": relative})))
+    if tool in {"write", "edit", "read", "fill_gaps", "build_project", "compare_challenge"}:
+        return False
     return any(pattern in text for text in (_as_json(args), *_strings(args)))
 
 
@@ -147,9 +151,7 @@ class PermissionStore:
 
     @property
     def enforced(self) -> bool:
-        """Whether the user opted into the ACL: a permissions.json exists, or a
-        mode is set by env or user settings. Otherwise the gate stays open and
-        only explicit deny rules block."""
+        """Whether a permissions file or user-selected baseline applies."""
         return self.path.exists() or settings.configured("permission_mode") is not None
 
     def _stat_mtime(self) -> int | None:
@@ -270,7 +272,7 @@ class PermissionStore:
                 if allow:
                     continue
                 pattern = ""
-            if not pattern or (_allows if allow else _denies)(pattern, args, cwd):
+            if not pattern or (_allows(tool, pattern, args, cwd) if allow else _denies(pattern, args, cwd)):
                 found.add((allow, bool(pattern)))
         for allow, specific in ((False, True), (True, True), (False, False), (True, False)):
             if (allow, specific) in found:
@@ -280,28 +282,14 @@ class PermissionStore:
     def check(self, tool: str, args: str | dict = "", cwd: Path | None = None) -> str:
         """Full decision: rule override, else baseline mode.
 
-        Returns 'allow' | 'deny'. yolo always allows; ask defaults to deny
-        (an explicit rule can still allow); auto defaults to allow.
-
-        When the store was never persisted (no permissions.json) and no mode is
-        configured the user has not opted in: only explicit deny rules block,
-        so the gate never breaks tooling by default.
+        Explicit rules win. In an unattended session with no settings, permit
+        inspection and proof attempts but require a grant for side effects.
         """
         decision = self.lookup(tool, args, cwd)
         if decision is not None:
             return decision
         if not self.enforced:
-            # No permissions.json: the user never opted into the ACL. Keep the
-            # gate open (so tooling keeps working) but never let that be silent.
-            if not _warned_no_acl:
-                _warned_no_acl.add(True)
-                import sys
-
-                print("[permissions warn] no permissions.json — the tool ACL is "
-                      "inactive; every tool runs ungated. Run /permissions or "
-                      "create ~/.prover/permissions.json to enforce modes.",
-                      file=sys.stderr)
-            return "allow"
+            return "deny" if _needs_grant(tool, args) else "allow"
         mode = self.mode
         if mode in ("yolo", "auto"):
             return "allow"
@@ -314,9 +302,11 @@ class PermissionStore:
             self._read()
 
 
-def _changes(tool: str, args: dict) -> bool:
-    """Whether a call can change something: files, or with a command anything."""
-    return tool in ("bash", "edit", "write") or (tool == "fill_gaps" and bool(args.get("write")))
+def _needs_grant(tool: str, args: str | dict) -> bool:
+    """Tools that write, run commands or delegate data to another service."""
+    if tool == "fill_gaps":
+        return not isinstance(args, dict) or bool(args.get("write") or args.get("use_model"))
+    return tool in {"bash", "edit", "write", "build_project", "compare_challenge", "loogle_search"}
 
 
 def acl_before_tool_call(store: PermissionStore | None = None, cwd: Path | None = None,
@@ -350,7 +340,7 @@ def acl_before_tool_call(store: PermissionStore | None = None, cwd: Path | None 
                 decision = store.check(call.name, call.arguments, cwd)
             else:
                 decision = store.lookup(call.name, call.arguments, cwd)
-                if (decision is None and _changes(call.name, call.arguments)
+                if (decision is None and _needs_grant(call.name, call.arguments)
                         and not (store.enforced and store.mode != "ask") and not ask(call)):
                     return True, "the user did not allow this call"
         except Exception as exc:  # noqa: BLE001 — a failed check must not let the call through
@@ -363,4 +353,3 @@ def acl_before_tool_call(store: PermissionStore | None = None, cwd: Path | None 
 
 
 _LOCK = threading.Lock()
-_warned_no_acl: set[bool] = set()

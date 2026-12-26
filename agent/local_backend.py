@@ -36,8 +36,9 @@ _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 def _normalize_endpoint(url: str) -> str:
     cleaned = url.strip().rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"endpoint must be an http(s) URL, got {url!r}")
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or parsed.query or parsed.fragment):
+        raise ValueError("endpoint must be an http(s) URL without credentials, query or fragment")
     if cleaned.endswith("/v1"):
         cleaned = cleaned[:-3].rstrip("/")
     return cleaned
@@ -113,20 +114,33 @@ class LlamaCppBackend:
 
         cred = FileCredentialStore(self._dir() / "credentials").get(BACKEND_ID)
         if cred and cred.access_token:
-            return cred.access_token
+            scoped = (cred.extras or {}).get("endpoint")
+            if not scoped or scoped == self.effective_endpoint():
+                return cred.access_token
         return os.environ.get("LLAMA_API_KEY")
 
     # ---------------------------------------------------------------- probing
 
     def _http_json(self, path: str, timeout: float = _DEFAULT_TIMEOUT) -> dict:
+        from .provider_config import check_endpoint, is_loopback
+
         endpoint = _normalize_endpoint(self.effective_endpoint())
+        check_endpoint(endpoint)
         url = f"{endpoint}{path}"
         req = urllib.request.Request(url)
         key = self.effective_api_key()
         if key:
             req.add_header("Authorization", f"Bearer {key}")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            # Never forward a local credential to a redirect or env proxy.
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args):
+                    return None
+
+            handlers = [NoRedirect()]
+            if is_loopback(endpoint):
+                handlers.append(urllib.request.ProxyHandler({}))
+            with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
                 raw = resp.read(_MAX_RESPONSE_BYTES + 1)
         except http.client.HTTPException as exc:
             raise OSError(f"{endpoint} did not answer with valid HTTP: {exc!r}") from exc
@@ -150,25 +164,18 @@ class LlamaCppBackend:
         return [{"id": mid} for mid in self.probe()]
 
     def doctor(self) -> dict:
-        """Endpoint reachability + model discovery + streaming check.
-
-        A server that streams but whose GGUF chat template cannot emit tool
-        calls is a compatibility warning, not a connectivity failure; we only
-        verify reachability and discovery here.
-        """
+        """Probe reachability and discovery. Only doctor --live tests streaming."""
         result = {
             "endpoint": self.effective_endpoint(),
             "reachable": False,
             "models": [],
-            "streaming": False,
+            "streaming": None,
             "warning": None,
         }
         try:
             ids = self.probe()
             result["models"] = ids
             result["reachable"] = True
-            if ids:
-                result["streaming"] = True
         except (
             urllib.error.URLError,
             urllib.error.HTTPError,
@@ -216,7 +223,7 @@ class LlamaCppBackend:
             from .credentials import FileCredentialStore, OAuthCredential
 
             FileCredentialStore(self._dir() / "credentials").set(
-                OAuthCredential(provider=BACKEND_ID, access_token=api_key)
+                OAuthCredential(provider=BACKEND_ID, access_token=api_key, extras={"endpoint": effective})
             )
         body = {
             "version": _SNAPSHOT_VERSION,
@@ -273,12 +280,12 @@ class LlamaCppBackend:
         engine (``prover local use --model <id>`` registers a model profile
         backed by this config).
         """
-        from .provider_config import OpenAICompatibleConfig, ProviderConfig
+        from .provider_config import ProviderConfig
 
         return ProviderConfig(
             name=BACKEND_ID,
             kind="openai_compatible",
             base_url=f"{self.effective_endpoint()}/v1",
             env_key="LLAMA_API_KEY",
-            compat=OpenAICompatibleConfig(thinking_format="qwen"),
+            api_key=self.effective_api_key(),
         )

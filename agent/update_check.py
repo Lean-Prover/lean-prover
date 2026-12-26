@@ -80,7 +80,8 @@ def _cache_path() -> Path:
 
 
 def _fetch_latest(package: str, timeout: float = 10.0) -> str | None:
-    if not _PKG_RE.match(package):
+    from .provider_config import offline
+    if offline() or not _PKG_RE.match(package):
         return None
     safe_pkg = urllib.parse.quote(package, safe="")
     url = f"https://pypi.org/pypi/{safe_pkg}/json"

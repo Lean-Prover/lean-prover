@@ -25,6 +25,7 @@ from agent.providers.anthropic import (
     _convert_message,
     _convert_tools,
     _parse_sse_data,
+    httpx,
 )
 
 
@@ -108,6 +109,7 @@ class _FakeStreamCtx:
 
 class _FakeHttpx:
     lines: ClassVar[list[str]] = []
+    request: ClassVar[dict] = {}
 
     class Timeout:
         def __init__(self, **kwargs) -> None:
@@ -116,7 +118,6 @@ class _FakeHttpx:
     class Client:
         def __init__(self, **kwargs) -> None:
             self._lines = _FakeHttpx.lines
-            self.request = None
 
         def __enter__(self):
             return self
@@ -125,13 +126,98 @@ class _FakeHttpx:
             pass
 
         def stream(self, method, url, json=None, headers=None):
-            self.request = {"method": method, "url": url, "json": json,
-                            "headers": headers}
+            _FakeHttpx.request = {"method": method, "url": url, "json": json,
+                                  "headers": headers}
             return _FakeStreamCtx(_FakeResp(self._lines))
 
 
 def _sse(*events) -> list[str]:
     return ["data: " + json.dumps(e) for e in events]
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/v1", "/v1/", "/v1/messages", "/v1/messages/"])
+def test_gateway_messages_and_model_discovery(monkeypatch, suffix) -> None:
+    root = "https://example.test/proxy/anthropic"
+    provider = AnthropicProvider(base_url=root + suffix + "?team=lean", api_key="proxy-key",
+                                 headers={"X-Team": "lean"}, provider_name="proxy")
+    requests = []
+
+    def get(url, headers, timeout, **kwargs):
+        requests.append((url, headers, timeout))
+        return httpx.Response(200, request=httpx.Request("GET", url),
+                              json={"data": [{"id": "alpha"}, {}, None, {"id": "beta"}]})
+
+    monkeypatch.setattr(httpx, "get", get)
+    assert provider.list_models(timeout=2) == ["alpha", "beta"]
+    monkeypatch.setattr("agent.providers.anthropic.httpx", _FakeHttpx)
+    _FakeHttpx.lines = json.dumps({
+        "type": "message", "stop_reason": "end_turn",
+        "content": [{"type": "text", "text": "by "}, {"type": "text", "text": "ring"}],
+        "usage": {"input_tokens": 2, "output_tokens": 3, "cache_read_input_tokens": 4},
+    }, indent=2).splitlines()
+    reply = provider.complete("alpha", "prove", [{"role": "user", "content": "go"}])
+    assert (reply.provider, reply.text, reply.usage.total_tokens) == ("proxy", "by ring", 9)
+    request = _FakeHttpx.request
+    assert request["url"] == root + "/v1/messages?team=lean"
+    assert requests == [(root + "/v1/models?team=lean", request["headers"], 2)]
+    assert request["headers"]["x-api-key"] == "proxy-key"
+    assert request["headers"]["x-team"] == "lean"
+    assert request["headers"]["anthropic-version"]
+    assert "cache_control" not in request["json"]
+
+
+def test_gateway_auth_is_scoped(monkeypatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    provider = AnthropicProvider(base_url="https://example.test")
+    headers = provider._headers_for("claude")
+    assert "authorization" not in headers and "x-api-key" not in headers
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.test")
+    provider = AnthropicProvider(headers={"Authorization": "Bearer gateway"})
+    assert provider.has_key("claude")
+    headers = provider._headers_for("claude")
+    assert headers["authorization"] == "Bearer gateway" and "x-api-key" not in headers
+
+
+def test_gateway_model_discovery_is_optional(monkeypatch) -> None:
+    def no_models(url, **kwargs):
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", no_models)
+    assert AnthropicProvider(base_url="http://localhost:11434").list_models(1) == []
+
+
+@pytest.mark.anyio
+async def test_json_reply_emits_deltas_for_tools_and_thinking(monkeypatch) -> None:
+    monkeypatch.setattr("agent.providers.anthropic.httpx", _FakeHttpx)
+    _FakeHttpx.lines = [json.dumps({
+        "type": "message", "stop_reason": "tool_use",
+        "content": [
+            {"type": "thinking", "thinking": "check", "signature": "sig"},
+            {"type": "tool_use", "id": "c1", "name": "lean_check", "input": {"file": "test.lean"}},
+        ],
+    })]
+    provider = AnthropicProvider(api_key="k")
+    events = [e async for e in provider.stream_response(model="m", system="", messages=[], tools=[])]
+    assert [e.type for e in events] == [
+        "start", "thinking_start", "thinking_delta", "thinking_end",
+        "toolcall_start", "toolcall_delta", "toolcall_end", "done",
+    ]
+    reply = events[-1].message
+    assert reply.stop_reason == "toolUse"
+    assert reply.thinking_text == "check" and reply.content[0].thinking_signature == "sig"
+    assert reply.tool_calls[0].arguments == {"file": "test.lean"}
+
+
+def test_sse_gateway_initial_text_and_deltas(monkeypatch) -> None:
+    monkeypatch.setattr("agent.providers.anthropic.httpx", _FakeHttpx)
+    _FakeHttpx.lines = _sse(
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "by "}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "rfl"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+    )
+    assert AnthropicProvider(api_key="k").complete("m", "", []).text == "by rfl"
 
 
 def test_emit_events_parses_blocks(monkeypatch) -> None:

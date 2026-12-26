@@ -258,5 +258,6 @@ def test_an_interrupted_run_is_kept_and_continued(tmp_path, monkeypatch, two_pro
     shown = json.loads(short.read_text())
     assert (shown["model"], shown["solver"], shown["max_steps"]) == ("Lean automation, no model", "automation", 0)
     assert [set(r) for r in shown["results"]] == [
-        {"id", "difficulty", "statement", "proved", "steps", "seconds", "tokens", "proof"}] * 2
+        {"id", "difficulty", "statement", "proved", "steps", "seconds", "tokens", "proof", "outcome", "verification"}] * 2
+    assert all(r["outcome"] == "verified" and r["verification"] == "lean" for r in shown["results"])
     assert shown["results"][0]["proof"].endswith("theorem p1 : True := by\n  trivial\n")

@@ -66,13 +66,23 @@ def _mentions(text: str, name: str) -> bool:
     return re.search(rf"(?<![\w'.]){re.escape(name)}(?![\w'])", text) is not None
 
 
+def _inner_products(goal: Goal) -> list[str]:
+    """Expand real squared distances into pairwise inner products."""
+    if not re.search(r"(?:‖|\bdist\b)", goal.target) or not re.search(r"\^\s*2", goal.target):
+        return []
+    rules = ("dist_eq_norm, ← real_inner_self_eq_norm_sq, inner_add_left, inner_add_right, "
+             "inner_sub_left, inner_sub_right, real_inner_smul_left, real_inner_smul_right, real_inner_comm")
+    return [f"simp only [{rules}] <;> ring",
+            f"simp only [{rules}] at * <;> linarith"]
+
+
 def scripts(goal_text: str, lemmas: list[str] | None = None, exists: Exists = lambda _: True,
             signatures: dict[str, str] | None = None) -> list[str]:
     """Proof attempts for a goal. Every kind of attempt gets its turn early on."""
     given, inner = introduce(goal_text)
     goal = Goal(inner)
     families = [
-        sequences.scripts(goal), *calculated.families(goal), *cases.families(goal), *facts.families(goal),
+        _inner_products(goal), sequences.scripts(goal), *calculated.families(goal), *cases.families(goal), *facts.families(goal),
         sums.scripts(goal) if exists("Finset.sum_range_succ") else [], sums.known(goal),
         _induction(goal, exists), _remainders(goal, exists), _periods(goal),
         citing.scripts(goal, lemmas or [], signatures or {}, exists),

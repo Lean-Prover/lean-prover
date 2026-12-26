@@ -106,8 +106,7 @@ def _use(backend, args) -> int:
 
     profile = ModelProfile(
         name=model,
-        base_url=f"{backend.effective_endpoint()}/v1",
-        api_key=backend.effective_api_key() or "",
+        provider=backend.id,
     )
     existing = [p for p in load_profiles() if p.name != model]
     existing.append(profile)
@@ -116,5 +115,5 @@ def _use(backend, args) -> int:
         return 1
     backend.configure(model=model)
     print(f"targeting {backend.id} model {model} → {backend.effective_endpoint()}/v1")
-    print("set PROVER_MODEL to route prove to it, or pick it in the TUI.")
+    print("Use --provider llama.cpp to override any other provider selection.")
     return 0

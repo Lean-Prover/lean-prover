@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,7 @@ from .messages import AgentMessage
 from .models import provider_for_model
 from .project_trust import project_inputs_trusted
 from .provider import INVALID_ARGUMENTS, ModelProvider
-from .provider_config import effective_provider_configs, provider_config_from_name
+from .provider_config import require_provider
 from .providers import make_provider
 from .resources import TauResourcePaths, discover_resources
 
@@ -86,6 +87,8 @@ class CodingSession:
     @classmethod
     async def load(cls, config: CodingSessionConfig) -> CodingSession:
         """Load-or-create a session, mirroring Tau session.py load ordering."""
+        if os.environ.get("PROVER_NO_MODEL", "").strip().lower() in ("1", "true", "yes", "on"):
+            raise ValueError("coding requires a model, disabled by PROVER_NO_MODEL")
         if config.session_id is None:
             config.session_id = uuid4().hex
 
@@ -106,19 +109,23 @@ class CodingSession:
         skill_dirs: list[Path] = [d for d in resources.skills_dirs if d.exists()]
         if config.project_trusted:
             context_files, _ = discover_project_context_with_diagnostics(config.cwd)
+            context_files = [item for item in context_files
+                             if Path(item["path"]).resolve().is_relative_to(config.cwd.resolve())]
         else:
             skill_dirs = [d for d in skill_dirs if not d.is_relative_to(config.cwd / ".prover")]
         config.context_files = context_files
         skills, _ = load_skills_with_diagnostics(tuple(skill_dirs))
+        skills = [s for s in skills if s.path is None or
+                  any(s.path.resolve().is_relative_to(d.absolute()) for d in skill_dirs)]
 
         # 3. tool composition (tau create_coding_tools + lean prover tools)
         from .coding_tools import create_coding_tools
-        from .tools import lean_tools
+        from .tools import lean_tools, review_tools
 
         coding_tools = config.tool_definitions or create_coding_tools(config.cwd)
         config.resolved_tools = coding_tools + [
             {"name": t.name, "description": t.description, "parameters": t.parameters, "execute": t.execute}
-            for t in lean_tools(config.cwd)
+            for t in [*lean_tools(config.cwd), *review_tools(config.cwd)]
         ]
 
         # 4. system prompt build (custom > builtin)
@@ -141,7 +148,7 @@ class CodingSession:
                 tools=_harness_tools(config.resolved_tools),
                 max_turns=config.max_turns,
                 session_id=config.session_id,
-                before_tool_call=config.before_tool_call or _acl_hook(config.cwd),
+                before_tool_call=_workspace_gate(config.cwd, config.before_tool_call or _acl_hook(config.cwd)),
                 after_tool_call=_after_tool_call,
                 room=_room_for(config.model),
             ),
@@ -158,7 +165,7 @@ class CodingSession:
         name = provider or self.config.provider_name
         if provider or self.config.provider is None:
             self.harness.config.provider = _resolve_provider(name, model)
-        self._model_choice = ModelChoice(model=model, provider=provider)
+        self._model_choice = ModelChoice(model=model, provider=name)
         self.harness.config.model = model
         self.harness.config.room = _room_for(model)
         # Keep the session config in sync so the two never diverge.
@@ -215,6 +222,25 @@ def _acl_hook(cwd: Path):
     return acl_before_tool_call(cwd=cwd)
 
 
+def _workspace_gate(cwd: Path, authorize):
+    """Keep file arguments, including secondary Lean files, in the project."""
+    from .coding_tools import _resolve_workspace_path
+
+    async def check(call):
+        for key in ("path", "against"):
+            raw = call.arguments.get(key)
+            if isinstance(raw, str):
+                try:
+                    _, error = _resolve_workspace_path(Path(raw).expanduser(), cwd)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return True, f"invalid {key}: {exc}"
+                if error:
+                    return True, error
+        return await authorize(call)
+
+    return check
+
+
 def _room_for(model: str) -> Room:
     return Room(auto_compaction_threshold_for_context_window(context_window_tokens(model)))
 
@@ -223,11 +249,7 @@ def _resolve_provider(name: str, model: str):
     """The provider called ``name``, or the one ``prove`` would use for ``model``."""
     if not name:
         return make_provider(provider_for_model(model))
-    config = provider_config_from_name(name)
-    if config is None:
-        known = ", ".join(p.name for p in effective_provider_configs())
-        raise ValueError(f"unknown provider {name!r} (known: {known})")
-    return make_provider(config)
+    return make_provider(require_provider(name))
 
 
 class _HarnessTool:

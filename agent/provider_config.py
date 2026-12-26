@@ -9,23 +9,89 @@ compat: its profiles are folded in as an ``openai-compatible`` provider.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from .paths import ProverPaths
 
-ProviderKind = Literal["openai_compatible", "anthropic", "openai_codex"]
+ProviderKind = Literal["openai_compatible", "anthropic", "openai_codex", "openai_responses"]
 
 DEFAULT_PROVIDERS_PATH = "providers.json"
 _LEGACY_MODELS_FILE = "models.json"
 OPENAI_URL = "https://api.openai.com/v1"
 # Sent as the key when none is configured; the SDKs refuse an empty one.
 NO_KEY = "unused"
+_LOCAL_PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000}
+
+
+def offline() -> bool:
+    return os.getenv("PROVER_OFFLINE", "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def is_loopback(url: str) -> bool:
+    """Check literal hosts without resolving a remote name."""
+    try:
+        host = urlsplit(url).hostname or ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_endpoint(url: str) -> None:
+    """Validate the endpoint before resolving OAuth or issuing any request."""
+    if os.getenv("PROVER_NO_MODEL", "").lower() in {"1", "true", "yes", "on"}:
+        raise ValueError("model access disabled by PROVER_NO_MODEL")
+    try:
+        parts = urlsplit(url)
+        valid = (parts.scheme in ("http", "https") and parts.hostname and parts.username is None
+                 and "\\" not in url and not any(c.isspace() for c in url)
+                 and parts.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("expected an http(s) provider URL without embedded credentials")
+    if offline() and not is_loopback(url):
+        raise ValueError("offline mode only permits loopback model endpoints")
+
+
+def openai_base_url(url: str) -> str:
+    """Accept a Chat Completions URL as well as an API base with a path prefix."""
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/").removesuffix("/chat/completions").removesuffix("/responses")
+    return parts._replace(path=path, fragment="").geturl()
+
+
+def endpoint_origin(url: str) -> str:
+    """Display an endpoint without userinfo, private paths or query tokens."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{parts.scheme}://{host}" + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        return "invalid URL"
+
+
+def redact_error(message: str, base_url: str | None, key: str | None, headers: dict) -> str:
+    """Gateways may echo keys, request headers or query tokens in error bodies."""
+    secrets = [key, *headers.values()]
+    try:
+        secrets.extend(v for _, v in parse_qsl(urlsplit(base_url or "").query))
+    except ValueError:
+        pass
+    for value in secrets:
+        if value and isinstance(value, str):
+            secret = value.removeprefix("Bearer ")
+            if len(secret) >= 4:
+                message = message.replace(secret, "[redacted]")
+    return message
 
 
 def host_is_under(url: str, *domains: str) -> bool:
@@ -100,6 +166,16 @@ class ProviderConfig:
     compat: OpenAICompatibleConfig = field(default_factory=OpenAICompatibleConfig)
     max_context_window: int | None = None
 
+    def public_info(self) -> dict[str, str]:
+        """The configured route without credentials, query parameters or private paths."""
+        default = ("https://api.anthropic.com" if self.kind == "anthropic"
+                   else os.getenv("OPENAI_BASE_URL") or OPENAI_URL)
+        return {"name": self.name, "kind": self.kind, "origin": endpoint_origin(self.base_url or default)}
+
+    @property
+    def local(self) -> bool:
+        return self.name in _LOCAL_PORTS or self.name == "llama.cpp"
+
     @property
     def effective_api_key(self) -> str | None:
         """Explicit key > the provider's own env variable > the vendor's key,
@@ -108,6 +184,8 @@ class ProviderConfig:
             return self.api_key
         if self.env_key and os.environ.get(self.env_key):
             return os.environ[self.env_key]
+        if self.local:
+            return None
         return vendor_env_key("anthropic" if self.kind == "anthropic" else "openai", self.base_url)
 
     def to_dict(self) -> dict[str, Any]:
@@ -163,7 +241,7 @@ def provider_settings_from_json(data: dict[str, Any]) -> list[ProviderConfig]:
     providers: list[ProviderConfig] = []
     if isinstance(profiles, list):
         for profile in profiles:
-            if not isinstance(profile, dict) or not profile.get("name"):
+            if not isinstance(profile, dict) or not profile.get("name") or profile.get("provider"):
                 continue
             window = profile.get("context_window")
             providers.append(
@@ -172,8 +250,6 @@ def provider_settings_from_json(data: dict[str, Any]) -> list[ProviderConfig]:
                     kind="openai_compatible",
                     base_url=str(profile.get("base_url") or ""),
                     api_key=profile.get("api_key") or None,
-                    # Documented: a profile without a key uses OPENAI_API_KEY.
-                    env_key="OPENAI_API_KEY",
                     max_context_window=window if isinstance(window, int) else None,
                 )
             )
@@ -252,26 +328,28 @@ def save_provider_settings(providers: list[ProviderConfig]) -> Path | None:
 
 
 def _default_provider_configs() -> list[ProviderConfig]:
-    """Built-in provider defaults (lean-adapted: qwen-local first)."""
+    """Built-in provider endpoints. Local presets never inherit a cloud key."""
+    from .local_backend import LlamaCppBackend
+
+    local = []
+    for name, port in _LOCAL_PORTS.items():
+        url = (os.environ.get(f"{name.upper()}_BASE_URL") or f"http://127.0.0.1:{port}").rstrip("/")
+        try:
+            url = openai_base_url(url)
+            if not urlsplit(url).path:
+                url = urlsplit(url)._replace(path="/v1").geturl()
+        except ValueError:
+            pass  # A malformed URL only affects the provider using it.
+        local.append(ProviderConfig(name=name, base_url=url, env_key=f"{name.upper()}_API_KEY"))
     return [
-        ProviderConfig(
-            name="qwen-local",
-            kind="openai_compatible",
-            base_url=os.environ.get("OPENAI_BASE_URL", ""),
-            env_key="OPENAI_API_KEY",
-            compat=OpenAICompatibleConfig(
-                thinking_format="qwen", reasoning_effort=True
-            ),
-        ),
         ProviderConfig(
             name="openai",
             kind="openai_compatible",
-            base_url=OPENAI_URL,
+            base_url=os.environ.get("OPENAI_BASE_URL") or OPENAI_URL,
             env_key="OPENAI_API_KEY",
             compat=OpenAICompatibleConfig(
                 reasoning_effort=True,
                 thinking_format="openai",
-                response_provider_header=True,
             ),
         ),
         ProviderConfig(
@@ -279,6 +357,23 @@ def _default_provider_configs() -> list[ProviderConfig]:
             kind="anthropic",
             base_url=os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com",
             env_key="ANTHROPIC_API_KEY",
+        ),
+        *local,
+        LlamaCppBackend().provider_config(),
+        ProviderConfig(
+            name="responses",
+            kind="openai_responses",
+            base_url=os.environ.get("OPENAI_BASE_URL") or OPENAI_URL,
+            env_key="OPENAI_API_KEY",
+        ),
+        ProviderConfig(
+            name="qwen-local",
+            kind="openai_compatible",
+            base_url=os.environ.get("OPENAI_BASE_URL") or "http://127.0.0.1:8000/v1",
+            env_key="OPENAI_API_KEY" if os.getenv("OPENAI_BASE_URL") else "",
+            compat=OpenAICompatibleConfig(
+                thinking_format="qwen", reasoning_effort=True
+            ),
         ),
         ProviderConfig(
             name="openrouter",
@@ -303,9 +398,14 @@ def _default_provider_configs() -> list[ProviderConfig]:
 
 def effective_provider_configs() -> list[ProviderConfig]:
     """Persisted configs, then the built-in ones they do not replace."""
-    persisted = load_provider_settings()
+    defaults = _default_provider_configs()
+    persisted = _saved_providers()
+    if persisted is None:
+        # Old model names must not replace built-in provider identities.
+        reserved = {p.name for p in defaults}
+        persisted = [p for p in load_provider_settings() if p.name not in reserved]
     names = {p.name for p in persisted}
-    return [*persisted, *(p for p in _default_provider_configs() if p.name not in names)]
+    return [*persisted, *(p for p in defaults if p.name not in names)]
 
 
 def provider_config_from_name(name: str) -> ProviderConfig | None:
@@ -314,6 +414,16 @@ def provider_config_from_name(name: str) -> ProviderConfig | None:
         if provider.name == name:
             return provider
     return None
+
+
+def require_provider(name: str) -> ProviderConfig:
+    config = provider_config_from_name(name)
+    if config is None:
+        known = ", ".join(p.name for p in effective_provider_configs())
+        raise ValueError(f"unknown provider {name!r} (known: {known})")
+    if config.kind not in ("openai_compatible", "openai_codex", "openai_responses", "anthropic"):
+        raise ValueError(f"unsupported API kind {config.kind!r} for provider {name!r}")
+    return config
 
 
 def provider_config_for_url(base_url: str) -> ProviderConfig | None:

@@ -55,48 +55,43 @@ def _handle_frame(req: dict) -> dict:
             },
         }
 
+    if ftype in ("capabilities", "tools/call"):
+        from .sdk import call, capabilities
+
+        if ftype == "capabilities":
+            return {"id": rid, "success": True, **capabilities()}
+        params = req.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            return {"id": rid, "success": False, "error": "expected params.name and params.arguments"}
+        reply = call(params["name"], params.get("arguments", {}))
+        return {**reply, "id": rid, "success": reply["ok"]}
+
     if ftype == "tools/list":
+        from .sdk import capabilities
         from .tools import lean_tools
 
         return {
             "id": rid,
             "success": True,
+            "schemas": capabilities()["tools"],
             "tools": [t.name for t in lean_tools(Path.cwd())],
         }
 
     if ftype == "prove":
-        from .loop import prove
-        from .mcp import _acl_denies
+        from .mcp import _call_tool
 
-        raw_params = req.get("params")
-        if raw_params is None:
-            params: dict = {}
-        elif isinstance(raw_params, dict):
-            params = raw_params
-        else:
+        params = req.get("params", {})
+        if not isinstance(params, dict):
             return {"id": rid, "success": False, "error": "params must be a JSON object"}
-        statement = str(params.get("statement", "")).strip()
-        if not statement:
+        args = dict(params)
+        problem_id = args.pop("problem_id", None)
+        if problem_id is not None and not isinstance(problem_id, str):
+            return {"id": rid, "success": False, "error": "expected a string problem_id"}
+        if not args.get("statement"):
             return {"id": rid, "success": False, "error": "statement is required"}
-        if _acl_denies("prove_theorem", params):
-            return {"id": rid, "success": False, "error": "permission denied for prove_theorem"}
-        try:
-            r = prove(
-                statement,
-                max_steps=int(params.get("max_steps", 20)),
-                verbose=False,
-                problem_id=params.get("problem_id"),
-                record_session=False,
-            )
-            return {
-                "id": rid,
-                "success": True,
-                "proved": r.proved,
-                "steps": r.steps,
-                "proof": r.proof if r.proved else "",
-            }
-        except Exception as exc:  # noqa: BLE001
-            return {"id": rid, "success": False, "error": str(exc)}
+        result, failed = _call_tool("prove_theorem", args,
+                                    proof_options={"record_session": False, "problem_id": problem_id})
+        return {"id": rid, "success": not failed, **result}
 
     return {"id": rid, "success": False, "error": f"unknown type: {ftype}"}
 

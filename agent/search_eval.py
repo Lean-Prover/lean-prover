@@ -1,0 +1,173 @@
+"""Run different tactic orderings on identical Lean goals with a common cap."""
+from __future__ import annotations
+
+import json
+import platform
+import time
+from pathlib import Path
+
+from . import check, fill, leantool, strategies, tactic_search
+from .operations import digest
+from .validate import runs_code
+
+BASELINE = ("ring", "linarith", "nlinarith", "positivity", "simp", "omega", "grind", "norm_num")
+
+
+def add_commands(sub):
+    p = sub.add_parser("compare-search", help="compare tactic orderings locally on a Lean file with gaps")
+    p.add_argument("path", type=Path)
+    p.add_argument("--attempts", type=int, choices=range(1, 9), default=4, help="attempts per gap per ordering")
+    p.add_argument("--seconds", type=int, default=10, help="Lean budget per attempt, adjusted for system load")
+    p.add_argument("--candidates", type=Path, help="optional JSON of additional named strategies keyed by gap line")
+    p.add_argument("--explore", action="store_true", help="include best-of-N, beam and sketch completion")
+    p.add_argument("--beam-width", type=int, choices=range(1, 9), help="branches kept per depth with --explore (default 2)")
+    p.add_argument("--proposal", metavar="STRATEGY", help="emit just this strategy's complete replayed proposal for review")
+    p.set_defaults(fn=command)
+
+
+def _plans(gaps, limit, extra, *, explore=False):
+    plans = {"baseline": [], "guided": []}
+    for gap in gaps:
+        if not gap.provable or len(gap.goals) != 1:
+            raise ValueError(f"expected a single proposition at line {gap.line}")
+        guided = [t for t in strategies.scripts(gap.goals[0]) if len(t) <= 2500 and not t.rstrip().endswith("?")]
+        plans["baseline"].append(list(BASELINE[:limit]))
+        plans["guided"].append(list(dict.fromkeys([*guided, *BASELINE]))[:limit])
+    if explore:
+        for mode in tactic_search.MODES:
+            plans[mode] = [tactic_search.initial(g.goals[0], mode, limit) for g in gaps]
+    if extra is not None:
+        if not isinstance(extra, dict) or len(extra) > 8 or {"baseline", "guided"} & extra.keys():
+            raise ValueError("expected up to eight distinct additional strategies")
+        lines = {str(g.line) for g in gaps}
+        for name, by_line in extra.items():
+            if not isinstance(by_line, dict) or set(by_line) != lines or len(lines) != len(gaps):
+                raise ValueError("expected one candidate list for each distinct gap line")
+            plans[name] = [by_line[str(g.line)] for g in gaps]
+    for label, plan in plans.items():
+        for group in plan:
+            if explore:
+                prepared = tactic_search.proposals(group)
+                if len(prepared) != len(group) or len(prepared) > limit:
+                    raise ValueError("search requires distinct seeds within the attempt limit")
+                if label in ("beam", "sketch"):
+                    continue
+            if not isinstance(group, list) or len(group) != limit or any(
+                    not isinstance(t, str) or not t.strip() or len(t) > 2500 or t.rstrip().endswith("?")
+                    or runs_code(t) for t in group) or len({t.strip() for t in group}) != limit:
+                raise ValueError(f"expected {limit} distinct tactics per gap, up to 2500 characters each, no trailing ?")
+    return plans
+
+
+def _explore(session, original, gaps, groups, mode, limit, seconds, width):
+    rows = []
+    for gap, seeds in zip(gaps, groups, strict=True):
+        result = tactic_search.explore(session, original, gap, seeds, mode, limit, seconds,
+                                       width=width if mode == "beam" else 2)
+        trace = result["results"]
+        rows.append({"name": gap.decl, "line": gap.line, "seeds": seeds,
+                     "candidates": [t["proof"] for t in trace], "attempts": {
+                         t["proof"]: round(1000 * t["seconds"]) for t in trace},
+                     "trace": trace, "solution": result["solution"], "termination": result["termination"]})
+    return {"gaps": rows, "mode": mode, "attempts_used": sum(len(r["trace"]) for r in rows)}
+
+
+def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=False, beam_width=None):
+    if beam_width is not None and (not explore or not 1 <= beam_width <= 8):
+        raise ValueError("--beam-width needs --explore and a width of 1–8")
+    width = beam_width or 2
+    if path.suffix != ".lean" or not path.is_file() or not 1 <= seconds <= 120 or not 1 <= attempts <= 8:
+        raise ValueError("expected a Lean file, 1–120 seconds and 1–8 attempts")
+    original = path.read_bytes().decode()
+    project = leantool.open_project(path)
+    setup = leantool.file_setup(project, path)
+    receipt = check.receipt(project, path)
+    results = {}
+    with project.workdir() as folder:
+        session = fill.Session(project, setup, folder, str(path), seconds=seconds)
+        session.jobs = 1
+        raw = session.scan(original)
+        errors = [m["text"] for m in raw["messages"] if m["severity"] == "error"]
+        if errors:
+            raise ValueError(errors[0])
+        gaps = session.gaps(original, raw)
+        if not 1 <= len(gaps) <= 100:
+            raise ValueError("expected a file with 1–100 gaps")
+        plans = _plans(gaps, attempts, extra, explore=explore)
+        effective_seconds = round(seconds * leantool.busy())
+        for label, groups in plans.items():
+            started = time.monotonic()
+            if explore:
+                mode = label if label in tactic_search.MODES else "best_of_n"
+                results[label] = _explore(session, original, gaps, groups, mode, attempts, effective_seconds, width)
+                results[label]["wall_seconds"] = round(time.monotonic() - started, 3)
+                continue
+            answer = session.scan(original, scripts=list(enumerate(groups)), seconds=effective_seconds)
+            results[label] = {"wall_seconds": round(time.monotonic() - started, 3), "gaps": []}
+            for gap, group, row in zip(gaps, groups, answer["sorries"], strict=True):
+                if gap.start != row["start"] or gap.goals != row["goals"]:
+                    raise ValueError("goal changed during search")
+                results[label]["gaps"].append({"name": gap.decl, "line": gap.line, "candidates": group,
+                                               "attempts": row["times"], "solution": fill.winner(row["attempts"])})
+        # Replay each distinct completed file against the original statements.
+        # A missing tactic may be supplied by another arm for replay, never for scoring.
+        cache = {}
+        audits = {}
+        spec = None
+        for strategy in results.values():
+            rows = strategy["gaps"]
+            proofs = [row["solution"] or next((arm["gaps"][i]["solution"] for arm in results.values()
+                      if arm["gaps"][i]["solution"]), None) for i, row in enumerate(rows)]
+            strategy["closed"] = sum(bool(row["solution"]) for row in rows)
+            strategy["verified"] = 0
+            if not all(proofs) or not strategy["closed"]:
+                continue
+            text = fill.splice(original, [fill.replacement(original, gap, proof)
+                                         for gap, proof in zip(gaps, proofs, strict=True)])
+            sha = digest(text)
+            if sha not in cache:
+                if spec is None:
+                    spec = check.compile_spec(project, path, setup, folder, 300)
+                with project.workdir() as stage:
+                    src = stage / "Solution.lean"
+                    src.write_bytes(text.encode())
+                    audit = check.verify(project, src, setup, stage, spec=spec)
+                    audit.file = path.name
+                    cache[sha] = audit.ok and audit.replayed is True and bool(spec.written())
+                    audits[sha] = {"source": text, "check": audit.as_dict()}
+            strategy["replay_sha256"] = sha
+            if cache[sha]:
+                strategy["verified"] = strategy["closed"]
+    if check.receipt(project, path) != receipt or path.read_bytes() != original.encode():
+        raise ValueError("file changed during search")
+    receipt["sha256"] = {path.name: digest(original)}
+    return {"receipt": receipt, "system": platform.platform(), "model_calls": 0, "gaps": len(gaps),
+            "attempt_limit": attempts, "seconds_per_attempt": seconds, "effective_seconds": effective_seconds, "parallel": 1,
+            **({"beam_width": width} if explore else {}), "strategies": results, "replays": audits}
+
+
+def proposal(report, strategy, path):
+    if strategy not in report["strategies"]:
+        raise ValueError(f"unknown strategy {strategy}")
+    arm = report["strategies"][strategy]
+    if arm["verified"] != report["gaps"] or not all(r["solution"] for r in arm["gaps"]):
+        return {"ok": False, "strategy": strategy, "error": "strategy did not independently verify every gap"}
+    replay = report["replays"][arm["replay_sha256"]]
+    return {"ok": True, "strategy": strategy, "path": str(path), "source": replay["source"],
+            "base_sha256": report["receipt"]["sha256"][path.name], "check": replay["check"], "written": False}
+
+
+def command(args):
+    try:
+        extra = json.loads(args.candidates.read_bytes()) if args.candidates else None
+        report = compare(args.path.resolve(), args.attempts, args.seconds, extra,
+                         explore=args.explore, beam_width=args.beam_width)
+        if args.proposal:
+            candidate = proposal(report, args.proposal, args.path.resolve())
+            print(json.dumps(candidate, allow_nan=False))
+            return 0 if candidate["ok"] else 1
+    except (OSError, ValueError, leantool.LeanToolError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    print(json.dumps(report, allow_nan=False))
+    return 0 if any(s["verified"] == report["gaps"] for s in report["strategies"].values()) else 1

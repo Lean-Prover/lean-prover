@@ -90,7 +90,7 @@ def test_doctor_ok(llama_server, tmp_path):
     report = backend.doctor()
     assert report["reachable"] is True
     assert report["models"] == ["qwen3-8b", "llama-3.2-3b"]
-    assert report["streaming"] is True
+    assert report["streaming"] is None  # discovery alone cannot establish streaming support
 
 
 def test_doctor_unreachable(tmp_path):

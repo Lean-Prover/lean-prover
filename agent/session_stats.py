@@ -18,7 +18,7 @@ class SessionStats:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
-    estimated_cost: float = 0.0
+    estimated_cost: float | None = 0.0
 
 
 def calculate_session_stats(records: list[dict]) -> SessionStats:
@@ -57,7 +57,8 @@ def calculate_session_stats(records: list[dict]) -> SessionStats:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 total_tokens=total_tokens,
-                estimated_cost=float(rec.get("cost_usd") or 0.0),
+                estimated_cost=(float(rec["cost_usd"]) if rec.get("cost_usd") is not None
+                                else None if llm_turns or total_tokens or "cost_usd" in rec else 0.0),
             )
     if last_result is not None:
         return last_result
@@ -68,5 +69,5 @@ def calculate_session_stats(records: list[dict]) -> SessionStats:
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,
-        estimated_cost=0.0,
+        estimated_cost=None if llm_turns or total_tokens else 0.0,
     )

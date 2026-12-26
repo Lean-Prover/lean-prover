@@ -1,7 +1,8 @@
 # Architecture
 
-One engine, many thin surfaces. The engine decides what to try next; Lean
-decides what is true.
+The engine proposes tactics and Lean checks the result. The [agent integration guide](AGENT-INTEGRATION.md) describes the client contract.
+
+`agent/mcp.py` combines the standalone tools with `mcp_files.py` and `operations.py`. The Python SDK, one-shot CLI, Code Mode and native RPC tool calls use the same dispatcher. It validates arguments, resolves paths under the workspace and checks permissions. `agent/service.py` exposes a restricted subset for a prebuilt project. `agent/review.py` derives fresh evidence before a human can apply a proposal. `agent/research.py` schedules dependencies, persists checkpoints and revalidates saved proofs.
 
 ```
   CLI          terminal app     MCP          ACP          RPC

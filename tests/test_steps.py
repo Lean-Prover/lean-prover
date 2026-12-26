@@ -114,3 +114,29 @@ def test_a_proof_that_is_in_no_file(file, monkeypatch) -> None:
     assert steps.render(proof) == TWO_FACTS and proof.finished
     with pytest.raises(steps.leantool.LeanToolError, match="no proof written with tactics here"):
         steps.steps_of_text("theorem t : True := trivial")
+
+
+def test_inline_proof_keeps_its_initial_goal_and_tactic():
+    text = "theorem α_test : True := by trivial"
+    stop = len(text.encode())
+    data = {"decl": "α_test", "start": 0, "stop": stop, "left": [],
+            "steps": [{"start": stop - 7, "stop": stop, "goals": ["⊢ True"]}]}
+    proof = steps._proof(text, data, [])
+    assert proof.finished and len(proof.rows) == 2
+    assert proof.rows[0].goals == ["⊢ True"] and proof.rows[1].code == "trivial"
+    assert proof.rows[0].line == proof.rows[1].line == 1
+
+
+@needs_lean
+def test_tactic_premises_include_local_and_implicit_uses(file):
+    path = file.with_name("Links.lean")
+    path.write_text("theorem z₁ (n : Nat) : 0 + n = n := by exact Nat.zero_add n\n"
+                    "theorem z₂ (n : Nat) : 0 + n = n := by\n  exact z₁ n\n"
+                    "theorem z₃ (n : Nat) : 0 + n = n := by\n  simp\n")
+    direct, local, implicit = steps.steps_of_file(path)
+    assert not direct.rows[0].premises
+    [zero] = direct.rows[-1].premises
+    assert zero["name"] == "Nat.zero_add" and zero["module"].startswith("Init.") and zero["line"] > 0
+    assert local.rows[-1].premises == [{"name": "z₁", "line": 1, "kind": "theorem", "module": None}]
+    assert zero in implicit.rows[-1].premises
+    assert len({p["name"] for p in implicit.rows[-1].premises}) == len(implicit.rows[-1].premises)

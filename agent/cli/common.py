@@ -32,6 +32,8 @@ def _warn_model_mismatch() -> None:
     served, so that this shows in seconds. Lean's automation runs without a model."""
     from .. import llm
 
+    if os.getenv("PROVER_NO_MODEL") == "1":
+        return
     if problem := llm.missing_key():
         print(f"[model warn] {problem}. Until then only Lean's own automation is used.", file=sys.stderr)
     elif hint := llm.validate_model():

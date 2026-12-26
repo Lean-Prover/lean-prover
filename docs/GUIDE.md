@@ -44,27 +44,23 @@ prover version
 
 ### A model
 
-Without a model, `prover` still proves whatever Lean's automation can do, and
-`status`, `fill`, `check`, `disprove`, `shorten` and `steps` work too. With one,
-set two or three variables:
+See the [provider table](../README.md#optional-model) for endpoint and key variables. Use `prover providers --json` to inspect configured providers. `prover doctor` runs local checks. Add `--live` only when you want to send a test request. The terminal app's `/models` command selects a profile. Explicit `--provider` and `--model` options select an endpoint and model for one run.
 
-| Endpoint | `OPENAI_BASE_URL` | `PROVER_MODEL` |
-|---|---|---|
-| OpenAI | (leave it out) | `gpt-4o`, … |
-| Claude | (leave it out; set `ANTHROPIC_API_KEY`) | `claude-opus-5-6` |
-| OpenCode Zen | `https://opencode.ai/zen/v1` | `big-pickle` |
-| TokenRouter | `https://api.tokenrouter.com/v1` | `qwen/qwen3.8-max-free` |
-| Particle AI | `https://api.particle.ai/v1` | `glm-5.3-flash` |
-| Hugging Face endpoint | `https://<your-endpoint>.endpoints.huggingface.cloud/v1` | `Qwen/Qwen3.8-27B` |
-| Ollama | `http://localhost:11434/v1` | the name you pulled |
-| llama.cpp | see [local models](#local-models) | |
+For custom gateways, define named entries in `~/.prover/providers.json` and provide keys through the environment. Example with separate gateway credentials
 
-The key goes into `OPENAI_API_KEY` (any text for servers that want none). Put
-the lines into `~/.bashrc`, or keep several endpoints as profiles: `m` in the
-terminal app.
+```json
+{"providers":[
+  {"name":"lab-messages","kind":"anthropic","base_url":"https://messages.example.org/team","env_key":"LAB_MESSAGES_KEY"},
+  {"name":"lab-chat","kind":"openai_compatible","base_url":"https://chat.example.org/team/v1","env_key":"LAB_CHAT_KEY"}
+]}
+```
 
-Claude Opus 5.6 is only available to organizations that keep data for 30 days;
-with zero data retention, use `claude-opus-5-5`.
+```bash
+prover ask --provider lab-messages --model "$MODEL_ID" 'theorem example_true : True'
+prover ask --provider lab-chat --model "$MODEL_ID" 'theorem example_true : True'
+```
+
+If another coding agent is already doing the reasoning, see [Connect a coding agent](AGENT-INTEGRATION.md) to use Lean with no additional model.
 
 ### Local models
 
@@ -432,7 +428,7 @@ prover leaderboard --show
 - [x] Proof-trace logging + token/cost tracking per problem
 - [x] Per-problem file isolation → parallel benchmark runs (`--parallel N`)
 - [x] Goal-state feedback (not just errors) via Lean LSP (`getInteractiveGoals`)
-- [x] MCP server wrapper (`prover mcp` — tools: prove_theorem, benchmark_score, problems)
+- [x] MCP server with tools listed by `prover capabilities --json`
 - [x] Local leaderboard (`prover leaderboard --run --show`)
 - [x] TUI: custom prove, session replay, parallel workers, Errors panel
 - [x] Clipboard (tau port: pyperclip + OSC-52 fallback, selection-aware)

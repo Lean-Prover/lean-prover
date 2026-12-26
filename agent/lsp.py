@@ -16,11 +16,12 @@ import re
 import signal
 import subprocess
 import threading
+from copy import deepcopy
 from pathlib import Path
 from typing import Self
 from urllib.parse import quote
 
-from .lean import sandbox_cmd
+from .lean import child_env, sandbox_cmd
 
 _THEOREM_RE = re.compile(r"(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|nonrec)\s+)*(?:theorem|lemma|example)\b")
 LSP_TIMEOUT = float(os.environ.get("PROVER_LSP_TIMEOUT", "90"))
@@ -49,6 +50,37 @@ def _width(line: str) -> int:
     return len(line.encode("utf-16-le")) // 2
 
 
+def apply_text_edits(source: str, edits: list[dict]) -> str:
+    """Apply simultaneous LSP text edits to a string, rejecting invalid UTF-16 ranges."""
+    rows = source.split("\n")
+    starts = [0]
+    for row in rows[:-1]:
+        starts.append(starts[-1] + len(row) + 1)
+
+    def offset(position: dict) -> int:
+        line, column = position["line"], position["character"]
+        if type(line) is not int or not 0 <= line < len(rows) or type(column) is not int:
+            raise ValueError("invalid edit position")
+        encoded = rows[line].removesuffix("\r").encode("utf-16-le")
+        if not 0 <= 2 * column <= len(encoded):
+            raise ValueError("edit column outside line")
+        return starts[line] + len(encoded[:2 * column].decode("utf-16-le"))
+
+    replacements = []
+    for edit in edits:
+        start, end = offset(edit["range"]["start"]), offset(edit["range"]["end"])
+        if end < start or not isinstance(edit["newText"], str):
+            raise ValueError("invalid text edit")
+        replacements.append((start, end, edit["newText"]))
+    cursor, parts = 0, []
+    for start, end, replacement in sorted(replacements, key=lambda r: r[:2]):
+        if start < cursor:
+            raise ValueError("overlapping text edits")
+        parts.extend([source[cursor:start], replacement])
+        cursor = end
+    return "".join([*parts, source[cursor:]])
+
+
 def format_goals(result: dict) -> str | None:
     """Render a getInteractiveGoals result as an infoview-style string."""
     goals = result.get("goals") or []
@@ -73,6 +105,9 @@ class LeanLSP:
         self.version = 1
         self._next_id = 0
         self._opened = False  # didOpen sent for current server process
+        self.source: str | None = None
+        self._diagnostics: list[dict] = []
+        self._synchronized = 0
         self._proc: subprocess.Popen | None = None
         self._lock = threading.RLock()
 
@@ -80,7 +115,12 @@ class LeanLSP:
         if self._proc is None or self._proc.stdin is None:
             return  # no server: callers treat the result as unavailable
         data = json.dumps(obj).encode()
-        self._proc.stdin.write(b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
+        body = memoryview(b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
+        while body:
+            sent = self._proc.stdin.write(body)
+            if not sent:
+                raise BrokenPipeError("language server closed stdin")
+            body = body[sent:]
         self._proc.stdin.flush()
 
     def _request(self, method: str, params: dict, timeout: float | None = None) -> dict | None:
@@ -102,6 +142,22 @@ class LeanLSP:
                 msg = self._read_msg()
                 if msg is None:
                     return None
+                if msg.get("method") == "textDocument/publishDiagnostics":
+                    params = msg.get("params") or {}
+                    if params.get("uri") == self.uri and params.get("version") == self.version - 1:
+                        if not params.get("isIncremental"):
+                            self._diagnostics.clear()
+                        self._diagnostics.extend(params.get("diagnostics", []))
+                    continue
+                if "method" in msg and "id" in msg:
+                    # Acknowledge refreshes. Never execute server requests to edit files.
+                    reply = {"jsonrpc": "2.0", "id": msg["id"]}
+                    if msg["method"].endswith("/refresh"):
+                        reply["result"] = None
+                    else:
+                        reply["error"] = {"code": -32601, "message": "unsupported client method"}
+                    self._send(reply)
+                    continue
                 # The server sends requests too, numbered 0, 1, 2… like ours.
                 if msg.get("id") == rid and "method" not in msg:
                     return msg
@@ -175,6 +231,7 @@ class LeanLSP:
             self._proc = subprocess.Popen(
                 sandbox_cmd(["lake", "env", "lean", "--server"], self.lean_dir),
                 cwd=self.lean_dir,
+                env=child_env(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -208,7 +265,7 @@ class LeanLSP:
             if not self._ensure_started():
                 return False
             if not self._opened:
-                text = self.lean_file.read_text()
+                text = self.lean_file.read_bytes().decode("utf-8")
                 self._send(
                     {
                         "jsonrpc": "2.0",
@@ -225,6 +282,8 @@ class LeanLSP:
                 )
                 self.version += 1
                 self._opened = True
+                self.source = text
+                self._diagnostics.clear()
             return True
 
     def update(self, text: str) -> None:
@@ -243,6 +302,24 @@ class LeanLSP:
                 }
             )
             self.version += 1
+            self.source = text
+            self._diagnostics.clear()
+
+    def diagnostics(self) -> tuple[int, list[dict]]:
+        """Wait for the complete diagnostic set of this document revision."""
+        with self._lock:
+            version = self.version - 1
+            if not self._opened or not version:
+                raise ValueError("language server document is not open")
+            if self._synchronized != version:
+                response = self._request("textDocument/waitForDiagnostics", {"uri": self.uri, "version": version})
+                if response is None or "error" in response or "result" not in response:
+                    raise ValueError("Lean could not synchronize diagnostics for this revision")
+                self._synchronized = version
+            return version, deepcopy(self._diagnostics)
+
+    def has_revision(self, source: str, version: int) -> bool:
+        return self._opened and self.version == version + 1 and self.source == source
 
     def goals(self, line: int, character: int) -> str | None:
         """Goal state at a 0-indexed LSP position, or None if unavailable."""
@@ -312,6 +389,9 @@ class LeanLSP:
                 self._proc = None
             self._opened = False
             self.version = 1
+            self._synchronized = 0
+            self._diagnostics.clear()
+            self.source = None
 
     def __enter__(self) -> Self:
         return self

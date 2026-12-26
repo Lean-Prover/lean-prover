@@ -10,6 +10,9 @@ def search_loogle(query: str, limit: int = 5, timeout: int = 10) -> list[dict]:
     query = query.strip()
     if not query:
         return []
+    from .provider_config import offline
+    if offline():
+        return _fallback_keyword(query, limit)
     url = os.getenv("LOOGLE_API_URL", "https://loogle.lean-lang.org/json")
     parsed_url = urllib.parse.urlparse(url)
     if parsed_url.scheme not in ("http", "https"):

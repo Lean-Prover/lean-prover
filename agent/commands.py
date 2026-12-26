@@ -66,6 +66,8 @@ class CommandResult:
     branch_requested: bool = False
     branch_at: int | None = None
     leaderboard_requested: bool = False
+    review_file: str = ""
+    project_file: str = ""
     steps_requested: bool = False                # /steps — goals along the last proof
     prompts_requested: bool = False
     reload_requested: bool = False
@@ -254,6 +256,16 @@ def create_default_command_registry() -> CommandRegistry:
         name="leaderboard", description="Show the local leaderboard.",
         usage="/leaderboard", handler=_leaderboard_command,
         aliases=("board",), search_terms=("scores",),
+    ))
+    registry.register(SlashCommand(
+        name="project", description="Track a proof queue and review a batch of file changes.",
+        usage="/project [checkpoint.json]", handler=_project_command,
+        search_terms=("tasks", "queue", "workers"),
+    ))
+    registry.register(SlashCommand(
+        name="review", description="Check and review an agent's proposed proof patch.",
+        usage="/review <patch.json>", handler=_review_command,
+        search_terms=("apply", "diff", "agent"),
     ))
     registry.register(SlashCommand(
         name="steps", description="Show what was left to prove after every line of the last proof.",
@@ -626,6 +638,16 @@ def _permissions_command(context: CommandContext) -> CommandResult:
 
 def _leaderboard_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, leaderboard_requested=True)
+
+
+def _project_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, project_file=context.args.strip() or "prover-project.json")
+
+
+def _review_command(context: CommandContext) -> CommandResult:
+    if not context.args.strip() or context.args.strip() == "-":
+        return CommandResult(handled=True, message="Usage: /review <patch.json>")
+    return CommandResult(handled=True, review_file=context.args.strip())
 
 
 def _steps_command(context: CommandContext) -> CommandResult:

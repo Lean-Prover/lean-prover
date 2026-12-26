@@ -1,0 +1,334 @@
+"""End-to-end provider routing through the real SDK, with in-memory HTTP transports."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from agent import llm, models
+from agent.cli.local import cmd_local
+from agent.cli.parser import cli
+from agent.messages import AssistantMessage, ToolCall, ToolResultMessage
+from agent.provider_config import (
+    ProviderConfig,
+    require_provider,
+    save_provider_settings,
+)
+from agent.providers import make_provider
+from agent.providers.anthropic import httpx
+from agent.providers.responses import response_kwargs
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("PROVER_MODEL", "alias")
+    monkeypatch.setattr(llm, "_clients", {})
+    for name in ("PROVER_PROVIDER", "PROVER_PROVIDERS_PATH", "PROVER_NO_MODEL", "PROVER_OFFLINE",
+                 "PROVER_THINKING", "PROVER_DISABLE_THINKING", "PROVER_MAX_TOKENS"):
+        monkeypatch.delenv(name, raising=False)
+    for vendor in ("ANTHROPIC", "OPENAI", "OLLAMA", "VLLM", "LMSTUDIO", "LLAMA"):
+        for suffix in ("BASE_URL", "API_KEY"):
+            monkeypatch.delenv(f"{vendor}_{suffix}", raising=False)
+
+
+@pytest.fixture
+def requests(monkeypatch):
+    seen = []
+
+    def answer(request):
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "alias"}]})
+        body = json.loads(request.content)
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={
+                "content": [{"type": "text", "text": "by decide"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 9, "output_tokens": 2},
+            })
+        if request.url.path.endswith("/responses"):
+            response = {"id": "resp_1", "status": "completed", "object": "response", "model": "alias",
+                        "output": [{"type": "message", "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "by trivial"}]}],
+                        "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}}
+            if body.get("stream"):
+                response["output"] = [{"type": "function_call", "name": "probe", "call_id": "call_1",
+                                       "id": "fc_1", "arguments": "{}"}]
+                return _sse([{"type": "response.completed", "response": response}])
+            return httpx.Response(200, json=response)
+        if body.get("stream"):
+            return _sse([{"id": "resp_1", "choices": [
+                {"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}])
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "by rfl"}}]})
+
+    def _sse(events):
+        text = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+        return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(answer)
+    original = httpx.Client.__init__
+
+    def mock_transport(self, *args, **kwargs):
+        kwargs["transport"] = transport
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "__init__", mock_transport)
+    return seen
+
+
+def ask():
+    return llm.chat("prove", [{"role": "user", "content": "True"}], retries=0)
+
+
+def run_cli(*args):
+    with pytest.raises(SystemExit) as exit_info:
+        cli(list(args))
+    return exit_info.value.code
+
+
+def test_parallel_same_alias_different_protocols(requests, monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://chat.example/prefix/v1/chat/completions")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://messages.example/prefix/v1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "messages-key")
+    models.save_store("alias", [models.ModelProfile("alias", base_url="https://legacy.example", api_key="old")])
+
+    def run(provider):
+        with models.provider_scope(provider):
+            return ask().content
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(run, ("openai", "anthropic"))) == ["by rfl", "by decide"]
+    chat, message = sorted(requests, key=lambda r: r.url.host)
+    assert chat.url.path == "/prefix/v1/chat/completions"
+    assert chat.headers["authorization"] == "Bearer openai-key"
+    assert set(json.loads(chat.content)) == {"model", "temperature", "max_tokens", "messages"}
+    assert message.url.path == "/prefix/v1/messages"
+    assert message.headers["x-api-key"] == "messages-key"
+    assert "authorization" not in message.headers
+    assert json.loads(message.content)["system"] == "prove"
+    assert llm.client().api_key == "old"
+
+
+@pytest.mark.parametrize(("name", "port"), [
+    ("ollama", 11434), ("lmstudio", 1234), ("llama.cpp", 8080), ("vllm", 8000),
+])
+def test_local_discovery_proof_and_chat_never_send_vendor_keys(requests, monkeypatch, name, port):
+    monkeypatch.setenv("PROVER_OFFLINE", "1")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "private-key")
+    monkeypatch.setenv("OPENAI_ORG_ID", "private-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "private-project")
+    monkeypatch.setenv("PROVER_PROVIDER", name)
+    assert llm.available_models() == ["alias"]
+    assert ask().content == "by rfl"
+    assert _last_event(name).message.text == "ok"
+    for request in requests:
+        assert request.url.host == "127.0.0.1" and request.url.port == port
+        assert request.url.path in ("/v1/models", "/v1/chat/completions")
+        assert "private" not in repr(dict(request.headers))
+        assert "authorization" not in request.headers
+        if request.content:
+            assert "chat_template_kwargs" not in json.loads(request.content)
+
+
+def _last_event(name, messages=None):
+    async def run():
+        provider = make_provider(require_provider(name))
+        return [e async for e in provider.stream_response(
+            model="alias", system="test", messages=messages or [], tools=[])]
+    return asyncio.run(run())[-1]
+
+
+def test_custom_headers_isolated_between_clients(requests, monkeypatch):
+    monkeypatch.setenv("PROVER_MAX_TOKENS", "256")
+    save_provider_settings([
+        ProviderConfig(name=n, base_url="https://example.test/p/v1?team=lean",
+                       api_key="shared", headers={"X-Team": n})
+        for n in ["a", "b"]
+    ])
+    for name in ["a", "b"]:
+        with models.provider_scope(name):
+            assert ask().content == "by rfl"
+            assert _last_event(name).message.text == "ok"
+    assert [r.headers["x-team"] for r in requests] == ["a", "a", "b", "b"]
+    for request in requests:
+        assert request.url.path == "/p/v1/chat/completions" and request.url.params["team"] == "lean"
+        assert json.loads(request.content)["max_tokens"] == 256
+
+
+@pytest.mark.parametrize("name", ["openai", "anthropic", "responses"])
+@pytest.mark.parametrize("mode", ["PROVER_NO_MODEL", "PROVER_OFFLINE"])
+def test_disabled_model_paths_do_not_contact_servers(requests, monkeypatch, name, mode):
+    monkeypatch.setenv("PROVER_PROVIDER", name)
+    monkeypatch.setenv(mode, "1")
+    monkeypatch.setenv("OPENAI_API_KEY", "key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key")
+    assert ask().content.startswith("[LLM error")
+    assert _last_event(name).type == "error"
+    assert llm.embed(["test"]) is None
+    assert llm.available_models() == []
+    assert requests == []
+
+
+def test_user_and_cli_provider_override_project(requests, tmp_path, monkeypatch, capsys):
+    user = tmp_path / "config"
+    user.mkdir()
+    (user / "settings.json").write_text('{"provider": "lmstudio"}')
+    project = tmp_path / ".prover"
+    project.mkdir()
+    (project / "settings.json").write_text('{"provider": "anthropic"}')
+    assert models.provider_for_model("claude-test").name == "lmstudio"
+    monkeypatch.setenv("PROVER_PROVIDER", "ollama")
+    assert models.provider_for_model("claude-test").name == "ollama"
+    assert run_cli("providers", "--models", "vllm", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["models"] == ["alias"]
+    assert requests[0].url.port == 8000
+    assert models.provider_for_model("claude-test").name == "ollama"
+
+
+def test_local_profile_stores_reference_not_key(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    monkeypatch.delenv("PROVER_MODEL")
+    assert cmd_local(Namespace(action="configure", url="http://localhost:9090/v1",
+                               key="local-secret", model=None)) == 0
+    assert cmd_local(Namespace(action="use", model="alias")) == 0
+    assert "local-secret" not in models.models_store_path().read_text()
+    assert llm.client().api_key == "local-secret"
+    assert cmd_local(Namespace(action="reset")) == 0
+    assert llm.client().api_key == "unused"
+
+
+def test_no_network_diagnostics_and_separate_live_checks(requests, monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("OLLAMA_API_KEY", "secret")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:1133/prefix/v1?key=secret")
+    assert run_cli("providers", "--json") == 0
+    assert "secret" not in capsys.readouterr().out
+    run_cli("doctor", "--provider", "ollama", "--json")
+    assert json.loads(capsys.readouterr().out)["live"] is None
+    assert not requests
+    run_cli("doctor", "--provider", "ollama", "--live", "--json")
+    report = json.loads(capsys.readouterr().out)
+    assert report["live"] == {"completion": "ok", "streaming": "ok", "discovery": "ok",
+                              "listed": True, "tools": "no tool call"}
+    assert all(r.headers["authorization"] == "Bearer secret" for r in requests)
+
+
+def test_responses_proof_and_tool_history(requests, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("PROVER_PROVIDER", "responses")
+    reply = ask()
+    assert (reply.content, reply.total_tokens) == ("by trivial", 5)
+    history = [AssistantMessage(content=[ToolCall(name="read", id="call_0", arguments={"path": "f"})]),
+               ToolResultMessage(tool_call_id="call_0", tool_name="read", content="text")]
+    answer = _last_event("responses", history).message
+    assert answer.response_id == "resp_1"
+    assert answer.tool_calls[0].id == "call_1"
+    assert answer.usage.total_tokens == 5
+    assert all(r.url.path == "/v1/responses" for r in requests)
+    body = json.loads(requests[-1].content)
+    assert body["input"][0]["type"] == "function_call"
+    assert body["input"][1] == {"type": "function_call_output", "call_id": "call_0", "output": "text"}
+    assert "messages" not in body and body["store"] is False
+    kwargs = response_kwargs("alias", "proof", [], [{"type": "function", "function": {"name": "read"}}])
+    assert kwargs["tools"][0]["name"] == "read"
+
+
+def test_llama_credentials_stay_at_the_configured_endpoint():
+    from agent.local_backend import LlamaCppBackend
+
+    backend = LlamaCppBackend()
+    backend.configure(endpoint="http://localhost:9000", api_key="scoped-key")
+    backend.configure(endpoint="http://localhost:9001")
+    assert backend.effective_api_key() is None
+
+
+def test_embedded_userinfo_and_nonloopback_overrides_fail_closed(requests, monkeypatch):
+    monkeypatch.setenv("PROVER_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://bad:test@127.0.0.1/v1")
+    assert "embedded credentials" in ask().content
+    monkeypatch.setenv("PROVER_OFFLINE", "1")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "https://localhost.example/v1")
+    assert "offline" in ask().content
+    assert requests == []
+
+
+def test_repair_diagnostic_requires_live_and_honors_blocks(requests, monkeypatch, capsys):
+    assert run_cli("doctor", "--repair") == 2
+    assert "--live" in capsys.readouterr().err
+    monkeypatch.setenv("PROVER_NO_MODEL", "1")
+    assert run_cli("doctor", "--provider", "ollama", "--live", "--repair", "--json") == 1
+    live = json.loads(capsys.readouterr().out)["live"]
+    assert live["completion"] == "blocked" and not live["repair"]["verified"]
+    assert not requests
+
+
+@pytest.mark.parametrize(("provider", "suffix", "tactic", "pricing"), [
+    ("openai", "/v1/chat/completions", "rfl", "unknown_usage"),
+    ("anthropic", "/v1/messages", "decide", "unknown_price"),
+    ("responses", "/v1/responses", "trivial", "unknown_price"),
+    ("ollama", "/v1/chat/completions", "rfl", "unknown_usage"),
+])
+def test_repair_through_sdk(requests, monkeypatch, capsys, tmp_path, provider, suffix, tactic, pricing):
+    """Opt into real Lean by pointing PROVER_TEST_REPAIR_LEAN_DIR at a built Lean project."""
+    import os
+    from pathlib import Path
+
+    from agent import lean
+    from agent.cli import providers
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8040/private/v1?key=secret")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8041/private/v1?key=secret")
+    if project := os.getenv("PROVER_TEST_REPAIR_LEAN_DIR"):
+        root = Path(project).resolve()
+        monkeypatch.setenv("PROVER_LEAN_DIR", str(root))
+    else:
+        root = tmp_path
+        monkeypatch.setattr(providers, "_lean_checks", lambda: {
+            "project": str(root), "lakefile": True, "lean": "lean", "lake": "lake",
+            "writable": True, "mathlib": True,
+        })
+
+        def check(path, project, timeout):
+            assert path.is_relative_to(root)
+            source = path.read_text()
+            if "exact True.intro" in source:
+                return False, f"{path}:3:2: error: Type mismatch\nprivate-diagnostic"
+            return source.endswith(f"  {tactic}\n"), ""
+
+        monkeypatch.setattr(lean, "check_file", check)
+    assert run_cli("doctor", "--offline", "--provider", provider, "--live", "--repair", "--json") == 0
+    raw = capsys.readouterr().out
+    report = json.loads(raw)
+    assert "secret" not in raw and "private/v1" not in raw
+    result = report["live"]["repair"]
+    assert result["verified"] and result["seed_rejected"] and result["tactic"] == tactic
+    assert result["model_calls"] == 1 and result["pricing_status"] == pricing and result["cost_usd"] is None
+    assert requests[-1].url.path.endswith(suffix)
+    assert b"exact True.intro" in requests[-1].content and b"private-diagnostic" not in requests[-1].content
+    assert str(root).encode() not in requests[-1].content
+    assert not list(root.glob("prover_probe_*"))
+
+
+def test_repair_rejects_untrusted_output_and_setup_failure(tmp_path, monkeypatch):
+    from agent import lean
+    from agent.cli.providers import _repair_probe
+
+    calls = []
+
+    def check(path, *args, **kwargs):
+        calls.append(path.read_text())
+        return False, f"{path}:3:2: error: Type mismatch"
+
+    monkeypatch.setattr(lean, "check_file", check)
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: llm.LLMResponse('rfl\n#eval IO.println "leak"'))
+    assert _repair_probe("alias", tmp_path)["status"] == "unexpected tactic"
+    assert len(calls) == 1 and "True.intro" in calls[0]
+    monkeypatch.setattr(lean, "check_file", lambda *a, **k: (False, "toolchain failed"))
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("seed was not checked"))
+    assert _repair_probe("alias", tmp_path)["status"] == "seed check failed"

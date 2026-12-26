@@ -99,3 +99,20 @@ def test_quotient() -> None:
     difference = p("m ^ 3 - 12 * m - n ^ 3 + 12 * n")
     assert poly.show(poly.quotient(difference, "m", p("n"))) == "m ^ 2 + m * n + n ^ 2 - 12"
     assert poly.quotient(p("m ^ 2 - 12 * m"), "m", p("n")) is None
+
+
+@pytest.mark.parametrize("expression", ["3 * (x + y) ^ 4", "(x - y) ^ 6", "(x + y + 1) ^ 4",
+                                        "2 * (x ^ 2 + 3 * x * y - y ^ 2 + 2) ^ 2"])
+def test_scaled_squares_survive_colliding_monomials(expression):
+    expanded = p(expression)
+    form = poly._scaled_square(expanded)
+    assert form
+    first = next(iter(form))
+    scale = expanded[tuple(sorted(first + first))]
+    assert scale > 0 and poly.mul({(): scale}, poly.mul(form, form)) == expanded
+    assert poly.squares(expanded)
+
+
+def test_negative_remainder_is_never_silently_discarded():
+    assert poly._scaled_square(p("(x + y) ^ 4 - 1")) is None
+    assert poly._scaled_square(p("-(x + y) ^ 4")) is None

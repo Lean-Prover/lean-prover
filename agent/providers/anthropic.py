@@ -13,7 +13,8 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from urllib.parse import urlsplit
 
 from .. import settings
 from ..messages import (
@@ -25,7 +26,13 @@ from ..messages import (
     Usage,
 )
 from ..provider import STREAM_CUT_OFF, CancellationToken, parse_tool_arguments
-from ..provider_config import host_is_under, vendor_env_key
+from ..provider_config import (
+    check_endpoint,
+    host_is_under,
+    is_loopback,
+    redact_error,
+    vendor_env_key,
+)
 from ..provider_events import (
     AssistantDoneEvent,
     AssistantErrorEvent,
@@ -76,7 +83,7 @@ def _usage(counts: dict) -> Usage:
     """Token counts as the API reports them: cached input is not part of input_tokens."""
     def count(name: str) -> int:
         value = counts.get(name)
-        return value if isinstance(value, int) else 0
+        return value if type(value) is int and value >= 0 else 0
 
     used = Usage(input=count("input_tokens"), output=count("output_tokens"),
                  cache_read=count("cache_read_input_tokens"), cache_write=count("cache_creation_input_tokens"))
@@ -96,6 +103,26 @@ def _parse_sse_data(line: str) -> dict | None:
     except (ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None
+
+
+def _response_events(lines: Iterator[str]) -> Iterator[dict]:
+    """Some gateways return one JSON Message even when asked to stream."""
+    for line in lines:
+        if line.lstrip().startswith("{"):
+            message = json.loads("\n".join([line, *lines]))
+            if "error" in message:
+                yield {"type": "error", "error": message["error"]}
+                return
+            if not isinstance(message.get("content"), list):
+                raise ValueError("Expected an Anthropic Messages response")
+            yield {"type": "message_start", "message": message, "_buffered": True}
+            for index, block in enumerate(message["content"]):
+                yield {"type": "content_block_start", "index": index, "content_block": block}
+                yield {"type": "content_block_stop", "index": index}
+            yield {"type": "message_delta", "delta": message}
+            return
+        if event := _parse_sse_data(line):
+            yield event
 
 
 def _convert_message(m: object) -> dict | None:
@@ -190,9 +217,11 @@ class AnthropicProvider:
         self.base_url = (base_url or os.getenv("ANTHROPIC_BASE_URL")
                          or "https://api.anthropic.com")
         self.api_key = api_key or vendor_env_key("anthropic", self.base_url)
-        self._headers = dict(headers or {})
+        self._headers = {name.lower(): value for name, value in (headers or {}).items()}
         self._provider_name = provider_name
         self.max_retries = _MAX_RETRIES
+        self.streamed = False
+        self.usage_known = False
 
     def _api_key_for(self, model: str) -> tuple[str | None, bool]:
         """Return (token, is_oauth). Explicit key > env key > OAuth token."""
@@ -201,13 +230,46 @@ class AnthropicProvider:
         try:
             from ..oauth.access import api_key_for_model
 
-            tok = api_key_for_model(model, self.base_url)
+            check_endpoint(self.base_url)
+            tok = api_key_for_model("claude", self.base_url)
             return tok, bool(tok)
         except Exception:  # noqa: BLE001 — auth fallback must never break calls
             return None, False
 
     def has_key(self, model: str) -> bool:
-        return bool(self._api_key_for(model)[0])
+        headers = self._headers_for(model)
+        return bool(headers.get("x-api-key") or headers.get("authorization"))
+
+    def _url(self, resource: str) -> str:
+        """Accept a gateway root, its v1 base, or the entire Messages URL."""
+        parts = urlsplit(self.base_url)
+        path = re.sub(r"/v1(?:/messages)?$", "", parts.path.rstrip("/"))
+        return parts._replace(path=f"{path}/v1/{resource}", fragment="").geturl()
+
+    def list_models(self, timeout: float) -> list[str]:
+        """Best-effort discovery with the same credentials as a Messages request."""
+        if httpx is None:
+            return []
+        try:
+            check_endpoint(self.base_url)
+        except ValueError:
+            return []
+        headers = self._headers_for("claude")
+        if host_is_under(self.base_url, "anthropic.com") and not (
+            headers.get("x-api-key") or headers.get("authorization")
+        ):
+            return []
+        try:
+            response = httpx.get(self._url("models"), headers=headers, timeout=timeout,
+                                 trust_env=not is_loopback(self.base_url))
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError, RecursionError, OSError):
+            return []
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            return []
+        return [row["id"] for row in data["data"]
+                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]]
 
     def _request_body(self, model: str, system: str, messages: list,
                       tools: list) -> dict:
@@ -252,12 +314,14 @@ class AnthropicProvider:
         return body
 
     def _headers_for(self, model: str) -> dict:
-        key, is_oauth = self._api_key_for(model)
         headers = {
             "anthropic-version": _ANTHROPIC_VERSION,
             "content-type": "application/json",
             **self._headers,
         }
+        if "authorization" in headers or "x-api-key" in headers:
+            return headers
+        key, is_oauth = self._api_key_for(model)
         if key:
             if is_oauth:
                 headers["authorization"] = f"Bearer {key}"
@@ -277,17 +341,17 @@ class AnthropicProvider:
         if httpx is None:
             bridge.put("error", RuntimeError("httpx is required for Anthropic"))
             return
-        url = self.base_url.rstrip("/") + "/v1/messages"
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             if bridge.cancel_flag.is_set():
                 return
             emitted_any = False  # content only: a retry must not repeat any
             try:
+                check_endpoint(self.base_url)
                 with (
-                    httpx.Client(timeout=httpx.Timeout(connect=15.0, read=900.0,
+                    httpx.Client(trust_env=not is_loopback(self.base_url), timeout=httpx.Timeout(connect=15.0, read=900.0,
                                                        write=15.0, pool=15.0)) as client,
-                    client.stream("POST", url, json=body,
+                    client.stream("POST", self._url("messages"), json=body,
                                   headers=self._headers_for(model)) as resp,
                 ):
                     if resp.status_code >= 400:
@@ -304,12 +368,9 @@ class AnthropicProvider:
                             continue
                         bridge.put("error", err)
                         return
-                    for line in resp.iter_lines():
+                    for event in _response_events(resp.iter_lines()):
                         if bridge.cancel_flag.is_set():
                             return
-                        event = _parse_sse_data(line)
-                        if event is None:
-                            continue
                         etype = str(event.get("type"))
                         if etype == "error" and not emitted_any:
                             # An overload can also arrive as an event after a 200.
@@ -354,7 +415,8 @@ class AnthropicProvider:
         bridge = StreamBridge()
         bridge.start(self._emit_events, (model, body, bridge))
 
-        partial = AssistantMessage(content=[], model=model, api="anthropic")
+        self.streamed = True
+        partial = AssistantMessage(content=[], model=model, api="anthropic", provider=self._provider_name)
         started = False
         stop_reason: str | None = None
         declined = ""
@@ -364,6 +426,7 @@ class AnthropicProvider:
         blocks: dict[int, dict] = {}
 
         def _error(reason: str, message: str) -> AssistantErrorEvent:
+            message = redact_error(message, self.base_url, self.api_key, self._headers)
             stop = "aborted" if reason == "aborted" else "error"
             return AssistantErrorEvent(reason=reason, error=AssistantMessage(
                 content=list(partial.content), model=model, stop_reason=stop,
@@ -388,6 +451,7 @@ class AnthropicProvider:
                     yield _error("error", msg)
                     return
                 if etype == "message_start":
+                    self.streamed = not event.get("_buffered")
                     counts.update((event.get("message") or {}).get("usage") or {})
                     continue
                 if etype == "message_delta":
@@ -411,15 +475,22 @@ class AnthropicProvider:
                         started = True
                         yield AssistantStartEvent(partial=partial)
                     if btype == "text":
-                        partial.content.append(TextContent(text=""))
+                        text = cb.get("text") or ""
+                        partial.content.append(TextContent(text=text))
                         block["index"] = len(partial.content) - 1
                         yield TextStartEvent(content_index=block["index"],
                                              partial=partial)
+                        if text:
+                            yield TextDeltaEvent(content_index=block["index"], delta=text, partial=partial)
                     elif btype == "thinking":
-                        partial.content.append(ThinkingContent(thinking=""))
+                        thinking = cb.get("thinking") or ""
+                        partial.content.append(ThinkingContent(
+                            thinking=thinking, thinking_signature=cb.get("signature")))
                         block["index"] = len(partial.content) - 1
                         yield ThinkingStartEvent(content_index=block["index"],
                                                  partial=partial)
+                        if thinking:
+                            yield ThinkingDeltaEvent(content_index=block["index"], delta=thinking, partial=partial)
                     elif btype == "redacted_thinking":
                         partial.content.append(ThinkingContent(
                             thinking="", thinking_signature=cb.get("data"),
@@ -433,6 +504,10 @@ class AnthropicProvider:
                         block["index"] = len(partial.content) - 1
                         yield ToolCallStartEvent(content_index=block["index"],
                                                  partial=partial)
+                        if cb.get("input"):
+                            block["json"] = json.dumps(cb["input"])
+                            yield ToolCallDeltaEvent(content_index=block["index"],
+                                                     delta=block["json"], partial=partial)
                 elif etype == "content_block_delta":
                     delta = event.get("delta") or {}
                     dtype = delta.get("type")
@@ -482,6 +557,8 @@ class AnthropicProvider:
                 yield _error("error", STREAM_CUT_OFF)
                 return
             partial.usage = _usage(counts)
+            self.usage_known = all(type(counts.get(k)) is int and counts[k] >= 0
+                                   for k in ("input_tokens", "output_tokens"))
             if stop_reason == "refusal":
                 yield _error("error", "Claude declined this request" + (f": {declined}" if declined else ""))
                 return

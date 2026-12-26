@@ -18,10 +18,10 @@ partially-initialized package.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 # Public, monkeypatchable module constants (tests patch these attributes).
-REPO = Path(__file__).resolve().parent.parent.parent
+from ..bundled import ROOT as REPO
+
 PROBLEMS_FILE = REPO / "benchmark" / "problems.json"
 
 MAX_WORKERS = 16

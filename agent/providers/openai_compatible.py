@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import AsyncIterator
+from urllib.parse import parse_qsl, urlsplit
 
-from openai import OpenAI, Timeout
+from openai import DefaultHttpxClient, OpenAI, Timeout
 
 from .. import settings
 from ..messages import (
@@ -20,9 +21,19 @@ from ..messages import (
     ThinkingContent,
     ToolCall,
     ToolResultMessage,
+    Usage,
 )
 from ..provider import STREAM_CUT_OFF, CancellationToken, parse_tool_arguments
-from ..provider_config import NO_KEY, vendor_env_key
+from ..provider_config import (
+    NO_KEY,
+    OPENAI_URL,
+    check_endpoint,
+    host_is_under,
+    is_loopback,
+    openai_base_url,
+    redact_error,
+    vendor_env_key,
+)
 from ..provider_events import (
     AssistantDoneEvent,
     AssistantErrorEvent,
@@ -109,24 +120,83 @@ class _PendingToolCall:
         self.content_index = -1
 
 
+def create_client(base_url: str | None, api_key: str, headers: dict, retries: int,
+                  *, keyless: bool = False) -> OpenAI:
+    """Share credential, proxy and redirect behavior across proof and chat."""
+    parts = urlsplit(openai_base_url(base_url or OPENAI_URL))
+    url = parts._replace(query="").geturl()
+    transport = DefaultHttpxClient(follow_redirects=False, trust_env=not is_loopback(url))
+    if keyless and not any(k.lower() == "authorization" for k in headers):
+        # The SDK requires a placeholder key. Strip its synthetic bearer header
+        # at the transport boundary for local endpoints with no credentials.
+        def omit_placeholder(request):
+            request.headers.pop("Authorization", None)
+
+        transport.event_hooks["request"].append(omit_placeholder)
+    sdk = OpenAI(api_key=api_key, base_url=url, timeout=_TIMEOUT, max_retries=retries,
+                 http_client=transport,
+                 default_query=dict(parse_qsl(parts.query)), default_headers=headers or None)
+    if not host_is_under(url, "openai.com"):
+        sdk.organization = sdk.project = None
+    return sdk
+
+
+def chat_kwargs(model: str, ov_messages: list, ov_tools: list, *, stream: bool,
+                compat, provider_name: str, base_url: str | None, temperature: float = 0.2) -> dict:
+    """Keep the wire shape strict unless the selected endpoint opts into extras."""
+    kwargs: dict = {
+        "model": model,
+        "messages": ov_messages,
+        "temperature": temperature,
+        "max_tokens": settings.max_output_tokens(),
+    }
+    if ov_tools:
+        kwargs["tools"] = ov_tools
+    if stream:
+        kwargs["stream"] = True
+    if host_is_under(base_url or OPENAI_URL, "openai.com") and model.startswith(("gpt-5", "o1", "o3", "o4")):
+        kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+        kwargs.pop("temperature")
+    if compat is None:
+        return kwargs
+    from ..thinking import reasoning_effort_for_level, thinking_level_from_env
+
+    level = thinking_level_from_env()
+    if compat.thinking_format == "qwen":
+        # vLLM/HF Qwen3 chat templates need an explicit enable_thinking
+        # switch; otherwise output lands in a `reasoning` field.
+        kwargs["extra_body"] = {
+            "chat_template_kwargs": {"enable_thinking": level != "off"}}
+    elif compat.reasoning_effort and level != "off":
+        kwargs["reasoning_effort"] = reasoning_effort_for_level(level)
+    if stream and compat.zai_tool_stream:
+        # z.ai-class endpoints emit tool-call deltas only when usage is
+        # requested in the stream options.
+        kwargs["stream_options"] = {"include_usage": True}
+    if compat.content_response_format:
+        kwargs["response_format"] = {"type": "text"}
+    if compat.response_provider_header or compat.provider_key:
+        provider = compat.provider_key or provider_name
+        kwargs["extra_headers"] = {"x-provider": provider}
+    return kwargs
+
+
 class OpenAICompatibleProvider:
+    api = "openai-compatible"
+
     def __init__(self, base_url: str | None = None, api_key: str | None = None,
                  *, compat: object | None = None,
                  headers: dict | None = None,
+                 allow_oauth: bool = True,
                  provider_name: str = "openai-compatible") -> None:
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL")
         self.api_key = api_key or vendor_env_key("openai", self.base_url) or NO_KEY
-        self._explicit_key = self.api_key != NO_KEY
+        self._explicit_key = self.api_key != NO_KEY or not allow_oauth
         self._compat = compat
         self._headers = dict(headers or {})
         self._provider_name = provider_name
-        self._client = OpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            timeout=_TIMEOUT,
-            max_retries=2,
-            default_headers=self._headers or None,
-        )
+        self._client = create_client(self.base_url, self.api_key, self._headers, retries=2,
+                                     keyless=not allow_oauth and self.api_key == NO_KEY)
         self._oauth_clients: dict[tuple[str | None, str], OpenAI] = {}
 
     def _client_for(self, model: str) -> OpenAI:
@@ -137,7 +207,8 @@ class OpenAICompatibleProvider:
         raw GitHub OAuth token.  Non-Copilot providers fall through to the
         OAuth bearer token as-is.
         """
-        if self._explicit_key:
+        check_endpoint(self.base_url or OPENAI_URL)
+        if self._explicit_key or any(k.lower() == "authorization" for k in self._headers):
             return self._client
         try:
             from ..oauth.access import api_key_for_model
@@ -150,9 +221,7 @@ class OpenAICompatibleProvider:
         key = (self.base_url, token)
         cached = self._oauth_clients.get(key)
         if cached is None:
-            cached = OpenAI(api_key=token, base_url=self.base_url,
-                            timeout=_TIMEOUT, max_retries=2,
-                            default_headers=self._headers or None)
+            cached = create_client(self.base_url, token, self._headers, retries=2)
             self._oauth_clients[key] = cached
         return cached
 
@@ -163,37 +232,15 @@ class OpenAICompatibleProvider:
         thinking level (agent/thinking.py) per backend dialect; the remaining
         flags toggle endpoint-specific request extras.
         """
-        kwargs: dict = {
-            "model": model,
-            "messages": ov_messages,
-            "tools": ov_tools or None,
-            "temperature": 0.2,
-            "max_tokens": settings.max_output_tokens(),
-            "stream": True,
-        }
-        compat = self._compat
-        if compat is None:
-            return kwargs
-        from ..thinking import reasoning_effort_for_level, thinking_level_from_env
+        return chat_kwargs(model, ov_messages, ov_tools, stream=True, compat=self._compat,
+                           provider_name=self._provider_name, base_url=self.base_url)
 
-        level = thinking_level_from_env()
-        if compat.thinking_format == "qwen":
-            # vLLM/HF Qwen3 chat templates need an explicit enable_thinking
-            # switch; otherwise output lands in a `reasoning` field.
-            kwargs["extra_body"] = {
-                "chat_template_kwargs": {"enable_thinking": level != "off"}}
-        elif compat.reasoning_effort and level != "off":
-            kwargs["reasoning_effort"] = reasoning_effort_for_level(level)
-        if compat.zai_tool_stream:
-            # z.ai-class endpoints emit tool-call deltas only when usage is
-            # requested in the stream options.
-            kwargs["stream_options"] = {"include_usage": True}
-        if compat.content_response_format:
-            kwargs["response_format"] = {"type": "text"}
-        if compat.response_provider_header or compat.provider_key:
-            provider = compat.provider_key or self._provider_name
-            kwargs["extra_headers"] = {"x-provider": provider}
-        return kwargs
+    def _stream(self, model, messages, tools):
+        return self._client_for(model).chat.completions.create(
+            **self._request_kwargs(model, messages, tools))
+
+    def _chunks(self, stream):
+        return stream
 
     async def stream_response(
         self,
@@ -225,9 +272,8 @@ class OpenAICompatibleProvider:
         def _run() -> None:
             stream = None
             try:
-                stream = self._client_for(model).chat.completions.create(
-                    **self._request_kwargs(model, ov_messages, ov_tools))
-                for chunk in stream:
+                stream = self._stream(model, ov_messages, ov_tools)
+                for chunk in self._chunks(stream):
                     if bridge.cancel_flag.is_set():
                         break
                     bridge.put("chunk", chunk)
@@ -244,7 +290,7 @@ class OpenAICompatibleProvider:
         bridge.start(_run)
 
         partial = AssistantMessage(content=[], model=model,
-                                   api="openai-compatible")
+                                   api=self.api, provider=self._provider_name)
         started = False
         active_text_idx: int | None = None
         finish_reason: str | None = None
@@ -265,12 +311,18 @@ class OpenAICompatibleProvider:
                     yield _error("aborted", "cancelled during stream")
                     return
                 if kind == "error":
-                    yield _error("error", str(payload))
+                    yield _error("error", redact_error(str(payload), self.base_url, self.api_key, self._headers))
                     return
                 if kind == "end":
                     break
 
                 chunk = payload
+                partial.response_id = getattr(chunk, "id", None) or partial.response_id
+                partial.response_model = getattr(chunk, "model", None) or partial.response_model
+                if usage := getattr(chunk, "usage", None):
+                    prompt = getattr(usage, "prompt_tokens", 0) or 0
+                    completion = getattr(usage, "completion_tokens", 0) or 0
+                    partial.usage = Usage(input=prompt, output=completion, total_tokens=prompt + completion)
                 choices = getattr(chunk, "choices", None)
                 if not choices:
                     continue

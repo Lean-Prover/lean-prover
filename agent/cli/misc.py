@@ -20,19 +20,9 @@ def cmd_acp(args: argparse.Namespace) -> int:
 
 
 def cmd_formalize(args: argparse.Namespace) -> int:
-    from ..formalize import formalize
+    from ..formalize import command
 
-    r = formalize(args.statement, max_attempts=args.max_attempts,
-                  model_name=args.model or None)
-    if r.ok:
-        print(r.statement)
-        print(f"\nok: compiles against Mathlib ({r.attempts} attempt(s))")
-        if r.warning:
-            print(f"warning: {r.warning}")
-        return 0
-    print(r.statement or "(no statement produced)")
-    print(f"\nfailed after {r.attempts} attempt(s): {r.diagnostics[:500]}")
-    return 1
+    return command(args)
 
 
 def cmd_synth(args: argparse.Namespace) -> int:

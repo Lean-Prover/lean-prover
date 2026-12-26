@@ -1,50 +1,93 @@
 # lean-prover
 
-An agent that writes Lean 4 proofs. You give it a theorem; it iterates
-(LLM draft → `lake` compile → parse diagnostics → fix) until the proof
-type-checks. Ends with ∎
+Use Lean 4 from a terminal, a coding agent, or an editor. Try tactics with the agent's own model, run Lean automation alone, or let the prover call a configured model. Review proposed changes against the saved specification before applying them.
 
-## Status
+## First proof without a model
 
-Working agent, 108-problem benchmark, interactive TUI, MCP server,
-session resume/branching, history compaction, theming, best-of-N search,
-local Mathlib retrieval, autoformalization, synthetic data tooling.
-Current best: **Qwen3.8-27B on Mathlib v4.33.0 scores 68/100**
-(trivial 20/20, easy 23/30, medium 21/30, hard 4/20), $0 cost (free HF endpoint).
-Live leaderboard + org site: **https://lean-prover.org/** (repo `lean-prover-web`).
+With the CLI and Lean installed, try a fresh project. The initial Lake build warns about two unfinished proofs.
+
+```bash
+prover init --demo
+cd prover-demo
+lake build
+prover connect mcp --check-file Ready.lean --offline
+prover project Demo --fill --no-model --offline
+prover review --project prover-project.json --dependents
+```
+
+The last command checks the changes and the built modules that import them, then previews the diff. In `prover tui`, use `/project` for the live queue and approval dialog. The [walkthrough](docs/PROJECTS.md) covers applying, verifying, cancelling and resuming.
+
+For a single goal, [continue a partial proof](docs/SEARCH.md#continue-a-partial-proof) with `try_proofs`. The agent can supply an opening tactic and use Lean's remaining goals to finish it. Run `prover compare-search FILE.lean --explore --attempts 8` to compare five local strategies.
+
+## Connect a coding agent
+
+Run these commands inside a trusted Lake project after installing the CLI.
+
+```bash
+prover connect mcp --test
+prover connect codex            # TOML
+prover connect claude           # JSON
+prover connect cursor
+prover connect vscode
+prover connect opencode
+prover connect mcp              # generic stdio configuration
+prover connect instructions     # for agents with shell access
+```
+
+The commands print configuration. Merge the relevant entry into your client. Generated MCP entries use the current workspace and disable the prover's own model by default. For a client with its own function loop, export `openai-tools`, `responses-tools` or `anthropic-tools` with `prover connect`. [Agent integration guide](docs/AGENT-INTEGRATION.md) covers permissions, verification, Code Mode, ACP, CI, Python, TypeScript and resumable projects.
+
+[Compare MCP and Node clients](clients/README.md) · [Configure a model](docs/PROVIDERS.md) · [Review a formalization](docs/ALIGNMENT.md) · [Inspect live goals](docs/LSP.md) · [Compose tools](docs/CODEMODE.md) · [Compare tactics](docs/SEARCH.md)
+
+## What is covered
+
+The [66-item comparison](docs/COVERAGE.csv) records local checks, simulated integrations, partial implementations and remaining evaluations. [Project checkpoints](docs/AGENT-INTEGRATION.md#project-checkpoints), [refactoring](docs/REFACTOR.md), the [loopback API](docs/SERVICE.md) and [local experiments](docs/PILOTS.md) document their limits.
 
 ## Setup
 
+Install Python 3.11+ and the Lean toolchain using [elan](https://github.com/leanprover/elan). From the checkout, run
+
 ```bash
-# 1. Lean toolchain + Mathlib (once; Mathlib fetch takes a while)
-curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
-source ~/.bashrc
-cd lean && lake update && lake exe cache get && lake build && cd ..
-
-# 2. Python deps
-pip install -e .
-pip install textual pyperclip   # for the TUI + clipboard
-pip install pytest              # to run the test suite
-
-# 3. LLM access (any OpenAI-compatible endpoint)
-export OPENAI_API_KEY=...          # or
-export OPENAI_BASE_URL=http://localhost:11434/v1  # e.g. Ollama
-export PROVER_MODEL=gpt-4o
-
-# Free option: OpenCode Zen (https://opencode.ai/docs/zen) — key from
-# https://opencode.ai/auth, free model ids include big-pickle,
-# x-preview-f-free, mimo-v2.5-free, hy3-free, nemotron-3-ultra-free,
-# nemotron-3.5-lightning-free, deepseek-v4-flash-free, laguna-s-2.1-free.
-export OPENAI_BASE_URL=https://opencode.ai/zen/v1
-export OPENAI_API_KEY=<zen-key>
-export PROVER_MODEL=big-pickle
+python -m pip install -e '.[tui]'
+prover init
 ```
+
+`prover init` prints the Lake commands to fetch Mathlib's cache and build the pinned workspace. For a wheel installation it prepares a writable copy in your configuration directory. Use `PROVER_LEAN_DIR` to select a prepared Mathlib project. File operations such as `check_file` use the file's own Lake project. Lean and Lake can run code from the project. Only open trusted projects and candidates, or use a suitable isolated environment. `PROVER_SANDBOX=strict` requires working Linux Bubblewrap isolation for Lean subprocesses.
+
+```bash
+prover doctor --json
+prover providers
+prover tui
+prover ask --no-model --offline 'theorem add_zero_test (n : Nat) : n + 0 = n'
+```
+
+### Optional model
+
+Select the endpoint separately from the model name. Set the matching key in the environment for authenticated endpoints. Use model IDs served by that endpoint.
+
+| Provider flag | Endpoint | Key |
+|---|---|---|
+| `--provider anthropic` | Anthropic Messages or `ANTHROPIC_BASE_URL` | `ANTHROPIC_API_KEY` |
+| `--provider openai` | Chat Completions or compatible `OPENAI_BASE_URL` | `OPENAI_API_KEY` |
+| `--provider responses` | Responses using `OPENAI_BASE_URL` | `OPENAI_API_KEY` |
+| `--provider ollama` | `OLLAMA_BASE_URL`, default loopback port 11434 | `OLLAMA_API_KEY` |
+| `--provider lmstudio` | `LMSTUDIO_BASE_URL`, default loopback port 1234 | `LMSTUDIO_API_KEY` |
+| `--provider llama.cpp` | `LLAMA_BASE_URL` or `prover local configure` | `LLAMA_API_KEY` |
+| `--provider vllm` | `VLLM_BASE_URL`, default loopback port 8000 | `VLLM_API_KEY` |
+
+```bash
+prover providers --models ollama
+prover doctor --offline --provider ollama --model "$LOCAL_MODEL" --live
+prover ask --provider anthropic --model "$CLAUDE_MODEL" 'theorem test : True'
+prover code --provider openai --model "$MODEL_ID" --json 'Inspect Main.lean and explain any remaining goals'
+```
+
+Model listing and `doctor --live` contact the chosen endpoint. Live probes and model runs may incur charges. Start your own local server first. `--offline` restricts model traffic to loopback and disables online search and update checks. `--no-model` disables model requests. Neither flag controls arbitrary code in an untrusted project.
 
 ### Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | — | Any OpenAI-compatible provider. |
+| `PROVER_PROVIDER` | selected profile or inference | Named endpoint. Command-line selection wins. |
 | `PROVER_MODEL` | `gpt-4o` | Model name for `/status` + cost lookup. Wins over the stored active profile. |
 | `PROVER_MODEL_<TIER>` | `PROVER_MODEL` | Per-difficulty model override (`<TIER>` = `TRIVIAL`/`EASY`/`MEDIUM`/`HARD`). |
 | `PROVER_TEMP_<TIER>` | caller default | Per-difficulty sampling temperature (float). |
@@ -54,8 +97,8 @@ export PROVER_MODEL=big-pickle
 ## Usage
 
 ```bash
-# Prove a single theorem interactively (edits lean/src/Prover.lean)
-prover prove "theorem pythagoras (a b c : ℕ) : a ^ 2 + b ^ 2 = c ^ 2 ↔ a = 0" --max-steps 20
+# Prove a theorem in a scratch file
+prover prove "theorem add_left (n : ℕ) : 0 + n = n" --max-steps 20
 # Best-of-N search + beam/tree search over the repair loop
 prover prove "..." --n-attempts 3      # best-of-N (temperature ramp per attempt)
 prover search --problems benchmark/problems.json --beam 3 --limit 5   # beam search
@@ -126,7 +169,7 @@ prover leaderboard --show
 # served by that site — keep it updated via `prover leaderboard --run`)
 
 # Use lean-prover from any MCP client (Claude, opencode, Cursor, …)
-prover mcp    # JSON-RPC tools: prove_theorem, benchmark_score, problems
+prover mcp --no-model    # JSON-RPC over stdio, see prover capabilities --json
 # …or from ACP editors (Zed, Devin Desktop, CodeCompanion, …)
 prover acp    # Agent Client Protocol stdio server (session-based prove)
 
@@ -236,7 +279,7 @@ agent/              the agent (Python)
   session_stats.py  per-session token + cost aggregation
   compaction.py     failed-attempts summary (tau's memory model)
   lean.py           lake invocation + diagnostic parsing
-  llm.py            LLM provider (OpenAI-compatible) + cost tracking
+  llm.py            Model routing and cost tracking
   lsp.py            Lean language server client (goal-state feedback, run_tactic RPC)
   retrieval.py      local Mathlib lemma-signature keyword index + search
   loogle.py         online Loogle lemma search w/ local fallback (MCP path)
@@ -254,7 +297,7 @@ agent/              the agent (Python)
   coding_tools.py   file tools (read/edit/write/bash) for the coding path
   harness.py        stateful reusable agent harness (queue/steer)
   rpc.py            native JSONL RPC stdio loop
-  providers/        streaming providers (openai_compatible/anthropic/fake)
+  providers/        Streaming, tool call and model discovery adapters
   oauth/            device-code/PKCE auth flows for providers
   extensions/       isolated extension loader + runtime (UiBridge contract)
   rendering/        --output text/json/transcript renderers (tau rendering port)

@@ -79,6 +79,12 @@ def format(rec: dict) -> str | None:
             return "  Lean's automation alone does not prove it"
         mark = "✓" if rec.get("ok") else "✗"
         return f"  [hammer {rec['i']}/{rec['total']}] `{one_line(rec['tactic'])}` {mark}"
+    if ev == "resume_warning":
+        changed = rec.get("changed") or []
+        labels = [key for key in ("statement", "project", "toolchain") if key in changed]
+        subject = " and ".join(filter(None, [", ".join(labels[:-1]), *labels[-1:]]))
+        return (f"  Resume warning — the {subject or 'inputs'} changed since the last attempt. "
+                "Review the earlier diagnostics and tactics.")
     if ev == "resume":
         branch = f" at turn {rec['branch_at']}" if rec.get("branch_at") is not None else ""
         return (f"  resumed session {rec.get('session_id')} "

@@ -8,6 +8,7 @@ impossible — the statement is assembled by us, not the model.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import textwrap
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from . import events, lean, llm, lsp
 from .automation import Automation, Look
+from .bundled import lean_workspace
 from .compaction import compact_history
 from .context_window import (
     auto_compaction_threshold_for_context_window,
@@ -33,7 +35,7 @@ from .provider_retry import is_final_error
 from .session import Session, read_session
 from .session_manager import SessionManager, SessionRecord, history_from_records
 
-LEAN_DIR = Path(__file__).resolve().parent.parent / "lean"
+LEAN_DIR = lean_workspace()
 
 
 def _resolve_lean_dir() -> Path:
@@ -165,7 +167,7 @@ class Result:
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_tokens: int = 0
-    estimated_cost_usd: float = 0.0
+    estimated_cost_usd: float | None = 0.0
     # Proof trace (event records — see agent/events.py)
     trace: list[dict] = field(default_factory=list)
     # True when the run was aborted by should_stop (e.g. TUI Stop)
@@ -184,6 +186,39 @@ class Result:
     model: str = ""
     # Per-attempt results when run via prove_best_of (attempt 1 = index 0)
     attempts: list[Result] = field(default_factory=list)
+    provider: dict[str, str] | None = None
+    model_calls: int = 0
+    pricing_status: str = "not_used"
+    termination: str = ""
+
+
+def run_metadata(r: Result) -> dict:
+    """Public metadata for a run. Never serialize the provider config or client."""
+    calls = getattr(r, "model_calls", 0) or int(bool(r.total_tokens))
+    cost = r.estimated_cost_usd
+    status = getattr(r, "pricing_status", "not_used")
+    if status == "not_used" and calls:
+        status = "estimated" if cost is not None else "unknown_price"
+    info = {"model": getattr(r, "model", ""), "provider": getattr(r, "provider", None),
+            "model_calls": calls, "pricing_status": status, "cost_usd": cost}
+    if reason := getattr(r, "termination", ""):
+        info["termination"] = reason
+    if len(getattr(r, "attempts", ())) > 1:
+        info["attempt_usage"] = [run_metadata(attempt) for attempt in r.attempts]
+    return info
+
+
+def attempt_totals(results: list[Result], *, incomplete: bool = False) -> dict:
+    """Charge every finished attempt, including failed and stopped attempts."""
+    summary = llm.cost_summary([run_metadata(r) for r in results])
+    return {
+        "total_prompt_tokens": sum(r.total_prompt_tokens for r in results),
+        "total_completion_tokens": sum(r.total_completion_tokens for r in results),
+        "total_tokens": sum(r.total_tokens for r in results),
+        "estimated_cost_usd": None if incomplete else summary["total_cost_usd"],
+        "pricing_status": "partial" if incomplete else summary["pricing_status"],
+        "model_calls": summary["model_calls"],
+    }
 
 
 def _get_lean_file(problem_id: str | None = None, lean_dir: Path | None = None) -> Path:
@@ -351,7 +386,29 @@ def _without_scaffold(before: str, signature: str) -> str:
                    if " ".join(b.split()) not in lines and not names(b) & known)
 
 
-def _seed_resume(manager, resume_from, branch_at, branch_summary, emit):
+def _session_fingerprint(statement: str, lean_dir: Path) -> dict[str, str]:
+    """Pin the declaration and build inputs without logging paths or Lake file contents."""
+    def stamp(identity: str, *names: str) -> str:
+        value = hashlib.sha256(os.fsencode(identity))
+        for name in names:
+            path = lean_dir / name
+            try:
+                if path.is_file():
+                    with path.open("rb") as stream:
+                        content = hashlib.file_digest(stream, "sha256").digest()
+                    value.update(name.encode() + content)
+            except OSError:
+                continue  # Session metadata should never prevent proof search.
+        return value.hexdigest()
+
+    return {
+        "statement_sha256": hashlib.sha256(statement.strip().encode()).hexdigest(),
+        "project_sha256": stamp(os.path.realpath(lean_dir), "lakefile.lean", "lakefile.toml", "lake-manifest.json"),
+        "toolchain_sha256": stamp(os.getenv("ELAN_TOOLCHAIN", ""), "lean-toolchain"),
+    }
+
+
+def _seed_resume(manager, resume_from, branch_at, branch_summary, emit, fingerprint):
     """Seed the repair history from a recorded session (resume/branch).
 
     Returns (history, body). ``branch_at`` keeps only the first N user/assistant
@@ -372,6 +429,16 @@ def _seed_resume(manager, resume_from, branch_at, branch_summary, emit):
             # (tau: repoint the LeafEntry at an earlier entry).
             seed = seed[: max(0, branch_at) * 2]
         if seed:
+            start = next((r for r in records if r.get("event") == "start"), {})
+            changed = [key.removesuffix("_sha256") for key, current in fingerprint.items()
+                       if start.get(key) and start[key] != current]
+            # Legacy sessions have the statement itself but no version stamps.
+            old = start.get("statement")
+            if (isinstance(old, str) and old.strip() and "statement" not in changed
+                    and hashlib.sha256(old.strip().encode()).hexdigest() != fingerprint["statement_sha256"]):
+                changed.insert(0, "statement")
+            if changed:
+                emit("resume_warning", session_id=resume_from, changed=changed)
             history = seed[-12:]
             if branch_summary:
                 # Context for a continuation from an earlier point: what
@@ -602,7 +669,7 @@ def prove(
     total_prompt = 0
     total_completion = 0
     total_tokens = 0
-    cost = 0.0
+    charges: list[dict] = []
 
     # Per-difficulty routing: env overrides (PROVER_MODEL_<TIER> etc.) win,
     # otherwise fall back to the caller's model/temperature/step defaults.
@@ -614,7 +681,10 @@ def prove(
         model_name = cfg["model"]
         temperature = cfg.get("temperature", temperature)
         max_steps = cfg.get("max_steps", max_steps)
+    if os.getenv("PROVER_NO_MODEL") == "1":
+        max_steps = 0
     active_model = model_name or client.model()
+    provider = llm.provider_for_run(active_model).public_info() if llm_client is None and max_steps > 0 else None
 
     session = Session(problem_id=problem_id)
     session_open = session.open() if record_session else False
@@ -746,7 +816,7 @@ def prove(
 
     def finish(
         proved: bool, steps: int, proof: str, stopped: bool = False,
-        error: str = "", refutation: dict | None = None,
+        error: str = "", refutation: dict | None = None, termination: str = "",
     ) -> Result:
         _, best_attempt, open_goals = best if best and not proved else (None, "", "")
         secs = time.time() - t0
@@ -763,6 +833,8 @@ def prove(
                 retriever.corpus_append(lean_dir, statement, proof)
             except Exception:  # noqa: BLE001, S110 — corpus growth is best-effort
                 pass
+        summary = llm.cost_summary(charges)
+        cost = summary["total_cost_usd"]
         emit(
             "result",
             proved=proved,
@@ -772,10 +844,15 @@ def prove(
             completion_tokens=total_completion,
             total_tokens=total_tokens,
             cost_usd=cost,
+            pricing_status=summary["pricing_status"],
+            model_calls=summary["model_calls"],
+            model=active_model,
+            provider=provider,
             stopped=stopped,
             session_id=session.id if session_open else None,
             **({"proof": proof.removeprefix(HEADER).strip("\n")} if proved else {}),
             **({"error": error} if error else {}),
+            **({"termination": termination} if termination else {}),
             **({"refutation": refutation} if refutation else {}),
             **({"best_attempt": best_attempt[:6000], "open_goals": open_goals[:4000]} if best_attempt else {}),
         )
@@ -799,9 +876,13 @@ def prove(
             total_completion_tokens=total_completion,
             total_tokens=total_tokens,
             estimated_cost_usd=cost,
+            pricing_status=summary["pricing_status"],
+            model_calls=summary["model_calls"],
+            provider=provider,
             trace=trace,
             stopped=stopped,
             session_path=session_path,
+            termination=termination,
             lean_file=str(target_file),
             error=error,
             refutation=refutation,
@@ -810,8 +891,9 @@ def prove(
             model=active_model,
         )
 
+    fingerprint = _session_fingerprint(statement, lean_dir)
     emit("start", statement=statement, problem_id=problem_id,
-         max_steps=max_steps, model=active_model)
+         max_steps=max_steps, model=active_model, provider=provider, **fingerprint)
     if session_open:
         manager.upsert(SessionRecord(
             id=session.id, path=str(session.path), problem_id=problem_id,
@@ -825,7 +907,7 @@ def prove(
     body = None  # initial proof body; seeded on resume
     if resume_from and not full_file:
         history, body = _seed_resume(manager, resume_from, branch_at,
-                                     branch_summary, emit)
+                                     branch_summary, emit, fingerprint)
 
     # ---- Lean's own automation first. It is free, closes many goals, and finds
     # out at once when a statement is false or does not even compile.
@@ -870,16 +952,13 @@ def prove(
     if automation.ready():
         system_prompt = system_prompt.replace("\n- If diagnostics are shown", f"{SKETCH_RULE}\n- If diagnostics are shown", 1)
 
-    def spent(prompt: int, completion: int, total: int, usd: float | None = None) -> float:
-        """Add up what a request used; returns what it cost."""
-        nonlocal total_prompt, total_completion, total_tokens, cost
-        if usd is None:
-            usd = client.estimate_cost(prompt, completion, model_name=active_model)
+    def spent(prompt: int, completion: int, total: int, charge: dict) -> None:
+        """Record one model turn or the totals of a helper proof."""
+        nonlocal total_prompt, total_completion, total_tokens
         total_prompt += prompt
         total_completion += completion
         total_tokens += total
-        cost += usd
-        return usd
+        charges.append(charge)
 
     if max_steps < 1:
         return finish(False, 0, "")          # automation only
@@ -1012,8 +1091,12 @@ def prove(
                 emit("compaction", dropped=before - len(history))
             emit("llm_request", step=step)
             resp = client.chat(system_prompt, history, temperature=temperature, model_name=active_model)
+            if reason := getattr(resp, "termination", ""):
+                return finish(False, step - 1, "", stopped=reason == "cancelled", termination=reason)
+            charge = llm.response_cost(resp, active_model, client.estimate_cost)
+            spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, charge)
             if resp.content.startswith("[LLM error"):
-                emit("llm_error", step=step, error=resp.content)
+                emit("llm_error", step=step, error=resp.content, model=active_model, provider=provider, **charge)
                 diag.log_llm_error(
                     context=diag_context, phase=f"step-{step}", error=resp.content
                 )
@@ -1070,14 +1153,15 @@ def prove(
                 # it would put two user messages back-to-back in the history
                 # (strict backends reject that) and break compaction pairing.
                 history.append({"role": "assistant", "content": resp.content})
-            paid = spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, getattr(resp, "cost_usd", None))
             payload_body = "" if rejected_dup else (new_content if full_file else new_body)
             emit("llm_response", step=step,
                  accepted=bool(payload_body),
                  prompt_tokens=resp.prompt_tokens,
                  completion_tokens=resp.completion_tokens,
                  tokens=resp.total_tokens,
-                 cost_usd=paid,
+                 model=active_model,
+                 provider=provider,
+                 **charge,
                  body=payload_body)
             # Compaction beats truncation: fold old dead-end turns into a
             # summary so the model stops re-trying them (tau's memory model).
@@ -1247,10 +1331,7 @@ def _best_of_attempts(
         return replace(
             best,
             seconds=sum(r.seconds for r in results),
-            total_prompt_tokens=sum(r.total_prompt_tokens for r in results),
-            total_completion_tokens=sum(r.total_completion_tokens for r in results),
-            total_tokens=sum(r.total_tokens for r in results),
-            estimated_cost_usd=sum(r.estimated_cost_usd for r in results),
+            **attempt_totals(results),
             attempts=results,
         )
     best.attempts = results

@@ -21,14 +21,17 @@ client asks for it, and stops a call that the client cancels.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import events, mcp_files
+from . import events, mcp_files, operations
 from .leantool import LeanToolError
 from .loop import Result
 from .version import current_version
@@ -54,6 +57,13 @@ TOOLS = [
                 "statement": {"type": "string", "description": "Lean theorem statement"},
                 "max_steps": {"type": "integer", "default": 20, "minimum": 1},
                 "goal_feedback": {"type": "boolean", "default": True},
+                "use_model": {"type": "boolean", "default": True},
+                "hint": {"type": "string", "maxLength": 20000},
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 7200,
+                            "description": "Cooperative time limit checked between steps"},
+                "token_budget": {"type": "integer", "minimum": 1, "maximum": 10000000,
+                                 "description": "Stop after a model reply reaches this cumulative usage"},
+                "statement_sha256": {"type": "string", "description": "Reject any change to this reviewed statement."},
             },
             "required": ["statement"],
         },
@@ -114,16 +124,63 @@ TOOLS = [
         },
     },
     *mcp_files.TOOLS,
+    *operations.TOOLS,
 ]
+
+# A client can decide what to expose without guessing from tool names.
+_EFFECTS = {
+    "problems": [], "loogle_search": ["network"], "formalize": ["model", "lean"],
+    "benchmark_score": ["lean", "model", "session"], "prove_theorem": ["lean", "model", "session"],
+    "fill_gaps": ["lean", "optional_model", "optional_write"],
+    "build_project": ["build"], "compare_challenge": ["build"],
+    "workflow": ["nested"], "code_mode": ["nested"],
+}
+_OUTPUTS = {
+    "prove_theorem": {"proved": "boolean", "outcome": "string", "proof": "string", "steps": "integer"},
+    "benchmark_score": {"score": "integer", "total": "integer", "results": "array"},
+    "problems": {"problems": "array"}, "validate_proof": {"ok": "boolean"},
+    "loogle_search": {"hits": "array"}, "project_status": {"gaps": "array"},
+    "fill_gaps": {"gaps": "array", "written": "boolean"}, "try_proofs": {
+        "results": "array", "base_sha256": "string", "source": "string", "termination": "string", "attempts_used": "integer"},
+    "check_file": {"ok": "boolean"}, "disprove": {"verdict": "string"},
+    "find_lemmas": {"lemmas": "array"}, "proof_steps": {"proofs": "array"},
+    "shorten_proofs": {"changes": "array"}, "formalize": {"compiled": "boolean", "proved": "boolean"},
+    "refactor": {"ok": "boolean", "source": "string", "written": "boolean"},
+    "inspect_position": {"action": "string"}, "diagnostics": {"compiled": "boolean"},
+    "review_patch": {"ok": "boolean", "check": "object"}, "build_project": {"ok": "boolean"},
+    "compare_challenge": {"ok": "boolean"}, "code_mode": {"trace": "array"}, "workflow": {"trace": "array"},
+}
+for _spec in TOOLS:
+    _name = _spec["name"]
+    _spec["_meta"] = {"effects": _EFFECTS.get(_name, ["lean"]), "version": "1"}
+    _spec["outputSchema"] = {"type": "object", "properties": {
+        key: {"type": kind} for key, kind in _OUTPUTS[_name].items()}}
+    _spec["inputSchema"]["additionalProperties"] = False
+
+
+def proof_outcome(r: Result) -> str:
+    if getattr(r, "stopped", False):
+        return "cancelled"
+    if getattr(r, "error", ""):
+        return "error"
+    if r.proved:
+        return "verified"
+    return "refuted" if getattr(r, "refutation", None) else "unresolved"
+
 
 
 def _result_json(r: Result, statement: str) -> dict:
+    from .prover_loop import run_metadata
+
     return {
+        "outcome": proof_outcome(r),
+        **run_metadata(r),
+        "session": Path(r.session_path).stem if r.session_path else None,
+        "statement_sha256": operations.digest(statement),
         "proved": r.proved,
         "steps": r.steps,
         "seconds": round(r.seconds, 1),
         "tokens": r.total_tokens,
-        "cost_usd": round(r.estimated_cost_usd, 6),
         "proof": r.proof if r.proved else "",
         "statement": statement,
         **{key: value for key, value in (
@@ -143,7 +200,17 @@ def _validate_args(name: str, args: dict) -> str | None:
         schema = next(t for t in TOOLS if t["name"] == name)["inputSchema"]
     except (StopIteration, KeyError):
         return f"unknown tool: {name}"
+    if name == "try_proofs":
+        if "proofs" not in args and "search" not in args:
+            return "supply proofs or a search mode"
+        if "search" not in args and {"attempts", "seconds", "beam_width"} & args.keys():
+            return "attempts, seconds and beam_width require a search mode"
+        if "beam_width" in args and args.get("search") != "beam":
+            return "beam_width requires beam search"
     props = schema.get("properties", {})
+    for key in args:
+        if key not in props:
+            return f"unexpected argument {key!r} for {name}"
     for req in schema.get("required", []):
         if req not in args:
             return f"missing required argument {req!r}"
@@ -155,6 +222,10 @@ def _validate_args(name: str, args: dict) -> str | None:
         if typ in ("integer", "number"):
             if isinstance(value, bool) or not isinstance(value, (int, float, str)):
                 return f"argument {key!r} must be a number"
+            if isinstance(value, float) and not math.isfinite(value):
+                return f"argument {key!r} must be a number"
+            if typ == "integer" and isinstance(value, float) and not value.is_integer():
+                return f"argument {key!r} must be an integer"
             try:
                 num = int(value) if typ == "integer" else float(value)
             except (TypeError, ValueError, OverflowError):
@@ -167,15 +238,27 @@ def _validate_args(name: str, args: dict) -> str | None:
         elif typ == "string":
             if not isinstance(value, str):
                 return f"argument {key!r} must be a string"
+            if "maxLength" in spec and len(value) > spec["maxLength"]:
+                return f"argument {key!r} is too long"
             if "enum" in spec and value not in spec["enum"]:
                 return f"argument {key!r} must be one of {spec['enum']}"
         elif typ == "boolean" and not isinstance(value, bool):
             return f"argument {key!r} must be a boolean"
         elif typ == "array":
-            if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
-                return f"argument {key!r} must be a list of strings"
+            items = dict if spec["items"]["type"] == "object" else str
+            if not isinstance(value, list) or not all(isinstance(x, items) for x in value):
+                return f"argument {key!r} must be a list of {spec['items']['type']}s"
             if not spec["minItems"] <= len(value) <= spec["maxItems"]:
                 return f"argument {key!r} must have {spec['minItems']} to {spec['maxItems']} items"
+    from .validate import runs_code
+
+    # Reject known program-execution constructs before elaboration, including
+    # on nested calls. Lean projects themselves still need to be trusted.
+    for key in ("statement", "lean_code", "source", "proof", "query", "proofs"):
+        if key in args and (key != "query" or name == "find_lemmas"):
+            for text in (args[key] if key == "proofs" else [args[key]]):
+                if program := runs_code(text):
+                    return f"program construct {program!r} is not permitted in {key}"
     return None
 
 
@@ -184,7 +267,8 @@ def _benchmark_path(rel_or_abs: str) -> Path | None:
     ``benchmark/`` dir. Returns None (and thus a client-visible error) for
     absolute/``..`` paths that escape it, so an MCP client cannot read
     arbitrary JSON files on the host."""
-    root = Path(__file__).resolve().parent.parent
+    from .bundled import ROOT as root
+
     bench = (root / "benchmark").resolve()
     try:
         candidate = Path(rel_or_abs).expanduser()
@@ -198,7 +282,7 @@ def _benchmark_path(rel_or_abs: str) -> Path | None:
 
 
 def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda _: None,
-                 stop: Callable[[], bool] = lambda: False) -> tuple[dict, bool]:
+                 stop: Callable[[], bool] = lambda: False, *, proof_options: dict | None = None) -> tuple[dict, bool]:
     """Run a tool; return (payload, is_error)."""
     if handler := mcp_files.HANDLERS.get(name):
         try:
@@ -206,7 +290,13 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         except (LeanToolError, ValueError, OSError) as exc:
             return {"error": str(exc)}, True
 
+    tokens = 0
+    started = time.monotonic()
+
     def tell(record: dict) -> None:
+        nonlocal tokens
+        if record.get("event") == "llm_response":
+            tokens += record.get("tokens", 0)
         if line := events.format(record):
             progress(line.strip())
 
@@ -216,16 +306,32 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         statement = args.get("statement", "").strip()
         if not statement:
             return {"error": "statement is required"}, True
+        if args.get("statement_sha256", operations.digest(statement)) != operations.digest(statement):
+            return {"error": "reviewed statement has changed"}, True
+        def limit():
+            if "seconds" in args and time.monotonic() - started >= args["seconds"]:
+                return "time_budget"
+            if "token_budget" in args and tokens >= args["token_budget"]:
+                return "token_budget"
+            return None
+
+        options = dict(proof_options or {})
+        options.setdefault("problem_id", re.sub(r"\W+", "_", statement.split()[1])[:40]
+                           if len(statement.split()) > 1 else None)
         r = prove(
             statement,
-            max_steps=int(args.get("max_steps", 20)),
+            notes=args.get("hint", ""),
+            max_steps=int(args.get("max_steps", 20)) if args.get("use_model", True) else 0,
             verbose=False,
-            problem_id=re.sub(r"\W+", "_", statement.split()[1])[:40] if len(statement.split()) > 1 else None,
+            **options,
             goal_feedback=bool(args.get("goal_feedback", True)),
             on_event=tell,
-            should_stop=stop,
+            should_stop=lambda: stop() or limit() is not None,
         )
-        return _result_json(r, statement), False
+        payload = _result_json(r, statement)
+        if not r.proved and not r.error and not r.refutation and not stop() and (reason := limit()):
+            payload.update(outcome="unresolved", termination=reason)
+        return payload, False
 
     if name == "benchmark_score":
         problems_path = _benchmark_path(args.get("problems", "benchmark/problems.json"))
@@ -335,7 +441,7 @@ def _error(rid, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 
-def _acl_denies(name: str, args: dict) -> bool:
+def _acl_denies(name: str, args: dict, workspace: Path | None = None) -> bool:
     """True when the permission ACL denies the call (tool, serialized args).
 
     Uses the mode-aware :meth:`PermissionStore.check` so a user who configured
@@ -346,25 +452,50 @@ def _acl_denies(name: str, args: dict) -> bool:
     try:
         from .permissions import PermissionStore
 
-        return PermissionStore().check(name, args) == "deny"
+        return PermissionStore().check(name, args, workspace) == "deny"
     except Exception:  # noqa: BLE001 — never let the ACL take the server down
         return True
 
 
+def _read_denied(args: dict, root: Path) -> bool:
+    from .permissions import PermissionStore
+
+    store = PermissionStore()
+    return any(store.lookup("read", {"path": args[key]}, root) == "deny"
+               for key in ("path", "against") if key in args)
+
+
 def _call_tool(name, args, progress: Callable[[str], None] = lambda _: None,
-               stop: Callable[[], bool] = lambda: False) -> tuple[dict, bool]:
+               stop: Callable[[], bool] = lambda: False, *, workspace: Path | None = None,
+               proof_options: dict | None = None) -> tuple[dict, bool]:
     """Check one tools/call against the ACL and the schema, then run it."""
-    # Per-tool ACL (fx permission slice): a deny rule blocks the call before it
-    # runs; ask baseline defaults to deny for sensitive tools.
-    if _acl_denies(name, args):
-        return {"error": f"permission denied for tool {name!r}"}, True
-    # Enforce the tool's own schema bounds (required/types/minmax/enum) before
-    # dispatch, so unvalidated values never reach the engine.
-    err = _validate_args(name, args)
-    if err is not None:
+    if not isinstance(name, str) or not isinstance(args, dict):
+        return {"error": "expected name and arguments object"}, True
+    if err := _validate_args(name, args):
         return {"error": err}, True
     try:
-        return _handle_tool(name, args, progress, stop)
+        root = (workspace or Path.cwd()).resolve(strict=True)
+        if stop():
+            return {"error": "cancelled", "outcome": "cancelled"}, True
+        args = dict(args)
+        for key in ("path", "against", "other"):
+            if key not in args:
+                continue
+            target = (root / args[key]).resolve()
+            if not target.is_relative_to(root):
+                return {"error": f"{key} outside workspace"}, True
+            args[key] = str(target)
+        if name in ("prove_theorem", "benchmark_score", "validate_proof") and os.getenv("PROVER_SKIP_AXIOM_AUDIT") == "1":
+            return {"error": "agent verification requires axiom auditing"}, True
+        if _read_denied(args, root):
+            return {"error": "permission denied for reading this file"}, True
+        if _acl_denies(name, args, root):
+            return {"error": f"permission denied for tool {name!r}"}, True
+        if os.getenv("PROVER_NO_MODEL") == "1" and args.get("use_model"):
+            return {"error": "server started with --no-model"}, True
+        if any(t["name"] == name for t in operations.TOOLS):
+            return operations.handle(name, args, progress, stop, root), False
+        return _handle_tool(name, args, progress, stop, proof_options=proof_options)
     except Exception as e:  # noqa: BLE001 — report tool crashes as MCP results
         return {"error": str(e)}, True
 
@@ -398,7 +529,8 @@ def _handle_message(msg, stop: Callable[[], bool] = lambda: False) -> dict | Non
 
     if method == "initialize":
         return _reply(rid, {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": (params.get("protocolVersion") if params.get("protocolVersion") in
+                                ("2025-06-18", "2025-11-25") else PROTOCOL_VERSION),
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": SERVER_INFO,
         })
@@ -416,6 +548,7 @@ def _handle_message(msg, stop: Callable[[], bool] = lambda: False) -> dict | Non
         payload, is_error = _call_tool(name, dict(args), _progress_to(params), stop)
         return _reply(rid, {
             "content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}],
+            "structuredContent": payload,
             "isError": is_error,
         })
     if not isinstance(method, str):

@@ -209,10 +209,14 @@ def _resolve_workspace_path(raw_path: str | Path, cwd: Path | None) -> tuple[Pat
     candidate = normalize_path(raw_path, root)
     try:
         resolved = candidate.resolve()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return None, f"invalid path: {exc}"
     if not resolved.is_relative_to(root):
         return None, f"path escapes workspace root: {raw_path}"
+    parts = resolved.relative_to(root).parts
+    if ({".git", ".ssh", ".aws", ".prover", ".gnupg"} & set(parts)
+            or resolved.name == ".env" or resolved.name.startswith(".env.")):
+        return None, f"private configuration path: {raw_path}"
     return resolved, None
 
 
@@ -391,6 +395,8 @@ def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportStat
             return {"content": f"wrote {format_size(len(content.encode('utf-8')))} to {path}"}
 
     async def bash_execute(args: dict) -> dict:
+        from .lean import child_env, sandbox_cmd, strict_sandbox
+
         command = args.get("command")
         if not isinstance(command, str) or not command.strip():
             return {"is_error": True, "content": "bash requires a command"}
@@ -404,16 +410,24 @@ def create_coding_tools(cwd: Path | None = None, image_support: ImageSupportStat
         # Our own pipe, not asyncio's PIPE: with that, waiting for the shell also
         # waits for every background child that still holds the pipe.
         output = _CommandOutput()
+        target = cwd or Path.cwd()
+        try:
+            argv = ["/bin/sh", "-c", command]
+            if strict_sandbox():
+                argv = sandbox_cmd(argv, target)
+        except OSError as exc:
+            return {"is_error": True, "content": f"spawn failed: {exc}"}
         read_fd, write_fd = os.pipe()
         try:
             pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
                 lambda: output, os.fdopen(read_fd, "rb", buffering=0))
-            proc = await asyncio.create_subprocess_shell(
-                command,
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=write_fd,
                 stderr=asyncio.subprocess.STDOUT,
-                cwd=str(cwd or Path.cwd()),
+                cwd=str(target),
+                env=child_env(),
                 start_new_session=True,
             )
         except (OSError, ValueError) as exc:

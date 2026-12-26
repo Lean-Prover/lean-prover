@@ -17,6 +17,7 @@ export to.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -264,42 +265,151 @@ def add_chat_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--session-id", default=None, metavar="NAME", help="go on with this chat, or give a new one a name")
 
 
+def add_code_options(parser: argparse.ArgumentParser) -> None:
+    add_chat_options(parser)
+    parser.add_argument("prompt", nargs="?", help="one coding task, - for stdin, or omit to chat")
+    parser.add_argument("--json", action="store_true", help="print a single result object without interactive prompts")
+    parser.add_argument("--max-turns", type=int, default=12, metavar="N", help="limit assistant turns per task (default 12)")
+
+
+async def _open_chat(args, *, ask):
+    from . import chats
+    from .coding_session import CodingSession, CodingSessionConfig
+    from .models import resolved_model_name
+    from .permissions import acl_before_tool_call
+
+    cwd = Path(args.cwd or Path.cwd()).expanduser().resolve()
+    if not cwd.is_dir():
+        raise ValueError(f"project directory not found: {cwd}")
+    name = args.session_id or (chats.last(cwd) if args.go_on else None)
+    if args.go_on and not name:
+        print("no earlier chat in this folder: this is a new one", file=sys.stderr)
+    chat = chats.Chat(name, cwd)
+    if chat.path.exists():
+        with chat.path.open(encoding="utf-8") as stream:
+            header = json.loads(stream.readline())
+        if not isinstance(header, dict) or header.get("cwd") != str(cwd):
+            raise ValueError(f"chat {chat.name} belongs to a different project")
+    config = CodingSessionConfig(
+        model=args.model or resolved_model_name(), provider_name=args.provider or "",
+        cwd=cwd, session_id=chat.name, messages=chat.messages,
+        max_turns=getattr(args, "max_turns", None),
+        before_tool_call=acl_before_tool_call(cwd=cwd, ask=ask),
+    )
+    session = await CodingSession.load(config)
+    if not config.project_trusted:
+        print("note: this project is not trusted; its AGENTS.md, .prover.md, skills and "
+              "settings are not used", file=sys.stderr)
+    return session, chat
+
+
+async def _run_code(session, text, keep, result, report=None) -> None:
+    """Record the final answer and actual tool outcomes separately."""
+    from contextlib import aclosing
+
+    answer = None
+    async with aclosing(session.prompt(text)) as events:
+        async for event in events:
+            if report:
+                report(event)
+            if event.type == "message_end":
+                message = event.message
+                keep(*(session.messages if message.role == "compactionSummary" else (message,)))
+                if message.role == "assistant":
+                    answer = message
+            elif event.type == "tool_execution_start":
+                tool = {"name": event.tool_name}
+                if isinstance(event.args, dict) and isinstance(event.args.get("path"), str):
+                    tool["path"] = event.args["path"]
+                result["tools"].append(tool)
+            elif event.type == "tool_execution_end":
+                tool = result["tools"][-1]
+                content = " ".join(getattr(block, "text", "") for block in event.result.content)
+                if event.is_error:
+                    tool["error"] = _short(content, 500)
+                elif event.tool_name in ("edit", "write"):
+                    tool["written"] = True
+                elif event.tool_name in ("check_file", "fill_gaps", "review_patch"):
+                    try:
+                        evidence = json.loads(content)
+                    except (ValueError, RecursionError):
+                        continue  # oversized tool output can be truncated
+                    key = "written" if event.tool_name == "fill_gaps" else "ok"
+                    if isinstance(evidence, dict) and isinstance(evidence.get(key), bool):
+                        tool[key] = evidence[key]
+    if answer is None:
+        result["error"] = "model returned no answer"
+        return
+    result["answer"] = _printable(answer.text)
+    if answer.error_message or answer.stop_reason in ("error", "aborted"):
+        result["error"] = _printable(answer.error_message or answer.stop_reason)
+    elif answer.stop_reason == "length":
+        result["error"] = "reply reached the output limit, increase PROVER_MAX_TOKENS"
+    elif not result["answer"].strip():
+        result["error"] = "model returned an empty answer"
+
+
+def cmd_code(args: argparse.Namespace) -> int:
+    """One coding task, or the usual interactive chat when given no task."""
+    import asyncio
+
+    from .models import resolved_model_name
+
+    if args.prompt is None and not args.json and args.max_turns > 0:
+        return cmd_chat(args)
+    result = {"session_id": None, "model": args.model or resolved_model_name(),
+              "answer": "", "tools": [], "error": None}
+
+    def report(event):
+        if event.type == "tool_execution_start":
+            print(f"[tool] {_short(event.tool_name)}", file=sys.stderr)
+        elif event.type == "tool_execution_end" and event.is_error:
+            reason = " ".join(getattr(part, "text", "") for part in event.result.content)
+            print(f"[tool error] {_short(reason)}", file=sys.stderr)
+
+    async def run() -> int:
+        if args.max_turns < 1:
+            raise ValueError("--max-turns must be at least 1")
+        text = sys.stdin.read() if args.prompt == "-" else args.prompt
+        if not text or not text.strip():
+            raise ValueError("give a coding task or use - to read it from stdin")
+        interactive = not args.json and args.prompt != "-" and sys.stdin.isatty()
+        session, chat = await _open_chat(args, ask=_asker() if interactive else None)
+        result["session_id"] = chat.name
+        await _run_code(session, text, _keeper(chat), result, None if args.json else report)
+        return 1 if result["error"] else 0
+
+    try:
+        rc = asyncio.run(run())
+    except (OSError, ValueError, RuntimeError) as exc:
+        rc, result["error"] = 2, _printable(exc)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        rc, result["error"] = 130, "cancelled"
+    if args.json:
+        print(json.dumps(result))
+    else:
+        if result["answer"]:
+            print(result["answer"])
+        if result["error"]:
+            print(f"prover code: {result['error']}", file=sys.stderr)
+    return rc
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
     """A conversation in the terminal, with the tools for files, commands and Lean."""
     import asyncio
     import signal
     from contextlib import suppress
 
-    from . import chats
-    from .coding_session import CodingSession, CodingSessionConfig
-    from .models import resolved_model_name
-    from .permissions import acl_before_tool_call
-
     with suppress(ImportError):
         import readline  # noqa: F401 — arrow keys and history in input()
 
     async def run() -> int:
-        cwd = Path(args.cwd or Path.cwd()).absolute()
-        name = args.session_id or (chats.last(cwd) if args.go_on else None)
-        if args.go_on and not name:
-            print("no earlier chat in this folder: this is a new one", file=sys.stderr)
         try:
-            chat = chats.Chat(name, cwd)
-            config = CodingSessionConfig(
-                model=args.model or resolved_model_name(),
-                provider_name=args.provider or "",
-                cwd=cwd,
-                session_id=chat.name,
-                before_tool_call=acl_before_tool_call(cwd=cwd, ask=_asker() if sys.stdin.isatty() else None),
-                messages=chat.messages,
-            )
-            session = await CodingSession.load(config)
-        except ValueError as exc:  # unknown --provider, a chat that cannot be opened
+            session, chat = await _open_chat(args, ask=_asker() if sys.stdin.isatty() else None)
+        except (OSError, ValueError) as exc:  # unknown --provider, a chat that cannot be opened
             print(exc, file=sys.stderr)
             return 2
-        if not config.project_trusted:
-            print("note: this project is not trusted; its AGENTS.md, .prover.md, skills and "
-                  "settings are not used", file=sys.stderr)
         print(f"chat {chat.name} · model {session.model_choice.model}")
         if chat.messages:
             print(_where_it_stands(chat.messages))
@@ -337,6 +447,10 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("chat", help="open a coding session REPL")
     add_chat_options(c)
     c.set_defaults(func=cmd_chat)
+
+    code = sub.add_parser("code", help="run a coding task or chat interactively")
+    add_code_options(code)
+    code.set_defaults(func=cmd_code)
 
     v = sub.add_parser("version", help="print the current version")
     v.set_defaults(func=cmd_version)

@@ -25,6 +25,7 @@ class Row:
     code: str
     goals: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    premises: list[dict] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -93,6 +94,25 @@ def _proof(text: str, found: dict, messages: list[dict]) -> Proof:
         end, goals = cuts[i + 1] if i + 1 < len(cuts) else (last + 1, found["left"])
         rows.append(Row(begin + 1, "\n".join(lines[begin:end]).rstrip(), goals,
                         [m["text"] for m in messages if m["severity"] == "error" and begin < m["line"] <= end]))
+    # A one-line proof still has an initial goal and a tactic. Lean supplies
+    # its exact UTF-8 range, even when the name or target contains Unicode.
+    if len(rows) == 1 and found["steps"] and not rows[0].errors:
+        step = found["steps"][0]
+        data = rows[0].code.encode()
+        cut = step["start"] - starts[first]
+        header = data[:cut].decode().rstrip()
+        if header.endswith(" by") and cut < len(data):
+            rows[0].code = data[cut:].decode()
+            rows.insert(0, Row(first + 1, header, step["goals"]))
+    # A row may span a tactic block or contain several tactics. Preserve
+    # source order and deduplicate shared proof constants on the same row.
+    by_line = {row.line: row for row in rows}
+    for step in found["steps"]:
+        row = by_line.get(line_of(step["start"]) + 1)
+        if row is not None:
+            for premise in step.get("premises", []):
+                if premise not in row.premises:
+                    row.premises.append(premise)
     return Proof(found["decl"].removeprefix("_"),        # Lean calls a statement without a name `_example`
                  first + 1, rows,
                  any(has_sorry_warning(m["text"]) for m in messages if first < m["line"] <= last + 1))

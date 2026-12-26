@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
 import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 
-from openai import OpenAI, Timeout
+from openai import OpenAI
 
 from . import models, settings
 from .provider_config import (
     NO_KEY,
     OPENAI_URL,
+    OpenAICompatibleConfig,
     ProviderConfig,
+    check_endpoint,
+    endpoint_origin,
     host_is_under,
+    redact_error,
     vendor_env_key,
 )
 
 # Clients are cached per (base_url, api_key): model profiles may point at
 # different endpoints, so a single global singleton is no longer enough.
-_clients: dict[tuple[str | None, str], OpenAI] = {}
+_clients: dict[tuple, OpenAI] = {}
 _clients_lock = threading.Lock()
 _MAX_CLIENTS = 8
 
@@ -35,31 +42,36 @@ except ValueError:
     HARD_TIMEOUT = 600.0
 
 
-def _base_url(profile: models.ModelProfile | None) -> str | None:
-    """The profile's endpoint, else the env one; None means OpenAI itself."""
-    return (profile.base_url if profile else "") or os.environ.get("OPENAI_BASE_URL") or None
+def _base_url(config: ProviderConfig | None) -> str | None:
+    return (config.base_url if config else "") or os.environ.get("OPENAI_BASE_URL") or None
 
 
-def _key_for(name: str, profile: models.ModelProfile | None, base_url: str | None) -> str:
-    """From the profile or the environment. Without one, a stored sign-in for this
-    model family (claude* → anthropic, gpt*/codex* → openai-codex, *copilot* →
-    exchanged copilot key) if the endpoint is its own."""
-    key = profile.api_key if profile else vendor_env_key("openai", base_url)
-    if key and key != NO_KEY:
+def _key_for(name: str, config: ProviderConfig | None, base_url: str | None) -> str:
+    """Only a matching provider key or host-scoped OAuth token may be sent."""
+    check_endpoint(base_url or OPENAI_URL)
+    key = config.effective_api_key if config else vendor_env_key("openai", base_url)
+    if key:
         return key
+    if config and (config.local or any(k.lower() == "authorization" for k in config.headers)):
+        return NO_KEY
     from .oauth.access import api_key_for_model
 
     return api_key_for_model(name, base_url or OPENAI_URL) or NO_KEY
 
 
 def client(model_name: str | None = None) -> OpenAI:
-    """Client for the resolved model profile, or the env endpoint when the
-    model has no profile (or the profile specifies no base_url)."""
+    """Return an OpenAI client scoped to this endpoint and credentials."""
+    from .providers.openai_compatible import create_client
+
     name = model_name or models.resolved_model_name()
-    profile = models.profile_for(name)
-    base_url = _base_url(profile)
-    api_key = _key_for(name, profile, base_url)
-    key = (base_url, api_key)
+    config = models.provider_for_model(name)
+    if config and config.kind == "anthropic":
+        raise ValueError("Anthropic Messages requires the Anthropic provider")
+    base_url = _base_url(config)
+    api_key = _key_for(name, config, base_url)
+    headers = config.headers if config else {}
+    keyless = bool(config and config.local and api_key == NO_KEY)
+    key = (base_url, api_key, keyless, tuple(sorted(headers.items())))
     with _clients_lock:
         cached = _clients.get(key)
         if cached is not None:
@@ -74,12 +86,7 @@ def client(model_name: str | None = None) -> OpenAI:
         # fast (connect/write/pool); read must be huge because the server can
         # sit silent for minutes on prefill before the first byte. The wall-
         # clock cap is enforced by HARD_TIMEOUT via the worker thread join.
-        created = OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=Timeout(connect=15.0, read=900.0, write=15.0, pool=15.0),
-            max_retries=0,
-        )
+        created = create_client(base_url, api_key, headers, retries=0, keyless=keyless)
         _clients[key] = created
         return created
 
@@ -88,20 +95,35 @@ def model() -> str:
     return models.resolved_model_name()
 
 
+def provider_for_run(model_name: str) -> ProviderConfig:
+    """The selected route, including the legacy environment-only endpoint."""
+    return models.provider_for_model(model_name) or ProviderConfig(
+        name="openai", base_url=_base_url(None) or OPENAI_URL)
+
+
 def missing_key(model_name: str | None = None) -> str:
     """What to do when OpenAI or Anthropic would be asked without a key; "" when all is set up."""
     name = model_name or model()
-    config = _anthropic(name)
-    if config is not None:
+    config = models.provider_for_model(name)
+    if config and config.kind == "anthropic":
         from .providers import make_provider
 
         provider = make_provider(config)
+        try:
+            check_endpoint(provider.base_url)
+        except ValueError as exc:
+            return str(exc)
         if not host_is_under(provider.base_url, "anthropic.com") or provider.has_key(name):
             return ""
         return f"no API key for {name}: set ANTHROPIC_API_KEY, or choose another model with PROVER_MODEL"
-    profile = models.profile_for(name)
-    base_url = _base_url(profile)
-    if (base_url and not host_is_under(base_url, "openai.com")) or _key_for(name, profile, base_url) != NO_KEY:
+    base_url = _base_url(config)
+    try:
+        check_endpoint(base_url or OPENAI_URL)
+    except ValueError as exc:
+        return str(exc)
+    if (base_url and not host_is_under(base_url, "openai.com")) or _key_for(name, config, base_url) != NO_KEY:
+        return ""
+    if config and any(key.lower() == "authorization" for key in config.headers):
         return ""
     return (f"no API key for {name}: set OPENAI_API_KEY, or OPENAI_BASE_URL and PROVER_MODEL "
             "to use another endpoint")
@@ -126,6 +148,8 @@ def embed(texts: list[str], model_name: str | None = None) -> list[list[float]] 
     ``PROVER_EMBED_MODEL`` (an embeddings model, e.g. ``text-embedding-3``)
     and falls back to the active chat model.
     """
+    if _budget_scope.get() is not None:
+        return None  # Budgeted projects use keyword retrieval, with no unmetered embedding calls.
     emb_model = model_name or os.environ.get("PROVER_EMBED_MODEL") or model()
     if _anthropic(emb_model):
         return None
@@ -143,19 +167,21 @@ def embed(texts: list[str], model_name: str | None = None) -> list[list[float]] 
     return vectors or None
 
 
-def available_models(timeout: float = 15.0) -> list[str]:
-    """Model names the configured endpoint actually serves (subject to its
-    own request/timeout behavior). Empty when no endpoint is configured, the
-    endpoint is unreachable, or the models route itself times out."""
-    profile = models.active_profile()
-    has_endpoint = bool((profile and profile.base_url) or os.environ.get("OPENAI_BASE_URL"))
-    if not has_endpoint:
-        return []
+def available_models(timeout: float = 15.0, model_name: str | None = None) -> list[str]:
+    """Best-effort discovery on the selected provider and protocol."""
+    from .providers import make_provider
+
+    config = models.provider_for_model(model_name or model())
     try:
-        raw = client().models.list(timeout=timeout)
-    except Exception:  # noqa: BLE001 — best-effort
+        if config and config.kind == "anthropic":
+            return make_provider(config).list_models(timeout)
+        if missing_key(model_name):
+            return []
+        sdk = client(model_name) if model_name else client()
+        raw = sdk.models.list(timeout=timeout)
+        return [m.id for m in raw.data if isinstance(getattr(m, "id", None), str)]
+    except Exception:  # noqa: BLE001 — discovery is optional even on working endpoints
         return []
-    return [m.id for m in getattr(raw, "data", [])]
 
 
 def validate_model(model_name: str | None = None) -> str | None:
@@ -166,15 +192,13 @@ def validate_model(model_name: str | None = None) -> str | None:
     /models route is fast even when completions are stalled).
     """
     name = model_name or model()
-    base = _base_url(models.profile_for(name))
+    base = _base_url(models.provider_for_model(name))
     if not base or _anthropic(name):
         return None
-    served = available_models()
-    if not served:
-        return f"endpoint {base} does not list any models (completions may still be stalling)"
-    if name in served:
+    served = available_models(model_name=model_name)
+    if not served or name in served:
         return None
-    return (f"model '{name}' is not served by {base}; available models: "
+    return (f"model '{name}' is not listed by {endpoint_origin(base)}; available models: "
             + (", ".join(sorted(served)) or "none"))
 
 
@@ -237,38 +261,143 @@ class LLMResponse:
     completion_tokens: int = 0
     total_tokens: int = 0
     cost_usd: float | None = None      # None: price it by its token counts
+    usage_known: bool = True
+    termination: str = ""
+
+
+_budget_scope: ContextVar[tuple | None] = ContextVar("project_model_budget", default=None)
+
+
+class ModelBudget:
+    """Per-project generation limits. Only model turns serialize when usage controls admission."""
+
+    def __init__(self, max_model_calls: int | None, token_budget: int | None, cost_budget_usd: float | None):
+        self.limits = {"max_model_calls": max_model_calls, "token_budget": token_budget,
+                       "cost_budget_usd": cost_budget_usd}
+        if any(x is not None and (x < 0 or isinstance(x, float) and not math.isfinite(x)) for x in self.limits.values()):
+            raise ValueError("model budgets must be finite and nonnegative")
+        self._lock = threading.Lock()
+        self._serial = threading.Lock() if token_budget is not None or cost_budget_usd is not None else nullcontext()
+        self._calls = self._tokens = self._pending = 0
+        self._cost = 0.0
+        self._usage_complete = self._price_known = True
+        self._rows: dict[str, list[dict]] = {}
+        self._denied: dict[str, str] = {}
+
+    @contextmanager
+    def task(self, key, cancelled):
+        token = _budget_scope.set((self, key, cancelled))
+        try:
+            yield
+        finally:
+            _budget_scope.reset(token)
+
+    def _limit(self) -> str:
+        if (cap := self.limits["max_model_calls"]) is not None and self._calls >= cap:
+            return "model_call_budget"
+        if (cap := self.limits["token_budget"]) is not None:
+            if not self._usage_complete:
+                return "unknown_usage"
+            if self._tokens >= cap:
+                return "token_budget"
+        if (cap := self.limits["cost_budget_usd"]) is not None:
+            if not self._price_known:
+                return "unknown_price" if self._usage_complete else "unknown_usage"
+            if self._cost >= cap or math.isclose(self._cost, cap, rel_tol=1e-12):
+                return "cost_budget"
+        return ""
+
+    def generate(self, key, cancelled, name, invoke) -> LLMResponse:
+        with self._serial:
+            if cancelled():
+                return LLMResponse("[LLM error: cancelled]", termination="cancelled")
+            with self._lock:
+                reason = self._limit()
+                if not reason and self.limits["cost_budget_usd"] is not None and _prices(name) is None:
+                    reason = "unknown_price"
+                rows = self._rows.setdefault(key, [])
+                if reason:
+                    self._denied.setdefault(key, reason)
+                    return LLMResponse(f"[LLM error: {reason}]", termination=reason)
+                # Reserve before dispatch. Keep a timed-out or failed attempt in the ledger.
+                row = {"model_calls": 1, "tokens": 0, "cost_usd": None,
+                       "pricing_status": "unknown_usage", "token_usage_complete": False}
+                rows.append(row)
+                self._calls += 1
+                self._pending += 1
+            charge = {}
+            try:
+                reply = invoke()
+                counted = reply.prompt_tokens + reply.completion_tokens
+                charge = {**response_cost(reply, name), "tokens": max(reply.total_tokens, counted),
+                          "token_usage_complete": getattr(reply, "usage_known", True) and counted > 0}
+                return reply
+            finally:
+                with self._lock:
+                    row.update(charge)
+                    self._pending -= 1
+                    self._tokens += row["tokens"]
+                    self._cost += row["cost_usd"] or 0
+                    self._price_known &= row["cost_usd"] is not None
+                    self._usage_complete &= row["token_usage_complete"]
+
+    def snapshot(self) -> tuple[dict, dict]:
+        """Include admitted calls even if the tool failed or never returned a result."""
+        with self._lock:
+            usage = {}
+            for key, rows in self._rows.items():
+                summary = cost_summary(rows)
+                usage[key] = {"tokens": sum(r["tokens"] for r in rows),
+                              "token_usage_complete": all(r["token_usage_complete"] for r in rows),
+                              "cost_usd": summary.pop("total_cost_usd"), **summary}
+                if key in self._denied:
+                    usage[key]["termination"] = self._denied[key]
+            return ({**self.limits, "in_flight": self._pending, "exhausted": self._limit() or None,
+                     "token_usage_complete": self._usage_complete and not self._pending,
+                     "termination": next(iter(self._denied.values()), None)}, usage)
+
+
+def _openai_reply(content: str, usage, *, responses: bool = False) -> LLMResponse:
+    """Incomplete usage cannot be billed from the total alone."""
+    prompt = getattr(usage, "input_tokens" if responses else "prompt_tokens", None)
+    completion = getattr(usage, "output_tokens" if responses else "completion_tokens", None)
+    total = getattr(usage, "total_tokens", None)
+
+    def valid(count):
+        return type(count) is int and count >= 0
+
+    known = valid(prompt) and valid(completion)
+    prompt = prompt if valid(prompt) else 0
+    completion = completion if valid(completion) else 0
+    return LLMResponse(content, prompt, completion, total if valid(total) and total else prompt + completion,
+                       usage_known=known and prompt + completion > 0)
 
 
 def _call(system: str, messages: list[dict], temperature: float, model_name: str | None = None) -> LLMResponse:
-    from .thinking import reasoning_effort_for_level, thinking_level_from_env
+    from .providers.openai_compatible import chat_kwargs
 
     name = model_name or model()
-    config = _anthropic(name)
-    if config is not None:
+    config = models.provider_for_model(name)
+    if config and config.kind == "anthropic":
         return _ask_claude(config, name, system, messages)
-    kwargs: dict = {
-        "model": name,
-        "messages": [{"role": "system", "content": system}, *messages],
-        "temperature": temperature,
-        # Cap output: proofs are ~200-800 tokens; a generous ceiling keeps the
-        # worst case (no EOS emitted) from burning hours on slow endpoints.
-        "max_tokens": settings.max_output_tokens(),
-    }
-    level = thinking_level_from_env()
-    base_url = _base_url(models.profile_for(name))
-    if level == "off" and base_url and not host_is_under(base_url, "openai.com"):
-        # Thinking off (the prover default, agent/thinking.py): vLLM/HF
-        # endpoints serving Qwen3+ put output in a `reasoning` field and
-        # burn minutes when thinking is on without the chat-template
-        # switch. Proofs are repaired by the compile loop, so fast
-        # non-thinking mode wins. OpenAI itself rejects the extra field.
-        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-    elif level != "off":
-        # Explicit thinking level (PROVER_THINKING): surface it as an
-        # OpenAI-compatible reasoning effort (tau thinking.py → provider).
-        kwargs["reasoning_effort"] = reasoning_effort_for_level(level)
+    if config and config.kind == "openai_responses":
+        from .providers.responses import response_kwargs
+
+        response = client(name).responses.create(**response_kwargs(name, system, messages, []))
+        if response.status != "completed" or not response.output_text.strip():
+            raise RuntimeError(f"Responses API returned no complete answer ({response.status})")
+        return _openai_reply(response.output_text, getattr(response, "usage", None), responses=True)
+    base_url = _base_url(config)
+    compat = config.compat if config else OpenAICompatibleConfig(reasoning_effort=True)
+    # Preserve the explicit legacy template switch on the environment endpoint.
+    if (config is None and os.getenv("PROVER_DISABLE_THINKING") == "1"
+            and base_url and not host_is_under(base_url, "openai.com")):
+        compat = OpenAICompatibleConfig(thinking_format="qwen")
+    kwargs = chat_kwargs(name, [{"role": "system", "content": system}, *messages], [],
+                         stream=False, compat=compat, provider_name=config.name if config else "openai",
+                         base_url=base_url, temperature=temperature)
     resp = client(model_name).chat.completions.create(**kwargs)
-    usage = resp.usage
+    usage = getattr(resp, "usage", None)
     choices = getattr(resp, "choices", None) or []
     if not choices:
         raise RuntimeError("LLM returned empty choices")
@@ -276,12 +405,9 @@ def _call(system: str, messages: list[dict], temperature: float, model_name: str
     content = msg_obj.content or ""
     if not content:
         content = getattr(msg_obj, "reasoning", None) or getattr(msg_obj, "reasoning_content", None) or ""
-    return LLMResponse(
-        content=content,
-        prompt_tokens=usage.prompt_tokens if usage else 0,
-        completion_tokens=usage.completion_tokens if usage else 0,
-        total_tokens=usage.total_tokens if usage else 0,
-    )
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("the model sent an empty reply")
+    return _openai_reply(content, usage)
 
 
 def _ask_claude(config: ProviderConfig, name: str, system: str, messages: list[dict]) -> LLMResponse:
@@ -293,8 +419,9 @@ def _ask_claude(config: ProviderConfig, name: str, system: str, messages: list[d
     reply = provider.complete(name, system, messages)
     used = reply.usage
     prompt = used.input + used.cache_read + used.cache_write
-    return LLMResponse(reply.text, prompt, used.output, prompt + used.output,
-                       estimate_cost(prompt, used.output, name, cached=used.cache_read, stored=used.cache_write))
+    known = getattr(provider, "usage_known", True) and prompt + used.output > 0
+    cost = estimate_cost(prompt, used.output, name, cached=used.cache_read, stored=used.cache_write) if known else None
+    return LLMResponse(reply.text, prompt, used.output, prompt + used.output, cost, usage_known=known)
 
 
 class _CallResult:
@@ -309,26 +436,40 @@ def chat(
     temperature: float = 0.2,
     retries: int = 4,
     model_name: str | None = None,
+    timeout: float | None = None,
 ) -> LLMResponse:
     """One LLM turn with a hard wall-clock cap and transient backoff (tau_ai/retry.py)."""
+    name = model_name or model()
+    if scope := _budget_scope.get():
+        budget, key, cancelled = scope
+        # One admitted attempt maps to at most one provider generation, even for transient failures.
+        return budget.generate(key, cancelled, name, lambda: _chat(system, messages, temperature, 0, name, timeout))
+    return _chat(system, messages, temperature, retries, name, timeout)
+
+
+def _chat(system, messages, temperature, retries, model_name, timeout) -> LLMResponse:
     from .provider_retry import is_transient_error, retry_delay_seconds
 
     if problem := missing_key(model_name):
         return LLMResponse(content=f"[LLM error: {problem}]")
+    config = models.provider_for_model(model_name)
 
     def run(result: _CallResult) -> None:
         try:
             result.response = _call(system, messages, temperature, model_name)
         except BaseException as e:  # noqa: BLE001 — report any failure as an error response
-            result.error = str(e)
+            result.error = redact_error(str(e), _base_url(config),
+                                        config.effective_api_key if config else os.getenv("OPENAI_API_KEY"),
+                                        config.headers if config else {})
 
     for attempt in range(retries + 1):
         result = _CallResult()
-        worker = threading.Thread(target=run, args=(result,), daemon=True)
+        worker = threading.Thread(target=copy_context().run, args=(run, result), daemon=True)
         worker.start()
-        worker.join(timeout=HARD_TIMEOUT)
+        limit = HARD_TIMEOUT if timeout is None else min(timeout, HARD_TIMEOUT)
+        worker.join(timeout=limit)
         if worker.is_alive():
-            return LLMResponse(content=f"[LLM error: hard timeout after {HARD_TIMEOUT:.0f}s]")
+            return LLMResponse(content=f"[LLM error: hard timeout after {limit:.0f}s]")
         if result.error is not None:
             msg = result.error or "unknown error"
             if is_transient_error(msg) and attempt < retries:
@@ -398,26 +539,81 @@ _COST_PER_1M = {
     "Qwen/Qwen3.8-27B": (0.0, 0.0),  # the free-endpoint name; same family as Qwen3-27B
 }
 
-def _prices(name: str) -> tuple[float, float, float]:
-    """USD per 1M tokens of input, output and cached input. Unknown models count as free."""
+def _prices(name: str) -> tuple[float, float, float] | None:
+    """USD per 1M tokens, or None if no estimate is available."""
     # Profile cost overrides win when both halves are present.
     profile = models.profile_for(name)
     if profile is not None and profile.cost_in is not None and profile.cost_out is not None:
         found: tuple = (profile.cost_in, profile.cost_out)
     else:
-        # The longest matching name: "gpt-4o-mini" is not a "gpt-4o".
-        best = max((key for key in _COST_PER_1M if name.startswith(key)), key=len, default="")
-        found = _COST_PER_1M.get(best, (0.0, 0.0))
+        # Accept dated snapshots while keeping arbitrary gateway aliases unpriced.
+        base = re.sub(r"-\d{4}-?\d{2}-?\d{2}$", "", name) if name.startswith(("gpt-", "claude-")) else name
+        if base not in _COST_PER_1M:
+            return None
+        found = _COST_PER_1M[base]
+    if not all(math.isfinite(p) and p >= 0 for p in found):
+        return None
     return (*found, found[0] / 10)[:3]
 
 
 def estimate_cost(prompt_tokens: int, completion_tokens: int, model_name: str | None = None,
-                  *, cached: int = 0, stored: int = 0) -> float:
+                  *, cached: int = 0, stored: int = 0) -> float | None:
     """Estimate cost in USD for the given token counts.
 
     Of the prompt tokens, `cached` were read from a prompt cache and `stored`
     were written to it, which costs a quarter more than plain input.
     """
-    price_in, price_out, price_cached = _prices(model_name or model())
+    prices = _prices(model_name or model())
+    if prices is None:
+        return None
+    price_in, price_out, price_cached = prices
     return ((prompt_tokens - cached + stored / 4) * price_in + cached * price_cached
             + completion_tokens * price_out) / 1_000_000
+
+
+def response_cost(reply, model_name: str, estimator=None) -> dict:
+    """Count one logical model turn, including failures whose usage is unknown."""
+    if getattr(reply, "termination", ""):
+        return {"cost_usd": 0.0, "pricing_status": "not_used", "model_calls": 0}
+    prompt, completion = reply.prompt_tokens, reply.completion_tokens
+    cost = getattr(reply, "cost_usd", None)
+    if cost is None and (not getattr(reply, "usage_known", True) or not prompt + completion):
+        status = "unknown_usage"
+    else:
+        if cost is None:
+            cost = (estimator or estimate_cost)(prompt, completion, model_name=model_name)
+        status = "estimated" if cost is not None else "unknown_price"
+    return {"cost_usd": cost, "pricing_status": status, "model_calls": 1}
+
+
+def cost_summary(rows: list[dict]) -> dict:
+    """Sum estimates only when every contributing request is priced."""
+    statuses = set()
+    calls = 0
+    cost: float | None = 0.0
+    for row in rows:
+        amount = row.get("cost_usd")
+        count = row.get("model_calls", int(bool(row.get("tokens") or amount)
+                                           or ("cost_usd" in row and amount is None)))
+        status = row.get("pricing_status")
+        if not status:
+            if not count:
+                continue
+            # Older reports wrote zero even for unpriced model calls.
+            status = "unknown_usage" if amount is None else "estimated" if amount else "unknown_price"
+        if status == "not_used":
+            continue
+        calls += count
+        statuses.add(status)
+        if status == "estimated" and amount is not None and cost is not None:
+            cost += amount
+        else:
+            cost = None
+    return {"total_cost_usd": cost, "model_calls": calls,
+            "pricing_status": next(iter(statuses), "not_used") if len(statuses) <= 1 else "partial"}
+
+
+def cost_text(amount: float | None) -> str:
+    if amount is None:
+        return "unknown"
+    return f"${amount:.9f}" if 0 < amount < 1e-6 else f"${amount:.6f}"

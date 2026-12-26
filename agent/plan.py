@@ -51,7 +51,7 @@ def propose_lemmas(
 ) -> list[str]:
     """Propose + statement-verify up to MAX_LEMMAS helpers. Never raises.
 
-    ``spent`` hears about the tokens used (prompt, completion, total) and their cost.
+    ``spent`` hears about the tokens used (prompt, completion, total) and their pricing metadata.
 
     Returns a list of normalized lemma declarations that type-check as
     statements against Mathlib. Proofs are left as ``sorry`` here — callers
@@ -65,7 +65,7 @@ def propose_lemmas(
     lean_dir = lean_dir or _resolve_lean_dir()
     resp = llm.chat(SYSTEM, [{"role": "user", "content": statement}],
                     temperature=0.2, model_name=model_name)
-    spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, resp.cost_usd)
+    spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, llm.response_cost(resp, model_name or llm.model()))
     if resp.content.startswith("[LLM error"):
         return []
     chunks = re.split(r"(?=^(?:theorem|lemma)\b)", resp.content, flags=re.MULTILINE)
@@ -114,6 +114,7 @@ def prove_lemmas(
     planning (no recursion).
     """
     from .loop import prove
+    from .prover_loop import run_metadata
 
     proven: list[str] = []
     for idx, decl in enumerate(lemmas, 1):
@@ -121,7 +122,7 @@ def prove_lemmas(
                   problem_id=f"{problem_id}__lemma_{idx}" if problem_id else None,
                   goal_feedback=False, record_session=False,
                   model_name=model_name, lemma_plan=False)
-        spent(r.total_prompt_tokens, r.total_completion_tokens, r.total_tokens, r.estimated_cost_usd)
+        spent(r.total_prompt_tokens, r.total_completion_tokens, r.total_tokens, run_metadata(r))
         if r.proved:
             # prove() returns the full compiled file (HEADER + declaration + body),
             # whereas unit tests may return just the tactic body; handle both.

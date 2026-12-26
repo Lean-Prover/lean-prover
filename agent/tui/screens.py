@@ -349,13 +349,15 @@ class LocalScreen(ModalScreen[None]):
             return
         model = self._discovered_ids[cursor.row]
         backend = self._backend()
-        from ..models import load_profiles
+        from ..models import load_profiles, selection_warning
 
+        if warning := selection_warning(model, backend.id):
+            self.notify(warning, severity="warning")
+            return
         existing = [p for p in load_profiles() if p.name != model]
         existing.append(ModelProfile(
             name=model,
-            base_url=f"{backend.effective_endpoint()}/v1",
-            api_key=backend.effective_api_key() or "",
+            provider=backend.id,
         ))
         if not save_models(self, active=model, profiles=existing):
             return
@@ -1221,7 +1223,7 @@ class ModelsScreen(ModalScreen[None]):
                 ("▸ " if active else "  ", "bold cyan"),
                 (profile.name, "bold cyan" if active else ""),
                 f"  {label}" if label else "",
-                (f"  {profile.base_url or 'endpoint from the environment'}", "dim"),
+                (f"  {profile.provider or profile.base_url or 'endpoint from the environment'}", "dim"),
             ), id=profile.name))
         if marked is None:
             marked = next((i for i, p in enumerate(profiles) if p.name == self._active), 0)
@@ -1247,6 +1249,11 @@ class ModelsScreen(ModalScreen[None]):
     def action_select_profile(self) -> None:
         profile = self._current()
         if profile is None:
+            return
+        from ..models import selection_warning
+
+        if warning := selection_warning(profile.name, profile.provider):
+            self.notify(warning, severity="warning")
             return
         if not save_models(self, active=profile.name, profiles=self._profiles):
             return
@@ -1310,7 +1317,8 @@ class ModelFormScreen(ModalScreen[ModelProfile | None]):
         ("f-name", "model name", "the id sent to the endpoint"),
         ("f-label", "display name", "optional"),
         ("f-base", "base URL", "empty: OPENAI_BASE_URL"),
-        ("f-key", "API key", "empty: OPENAI_API_KEY"),
+        ("f-key", "API key", "optional, endpoint-specific"),
+        ("f-provider", "provider", "optional, e.g. anthropic or ollama"),
         ("f-ctx", "context window", "tokens, optional"),
         ("f-in", "price per 1M input", "USD, optional"),
         ("f-out", "price per 1M output", "USD, optional"),
@@ -1336,6 +1344,7 @@ class ModelFormScreen(ModalScreen[ModelProfile | None]):
             return
         self.query_one("#f-name", Input).value = profile.name
         self.query_one("#f-label", Input).value = profile.label
+        self.query_one("#f-provider", Input).value = profile.provider
         self.query_one("#f-base", Input).value = profile.base_url
         self.query_one("#f-key", Input).value = profile.api_key
         if profile.context_window is not None:
@@ -1366,8 +1375,18 @@ class ModelFormScreen(ModalScreen[ModelProfile | None]):
         except ValueError:
             self.notify("Context window and costs must be numbers.", severity="warning")
             return
+        from ..provider_config import provider_config_from_name
+
+        provider = self._value("f-provider")
+        if provider and provider_config_from_name(provider) is None:
+            self.notify("Unknown provider. Run prover providers to list names.", severity="warning")
+            return
+        if provider and (self._value("f-base") or self._value("f-key")):
+            self.notify("A named provider supplies its own URL and key. Clear those fields.", severity="warning")
+            return
         self.dismiss(ModelProfile(
             name=name,
+            provider=provider,
             label=self._value("f-label"),
             base_url=self._value("f-base"),
             api_key=self.query_one("#f-key", Input).value,

@@ -67,6 +67,10 @@ def run_updater(
     if dry_run:
         return UpdateResult(ok=True, command=cmd_str, returncode=0, output="(dry run)")
 
+    from .provider_config import offline
+
+    if offline():
+        return UpdateResult(ok=False, command="", returncode=2, output="offline mode")
     current = current_version()
     try:
         proc = subprocess.run(

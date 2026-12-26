@@ -3,6 +3,7 @@
 // node --test editors/vscode
 
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const Module = require("node:module");
 const os = require("node:os");
@@ -36,13 +37,17 @@ process.on("SIGINT", () => { fs.writeFileSync(${JSON.stringify(path.join(folder,
 const fs = require("node:fs"), plan = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(folder, "plan.json"))}));
 fs.appendFileSync(${JSON.stringify(path.join(folder, "calls"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
 if (plan.page) fs.writeFileSync(process.argv[process.argv.indexOf("--map") + 1], plan.page);
-process.stderr.write(plan.says ?? "");
+fs.writeSync(2, plan.says ?? "");
 if (plan.waits) { setInterval(() => 0, 1000); }
-else { process.stdout.write(typeof plan.out === "string" ? plan.out : JSON.stringify(plan.out ?? "")); process.exitCode = plan.code ?? 0; }
+else {
+  const out = plan.byTool?.[process.argv[3]] ?? plan.out;
+  fs.writeSync(1, typeof out === "string" ? out : JSON.stringify(out ?? ""));
+  process.exitCode = plan.code ?? 0;
+}
 `, { mode: 0o755 });
 
 const commands = {}, listeners = {}, marks = new Map(), panels = [];
-let document, said, lamp, config, during, answers;
+let document, said, lamp, config, during, answers, choose, output;
 const says = (kind) => async (text, ...buttons) => { said.push([kind, text, ...buttons]); return answers.shift(); };
 const vscode = {
   Position, Range,
@@ -63,7 +68,12 @@ const vscode = {
     get activeTextEditor() { return document && { document, selection: { active: new Position(0, 0) } }; },
     activeColorTheme: { kind: 2 },
     createWebviewPanel: (...what) => { panels.push(what); return { webview: { set html(page) { what.push(page); } } }; },
-    createOutputChannel: () => ({ append() {}, appendLine() {}, show: () => said.push(["log"]) }),
+    createOutputChannel: () => ({ append() {}, appendLine: (text) => output.push(text), show: () => said.push(["log"]) }),
+    showQuickPick: async (options) => choose?.(options),
+    showInputBox: async (options) => {
+      const value = answers.shift();
+      return value && !options.validateInput(value) ? value : undefined;
+    },
     showInformationMessage: says("info"), showWarningMessage: says("warning"), showErrorMessage: says("error"),
     withProgress: (options, task) => {
       const token = { isCancellationRequested: false, onCancellationRequested: (f) => { token.stop = f; return { dispose() {} }; } };
@@ -103,7 +113,7 @@ beforeEach(() => {
   document = new Document(path.join(folder, "Work.lean"), TEXT);
   fs.writeFileSync(document.fileName, TEXT);
   fs.writeFileSync(path.join(folder, "calls"), "");
-  said = []; answers = []; during = undefined; config = { command: fake };
+  said = []; answers = []; during = undefined; choose = undefined; output = []; config = { command: fake };
   marks.clear();
 });
 
@@ -139,9 +149,74 @@ test("the lightbulb shows where there is a gap", () => {
   const [fill, disprove] = at(2);
   assert.deepEqual([fill.command.command, disprove.command.command], ["prover.fill", "prover.disprove"]);
   assert.deepEqual(fill.command.arguments, [document.uri, 2]);
+  assert.deepEqual(at(2).slice(2).map((a) => a.command.command), ["prover.suggestTactics", "prover.tryTactic", "prover.findLemmas"]);
 });
 
-test("filling a gap changes only that, and saves first", async () => {
+function trials(source) {
+  const start = Buffer.byteLength(source.slice(0, source.indexOf("  sorry") + 2));
+  const replacement = { start, stop: start + 5, text: "omega" };
+  return { ok: true, result: {
+    base_sha256: createHash("sha256").update(source).digest("hex"), goals: ["n : Nat\n⊢ n < n + 1"],
+    results: [{ proof: "rfl", works: false, error: "unsolved goals" },
+      { proof: "omega", works: true, replacement }, { proof: "simp", works: true, goals: ["⊢ False"] }],
+  } };
+}
+
+test("choose only a Lean-accepted tactic and replace the correct Unicode byte range", async () => {
+  const source = TEXT.replace("Nat", "ℕ");
+  document.text = source;
+  document.isDirty = true;
+  plan({ out: trials(source) });
+  choose = (options) => {
+    assert.deepEqual(options.map((opt) => opt.label), ["omega"]);
+    return options[0];
+  };
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(document.saves, 1);
+  assert.equal(document.text, source.replace("  sorry", "  omega"));
+  const [[call, tool, args, ...flags]] = calls();
+  assert.deepEqual([call, tool, ...flags], ["call", "try_proofs", "--no-model", "--offline"]);
+  assert.equal(JSON.parse(args).line, 3);
+});
+
+test("suggestions never apply after cancellation, a stale digest or a concurrent edit", async () => {
+  plan({ out: trials(TEXT) });
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(document.text, TEXT);
+  choose = () => assert.fail("stale suggestions shown");
+  plan({ out: trials(TEXT + "-- new version") });
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(document.text, TEXT);
+  plan({ out: trials(TEXT) });
+  choose = (options) => { document.text += "-- changed"; return options[0]; };
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(document.text, TEXT + "-- changed");
+});
+
+test("display local lemmas for the actual goal and show proof steps without editing", async () => {
+  plan({ byTool: {
+    try_proofs: trials(TEXT),
+    find_lemmas: { ok: true, result: { lemmas: ["Nat.lt_succ_self"] } },
+    proof_steps: { ok: true, result: { proofs: [{ name: "a", rows: [{ code: "sorry", line: 3, goals: ["⊢ n < n + 1"], errors: [] }] }] } },
+  } });
+  await commands["prover.findLemmas"](document.uri, 2);
+  await commands["prover.steps"](document.uri, 2);
+  assert.deepEqual(calls().map((args) => args[1]), ["try_proofs", "find_lemmas", "proof_steps"]);
+  assert.equal(JSON.parse(calls()[1][2]).query, "n : Nat\n⊢ n < n + 1");
+  assert.ok(output.some((line) => line.includes("Nat.lt_succ_self")));
+  assert.ok(output.some((line) => line.includes("3  sorry")));
+  assert.equal(document.text, TEXT);
+});
+
+test("tool failures surface the reported reason without editing", async () => {
+  plan({ code: 2, out: { ok: false, error: "permission denied" } });
+  await commands["prover.steps"](document.uri, 2);
+  assert.equal(said[0][1], "Prover: permission denied");
+  assert.equal(document.text, TEXT);
+});
+
+test("filling a gap with a model enabled changes only that, and saves first", async () => {
+  config.useModel = true;
   document.isDirty = true;
   const filled = TEXT.replace("  sorry\n", "  omega\n");
   plan({ says: "Checking with Lean...\n", out: { gaps: [gap(3, "filled", { proof: "omega" })], text: filled } });
@@ -153,7 +228,7 @@ test("filling a gap changes only that, and saves first", async () => {
 });
 
 test("a false statement is marked with its counterexample", async () => {
-  config.useModel = false;
+  // Lean automation is the default.
   const filled = TEXT.replace("  sorry\n", "  exact\n    Nat.lt_succ_self n\n");       // the second gap moves down
   plan({ code: 1, out: { gaps: [gap(3, "filled"), gap(6, "false", { counterexample: { values: [["n", "5"]] } })], text: filled } });
   await commands["prover.fillFile"]();
@@ -258,4 +333,77 @@ test("package.json offers what the extension has", () => {
   assert.ok(fs.existsSync(path.join(__dirname, main)));
   // A project must not decide which program runs.
   assert.equal(contributes.configuration.properties["prover.command"].scope, "machine");
+});
+
+test("a lemma selection is checked with Lean and needs a separate confirmation", async () => {
+  const proof = "apply Nat.lt_succ_self";
+  const success = trials(TEXT);
+  const row = success.result.results[1];
+  row.proof = row.replacement.text = proof;
+  plan({ byTool: {
+    try_proofs: success,
+    find_lemmas: { ok: true, result: { lemmas: ["Nat.lt_succ_self (n : Nat) : n < n.succ", "invalid;signature"] } },
+  } });
+  const seen = [];
+  choose = (options) => {
+    assert.equal(document.text, TEXT);
+    seen.push(options.map((item) => item.label));
+    return options[0];
+  };
+  await commands["prover.findLemmas"](document.uri, 2);
+  assert.deepEqual(seen, [["Nat.lt_succ_self"], [proof]]);
+  assert.deepEqual(calls().map((args) => args[1]), ["try_proofs", "find_lemmas", "try_proofs"]);
+  assert.ok(JSON.parse(calls()[2][2]).proofs.includes(proof));
+  assert.equal(document.text, TEXT.replace("  sorry", "  " + proof));
+});
+
+test("lemma lookup skips stale goals and explains empty results", async () => {
+  plan({ out: trials(TEXT + " ") });
+  await commands["prover.findLemmas"](document.uri, 2);
+  assert.equal(calls().length, 1);
+  assert.match(said.at(-1)[1], /file changed/);
+  plan({ byTool: { try_proofs: trials(TEXT), find_lemmas: { ok: true, result: { lemmas: [] } } } });
+  await commands["prover.findLemmas"](document.uri, 2);
+  assert.match(said.at(-1)[1], /no related lemmas/);
+  assert.equal(document.text, TEXT);
+});
+
+test("manual tactics must be checked and the exact accepted replacement must match", async () => {
+  answers = ["sorry", "omega"];
+  let offered = false;
+  choose = (options) => { offered = true; return options[0]; };
+  plan({ out: trials(TEXT) });
+  await commands["prover.tryTactic"](document.uri, 2);
+  assert.equal(calls().length, 0);
+  const bad = trials(TEXT);
+  bad.result.results[1].replacement.text = "admit";
+  plan({ out: bad });
+  await commands["prover.tryTactic"](document.uri, 2);
+  assert.equal(offered, false);
+  assert.equal(document.text, TEXT);
+  answers = [" omega "];
+  plan({ out: trials(TEXT) });
+  await commands["prover.tryTactic"](document.uri, 2);
+  assert.deepEqual(JSON.parse(calls().at(-1)[2]).proofs, ["omega"]);
+  assert.equal(document.text, TEXT.replace("  sorry", "  omega"));
+});
+
+test("a changed disk file or document version invalidates the open suggestion picker", async () => {
+  plan({ out: trials(TEXT) });
+  choose = (options) => { fs.writeFileSync(document.fileName, TEXT + "-- external"); return options[0]; };
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(document.text, TEXT);
+  assert.equal(fs.readFileSync(document.fileName, "utf8"), TEXT + "-- external");
+  fs.writeFileSync(document.fileName, TEXT);
+  document.version = 7;
+  choose = (options) => { document.version++; return options[0]; };
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(document.text, TEXT);
+});
+
+test("cursor actions never target a different line after a gap disappears", async () => {
+  document.text = TEXT.replace("  sorry", "  omega");
+  await commands["prover.suggestTactics"](document.uri, 2);
+  assert.equal(calls().length, 0);
+  assert.match(said[0][1], /exactly one sorry/);
 });

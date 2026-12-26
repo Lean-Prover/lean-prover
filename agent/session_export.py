@@ -23,6 +23,7 @@ _EVENT_COLORS = {
     "start": "#a371f7",
     "hammer": "#7bc275",
     "resume": "#7bc275",
+    "resume_warning": "#e0af68",
     "llm_start": "#e0af68",
     "build": "#e0af68",
     "goals": "#a371f7",
@@ -229,7 +230,9 @@ def _cost_table_rows(records: list[dict[str, Any]]) -> list[tuple[str, str, str,
         try:
             from . import llm
 
-            cost = llm.estimate_cost(prompt, output, rec.get("model") or session_model)
+            cost = rec.get("cost_usd")
+            if "cost_usd" not in rec and (model := rec.get("model") or session_model):
+                cost = llm.estimate_cost(prompt, output, model)
             cost_text = "N/A" if cost is None else f"${cost:.4f}"
         except Exception:  # noqa: BLE001
             cost_text = "N/A"

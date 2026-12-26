@@ -1,0 +1,11 @@
+{
+  "tasks": [
+    {
+      "id": "physics-dimensions",
+      "path": "lean/src/Physics/Dimension.lean",
+      "path_sha256": "e17b7f575dce64d72d8f2dadf0d81d9e197bb465d795a41106af22237a2298fa",
+      "passage": "Dimensional consistency of mechanical quantities",
+      "split": "evaluation"
+    }
+  ]
+}

@@ -222,3 +222,53 @@ def test_limits_follow_the_load_of_the_machine(monkeypatch, load, longer) -> Non
     with lean.patient(10):                  # a benchmark has more time
         assert leantool.busy() == min(10, max(1, load / 8))
     assert leantool.busy() == longer
+
+
+def test_invalidate_after_failed_build_retires_only_project_helpers(helpers, monkeypatch, tmp_path):
+    from agent import operations
+
+    borrow, _ = helpers
+    (tmp_path / "lakefile.toml").touch()
+    idle, busy = borrow(tmp_path), borrow(tmp_path)
+    leantool._give_back(idle, True)
+    other = borrow(tmp_path / "other")
+    monkeypatch.setattr(lean, "run_group", lambda *args: (-1, "", "(process group killed: timeout after 1s)"))
+    result = operations.handle("build_project", {"path": str(tmp_path)}, None, None, tmp_path)
+    assert result["status"] == "timeout" and not result["ok"]
+    assert idle.closed and not busy.closed and not other.closed
+    leantool._give_back(busy, True)
+    assert busy.closed and busy not in leantool._idle
+    leantool._give_back(other, True)
+    assert borrow(tmp_path / "other") is other
+
+
+@needs_lean
+def test_cold_warm_and_rebuilt_imports_agree(tmp_path, monkeypatch):
+    from agent import sdk
+    from agent.permissions import PermissionStore
+
+    root = make_project(tmp_path / "demo")
+    module = root / "Demo/Basic.lean"
+    monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.delenv("PROVER_PERMISSION_MODE", raising=False)
+    args = {"path": "."}
+    assert "denied" in sdk.call("build_project", args, workspace=root)["error"]
+    store = PermissionStore()
+    store.add_rule("build_project", str(root), True)
+    store.save()
+
+    def solved():
+        project = leantool.open_project(module)
+        with project.workdir() as workdir:
+            text = "import Demo.Basic\ntheorem two : Demo.twice 1 = 2 := by sorry\n"
+            report = Session(project, dict(leantool.PLAIN_SETUP), workdir, "x").scan(text, tactics=["rfl"])
+            return any(a["ok"] for a in report["sorries"][0]["attempts"])
+
+    try:
+        assert solved() and solved()
+        module.write_text("def Demo.twice (n : Nat) : Nat := n + n + 1\n")
+        result = sdk.call("build_project", args, workspace=root)
+        assert result["ok"] and result["result"]["ok"], result
+        assert not solved() and not solved()
+    finally:
+        leantool.invalidate_project(root)

@@ -967,6 +967,13 @@ class ProverApp(ProverRunMixin, App):
             self._replay_by_id(result.replay_session_id)
         if result.leaderboard_requested:
             self.action_leaderboard()
+        if result.project_file:
+            from .project import ProjectScreen
+
+            self.push_screen(ProjectScreen(Path(result.project_file)))
+        if result.review_file:
+            self.notify("Checking proposed changes with Lean")
+            self._review_patch(result.review_file)
         if result.steps_requested:
             self._show_steps()
         if result.prompts_requested:
@@ -1061,6 +1068,9 @@ class ProverApp(ProverRunMixin, App):
         from agent import models as models_mod
         from agent.provider_config import provider_config_from_name
 
+        if warning := models_mod.selection_warning(name, provider):
+            self.notify(warning, severity="warning")
+            return
         if provider:
             pc = provider_config_from_name(provider)
             if pc is None:
@@ -1071,8 +1081,7 @@ class ProverApp(ProverRunMixin, App):
             profile = ModelProfile(
                 name=name,
                 label=existing.label if existing else "",
-                base_url=pc.base_url or "",
-                api_key=pc.api_key or "",
+                provider=pc.name,
                 context_window=(existing.context_window if existing
                                 else pc.max_context_window),
                 cost_in=existing.cost_in if existing else None,
@@ -1108,6 +1117,11 @@ class ProverApp(ProverRunMixin, App):
 
     def _login_provider(self, provider: str) -> None:
         """/login — run the provider's OAuth flow in a background worker."""
+        from agent.provider_config import offline
+
+        if offline():
+            self.notify("Sign-in is disabled in offline mode.", severity="warning")
+            return
         self._log(f"starting [bold]{escape(provider)}[/bold] sign-in…")
         self.query_one(TabbedContent).active = "tab-log"  # the address to open appears there
         self._login_worker(provider)
@@ -1186,6 +1200,48 @@ class ProverApp(ProverRunMixin, App):
         tools += [(t["name"], t["description"]) for t in create_coding_tools()]
         self.push_screen(MessageScreen("tools of prover chat", "\n".join(
             f"- {name}: {description.split('. ')[0].split(': ')[0].rstrip('.')}" for name, description in tools)))
+
+    @work(thread=True, group="review", exit_on_error=False)
+    def _review_patch(self, filename: str) -> None:
+        from .. import queue_review, review
+
+        batch = None
+        try:
+            candidate = review.load(filename)
+            if candidate.get("dependents"):
+                batch = queue_review.verify(queue_review.candidate_tasks(candidate), dependents=True)
+                report = {"ok": True, "diff": queue_review.render(batch.result), "check": {"findings": []}}
+            else:
+                report = review.verify(candidate)
+        except (OSError, ValueError) as exc:
+            self.call_from_thread(self.notify, str(exc), severity="error")
+            return
+
+        def approved(yes: bool) -> None:
+            if not yes:
+                return
+            try:
+                if review.load(filename) != candidate:
+                    raise ValueError("candidate changed during review")
+                if batch:
+                    batch.apply()
+                else:
+                    review.apply(candidate, report)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.notify(str(exc), severity="error")
+                return
+            self.notify("Applied checked proof")
+
+        def confirm(_) -> None:
+            if report["ok"] and report["diff"]:
+                self.push_screen(ConfirmScreen("Apply these changes?", candidate["path"]), approved)
+
+        def show() -> None:
+            findings = [f["text"] for f in report["check"]["findings"]]
+            title = "Checked proof" if report["ok"] else "Proof rejected"
+            self.push_screen(MessageScreen(title, "\n".join([report["diff"], *findings])), confirm)
+
+        self.call_from_thread(show)
 
     def _show_steps(self) -> None:
         """/steps — the last proof, with the goals after every line (off the UI thread)."""

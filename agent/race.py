@@ -9,9 +9,10 @@ from __future__ import annotations
 import queue
 import threading
 from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import replace
 
-from .prover_loop import Result
+from .prover_loop import Result, attempt_totals
 
 GRACE_SECONDS = 5            # for the others to notice that the race is over
 
@@ -63,7 +64,8 @@ def race(prove: Callable[..., Result], statement: str, models: list[str], *,
     # Daemon threads: a slow model must not keep the program open once another has won.
     done: queue.Queue[Result | Exception] = queue.Queue()
     for number, model in enumerate(models, 1):
-        threading.Thread(target=work, args=(number, model), daemon=True, name=f"race-{model}").start()
+        threading.Thread(target=copy_context().run, args=(work, number, model), daemon=True,
+                         name=f"race-{model}").start()
     results: list[Result] = []
     errors: list[Exception] = []
     try:
@@ -82,8 +84,7 @@ def race(prove: Callable[..., Result], statement: str, models: list[str], *,
     best = next((r for r in results if r.proved), None) or min(results, key=_distance)
     return replace(
         best, attempts=results, seconds=automation.seconds + max(r.seconds for r in results),
-        **{name: sum(getattr(r, name) for r in results) for name in (
-            "total_prompt_tokens", "total_completion_tokens", "total_tokens", "estimated_cost_usd")})
+        **attempt_totals(results, incomplete=len(results) < len(models)))
 
 
 def _distance(r: Result) -> tuple[bool, int, int]:

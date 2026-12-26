@@ -42,6 +42,8 @@ def lean_tools(cwd: Path) -> list[AgentTool]:
             if error := mcp._validate_args(name, args):
                 return {"is_error": True, "content": error}
             args.update({key: str(cwd / Path(args[key]).expanduser()) for key in ("path", "against") if key in args})
+            if mcp._read_denied(args, cwd):
+                return {"is_error": True, "content": "permission denied for reading this file"}
             stop = threading.Event()
             try:
                 result = await asyncio.to_thread(run, args, lambda _message: None, stop.is_set)
@@ -52,3 +54,26 @@ def lean_tools(cwd: Path) -> list[AgentTool]:
         return AgentTool(name, spec["description"], spec["inputSchema"], execute)
 
     return [tool(spec) for spec in mcp_files.TOOLS]
+
+
+def review_tools(cwd: Path) -> list[AgentTool]:
+    """Read-only review tools, using the same policy and handlers as MCP."""
+    from . import mcp, operations
+    from .coding_tools import truncate_for_read
+
+    def tool(spec: dict) -> AgentTool:
+        name = spec["name"]
+
+        async def execute(args: dict) -> dict:
+            stop = threading.Event()
+            try:
+                payload, failed = await asyncio.to_thread(
+                    mcp._call_tool, name, dict(args), stop=stop.is_set, workspace=cwd)
+            finally:
+                stop.set()
+            return {"content": truncate_for_read(json.dumps(payload, ensure_ascii=False))[0], "is_error": failed}
+
+        return AgentTool(name, spec["description"], spec["inputSchema"], execute)
+
+    names = {"diagnostics", "inspect_position", "proof_steps", "review_patch", "shorten_proofs"}
+    return [tool(spec) for spec in operations.TOOLS if spec["name"] in names]

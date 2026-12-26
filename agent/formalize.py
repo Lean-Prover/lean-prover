@@ -144,6 +144,60 @@ def formalize(
                            history=history)
 
 
+def command(args) -> int:
+    """Draft a statement or inspect supplied text without invoking a model."""
+    import json
+
+    from . import alignment
+
+    if ((args.confirm is not None or args.save_project is not None)
+            and not (args.review and args.save_project and args.confirm)):
+        raise ValueError("saving requires --review FILE --save-project NEW.json --confirm REVIEW_SHA256")
+    if args.review is not None:
+        report = alignment.read_review(args.review, args.statement)
+        if args.save_project:
+            alignment.save_project(report, Path(args.save_project), args.confirm)
+            report.update(review_required=False, saved_project=args.save_project)
+    else:
+        if not args.statement or not args.statement.strip():
+            raise ValueError("supply a natural language statement or use --review FILE")
+        if args.max_attempts < 1:
+            raise ValueError("--max-attempts must be positive")
+        r = formalize(args.statement, max_attempts=args.max_attempts, model_name=args.model or None)
+        if not r.ok:
+            if args.json:
+                print(json.dumps({"compiled": False, "proved": False, "original": args.statement,
+                                  "statement": r.statement, "attempts": r.attempts, "diagnostics": r.diagnostics}))
+            else:
+                print(r.statement or "(no statement produced)")
+                print(f"\nfailed after {r.attempts} attempt(s): {r.diagnostics[:500]}")
+            return 1
+        try:
+            report = alignment.review(r.statement, args.statement, r.warning)
+        except ValueError as exc:
+            # Keep compiled drafts available even when their syntax is outside the review subset.
+            report = {"original": args.statement, "statement": r.statement, "review_required": True,
+                      "proved": False, "warning": r.warning, "review_error": str(exc)}
+        report.update(compiled=True, attempts=r.attempts, seconds=round(r.seconds, 3))
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        if "review_error" in report:
+            print(report["statement"])
+            print(f"Automatic breakdown unavailable. {report['review_error']}")
+            if report["warning"]:
+                print(report["warning"])
+        else:
+            print(alignment.render(report))
+        if report["compiled"]:
+            print(f"Compiles against Mathlib ({report['attempts']} attempt(s)).")
+        else:
+            print("Text review only. Lean has not checked this input in this run.")
+        if args.save_project:
+            print(f"Saved private task in {args.save_project}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     import sys
 

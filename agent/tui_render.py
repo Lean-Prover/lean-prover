@@ -304,7 +304,7 @@ def render_event(ev: dict, pid: str, log: RichLog, goals: RichLog,
             _put(log, f"{tag}  hammer {ev['i']}/{ev['total']}: {one_line(ev['tactic'])} ✗", "dim")
     elif t == "llm_start":
         _put(log, f"{tag}  asking the model", "cyan")
-    elif t in ("extend", "replan", "plan_lemmas"):
+    elif t in ("extend", "replan", "plan_lemmas", "resume_warning"):
         _put(log, f"{tag}{format_event(ev)}", "yellow")
     elif t == "build":
         if ev.get("ok"):

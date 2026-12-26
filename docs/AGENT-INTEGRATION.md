@@ -1,0 +1,158 @@
+# Connect a coding agent
+
+Start in the trusted Lake project root with the installed `prover` executable on PATH. A client needs at least one supported interface. An agent with shell access can use the CLI even if it has no MCP support. Clients with no tool, process or API access need an adapter in their host application.
+
+## Choose a connection
+
+| Client interface | Command | What to use |
+|---|---|---|
+| [Codex](https://developers.openai.com/codex/mcp) | `prover connect codex` | TOML server entry |
+| [Claude Code](https://code.claude.com/docs/en/mcp), Cursor | `prover connect claude`, `prover connect cursor` | JSON `mcpServers` entry |
+| VS Code | `prover connect vscode` | JSON `servers` entry for MCP. Also see the [extension](../editors/vscode/README.md). |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `prover connect opencode` | JSON local server command array |
+| Other MCP clients | `prover connect mcp` | Use the command and argument array with stdio. |
+| Shell or instruction files | `prover connect instructions` | Project instructions or the [reusable skill](../skills/lean-prover/SKILL.md) |
+| ACP host | `prover connect acp` | Launch Prover as the agent. Select proof or coding mode in the client. |
+| Custom model tool loop | `prover connect anthropic-tools`, `openai-tools` or `responses-tools` | A JSON array of tool definitions. The host executes tool requests. |
+| Node or TypeScript | [Stdio client](../clients/typescript/README.md) | Persistent JSON-lines process, typed inputs and cancellation |
+| Native JSON lines | `prover rpc --no-model` | One request and reply per line on stdio |
+| Local HTTP client | `prover serve` | See the [authenticated loopback service and TypeScript client](SERVICE.md). |
+
+Merge the printed configuration with the client's existing settings. These commands do not install a plugin, change a client's files, or include your credentials. `--workspace DIR` pins a project. Verify that the generated command launches and negotiates MCP with `prover connect mcp --test`. The probe initializes the server, lists tools and pings it. Client-specific installation and authentication remain separate.
+
+Generated MCP configurations disable the prover's own model. To opt into a second model, generate the entry with `--use-model --provider ollama --model "$LOCAL_MODEL" --offline` or another [configured provider](../README.md#optional-model). Supply keys to the server via its environment. For an unattended task using Prover as the coding agent, try
+
+```bash
+prover code --json --max-turns 6 --provider ollama --model "$LOCAL_MODEL" --offline \
+  'Read Main.lean, try tactics at the first gap, and report the result.'
+```
+
+The JSON answer records the session, model and executed tools. Check individual tool evidence before treating a theorem as proved. `prover code` without a task starts the interactive session.
+
+## Verify an integration
+
+The [client comparison](../clients/README.md) runs the Python MCP SDK and native Node client on one Lean file and a separate specification. Both must agree on tool names, input hashes, findings and kernel replay. Its exit codes separate an accepted proof, a failed proof and transport or evidence errors. The guide includes a CI step and a negative control.
+
+## A checked handoff
+
+In a built Lake project, consider this example file named `Main.lean`.
+
+```lean
+theorem add_demo (n : Nat) : 0 + n = n := by
+  sorry
+```
+
+```bash
+prover capabilities --json
+prover call try_proofs '{"path":"Main.lean","line":2,"proofs":["rfl","simp"]}' --no-model
+prover call fill_gaps '{"path":"Main.lean","write":false}' --no-model > proposed.json
+prover review proposed.json
+```
+
+Here `rfl` fails for a variable natural number and `simp` closes the goal. A successful tactic row includes a replacement with UTF-8 byte offsets. Check `base_sha256` against the saved bytes before applying a range. `inspect_position` uses one-based line and code point columns by default. Set `encoding` to `utf16` for editor columns, including both `end_line` and `end_column` for a pair of goal states. Returned LSP positions use zero-based UTF-16 units.
+
+If a candidate leaves subgoals, [search from a partial proof](SEARCH.md#continue-a-partial-proof). Set `search` to `beam` or `sketch` in `try_proofs` and pass the opening tactics in `proofs`. Leave out the tactics to start from the current Lean goal. Set `search` to `best_of_n` to stop at the first successful candidate. Inspect `result.termination` and review the returned source when it is `closed`. A successful call alone says nothing about the whole file.
+
+A candidate document contains `path`, `source` and `base_sha256`. The CLI also accepts the result envelope from `prover call` or an MCP tool result with `structuredContent`, including a JSON-RPC envelope. Any agent can supply this format. Review recomputes the diff and checks the whole proposed file against the saved declarations. Supplied success flags are ignored. Partial fills can help locate remaining work. Review requires all gaps closed before applying.
+
+Use `/review proposed.json` in the TUI. Closing the diff opens confirmation for a successful change. Decline to leave the source intact. Alternatively, use `prover review proposed.json --apply` for a separate human-authorized command. Both paths check for changed source. Keep the trusted specification under version control.
+
+For a built Lake file, pass `dependents: true` to `review_patch`, use `snapshot.branch(source).review(dependents=True)` in Python or run `prover review proposed.json --dependents`. A saved dependent review retains that scope on subsequent CLI or TUI review. An agent can check the full batch without write permission. Look for `result.ok`, `result.files` and the replay results. A proof rejection includes the failing module's `failed_path` and `check.findings`. Keep `repair_declaration` from a `refactor` repair reply so the reviewer can derive the reference from the saved failing theorem. See [scope and restrictions](PROJECTS.md#checking-dependents-and-repairs).
+
+For CI, use the verification result as the gate. The CLI process exit code for `call` reports tool execution. An unresolved goal or failed file check can be a valid result.
+
+```bash
+set -eo pipefail
+prover call check_file '{"path":"Main.lean","against":"Spec.lean"}' --no-model --offline |
+  python -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r["ok"] and r["result"]["ok"] and r["result"]["replayed"] else 1)'
+```
+
+## Programmatic access
+
+The CLI, SDK, RPC and MCP share the tool dispatcher. For MCP, read `isError` and `structuredContent` or the JSON text fallback. For the CLI and SDK, read the outer `ok` and then `result`. A proof attempt has an `outcome` of `verified`, `refuted`, `unresolved`, `cancelled` or `error`. Check `termination` for cooperative time or token limits. These limits act between steps. An in-flight model request can finish over budget. Unknown model prices can yield a zero estimate.
+
+```python
+from pathlib import Path
+from agent import sdk
+
+root = Path.cwd()
+tools = sdk.definitions("anthropic")  # also "openai" or "responses"
+trial = sdk.call("try_proofs", {"path": "Main.lean", "line": 2, "proofs": ["simp"]},
+                 workspace=root, progress=print, cancelled=lambda: False)
+if trial["ok"]:
+    print(trial["result"]["results"])
+
+saved = sdk.Snapshot.open("Main.lean", workspace=root)
+branch = saved.branch(saved.source.replace("sorry", "simp", 1))
+print(branch.diagnostics())
+print(branch.review())
+```
+
+`Snapshot` holds source locally and checks the original revision on inspection, compilation and review. Each branch recompiles in project context. A client may save text and its base digest across restarts. Keep source and proof transcripts private.
+
+When integrating a custom tool loop, filter definitions to the operations your application needs. Decode the model's arguments as an object, authorize the name and arguments, call `sdk.call(name, arguments, workspace=root)`, and return the JSON result using the original tool call ID. Never dispatch a model-generated shell command to handle a tool call.
+
+```bash
+printf '%s\n' '{"id":1,"type":"capabilities"}' \
+  '{"id":2,"type":"tools/call","params":{"name":"problems","arguments":{"difficulty":"easy"}}}' |
+  prover rpc --no-model
+```
+
+RPC preserves the old `tools/list.tools` names. Use `tools/list.schemas` or `capabilities` for the complete registry.
+
+For versioned diagnostics and reusable in-memory branches, see [Lean language server sessions](LSP.md). For exact-name queries, `find_lemmas` puts a visible exact match first. `provenance` parallels `lemmas` with local index module and line information where available. `suggested_imports` only looks for exact names in previously indexed Init, Std and Mathlib modules. These suggestions may be stale. Verify the import in a branch before using it.
+
+## Code Mode and workflows
+
+The [isolated script interpreter](CODEMODE.md) needs Linux with libseccomp. The declarative workflow is available independently.
+
+```bash
+prover codemode --no-model --offline <<'SCRIPT'
+trials = tool("try_proofs", {"path": "Main.lean", "line": 2, "proofs": ["rfl", "simp"]})
+[r["proof"] for r in trials["results"] if r["works"]]
+SCRIPT
+```
+
+The interpreter accepts literals, assignments, indexing, comparisons, conditional expressions, filtered list comprehensions, `search("proof")` and `tool(name, object)`. It has no host Python execution, imports, attribute access or direct filesystem primitives. The limits include 16 tool calls, 2,048 evaluation steps, 16 KiB scripts, bounded JSON results and a cooperative five-minute deadline. Build commands, nested workflows and writes are excluded. Lean processing and provider access still carry the permissions and risks of each invoked tool.
+
+For data-only clients, call `workflow` with `{"steps":[{"name":"problems","arguments":{"difficulty":"easy"}},{"name":"problems","arguments":{"difficulty":{"$ref":"0.problems.0.difficulty"}}}]}`. References address an earlier result starting at index zero. Each call is validated and authorized independently.
+
+## Project checkpoints
+
+See [the two-file demo and approval flow](PROJECTS.md) for `--control`, `--events`, the terminal queue and combined review. See [statement alignment](ALIGNMENT.md) for pinning a human-reviewed theorem. Proof session resumes warn when recorded statement, project configuration or toolchain fingerprints change. Older sessions compare available metadata only.
+
+Save a local `plan.json` with file paths relative to the workspace or standalone statements.
+
+```json
+{"tasks":[
+  {"id":"base","path":"Basic.lean","passage":"Definition 1"},
+  {"id":"main","path":"Main.lean","depends_on":["base"]},
+  {"id":"identity","statement":"theorem ident_demo (n : Nat) : n = n"}
+]}
+```
+
+```bash
+prover project plan.json --plan
+prover project plan.json --workers 2 --no-model --out state.json
+prover project plan.json --resume --no-model --out state.json
+```
+
+Alternatively, pass a folder to check its Lean files. `--fill` proposes checked file candidates without editing the folder. `--skip ID` cancels a task, and dependent tasks wait for verified prerequisites. `--seconds` limits scheduling and requests cooperative cancellation. A project run does not automatically import lemmas from unrelated standalone tasks or merge generated files. Use ordinary Lean imports for dependencies.
+
+Every checkpoint stores task revisions and state. Resume invalidates changed inputs and downstream revisions, rechecks file tasks and validates cached proofs again. Pin statements with `statement_sha256` from the plan, or file inputs with `path_sha256` and `against_sha256`. The source passage is local metadata. Only an explicit `hint` accompanies a standalone statement sent to a model. See [refactoring](REFACTOR.md) and [local pilots](PILOTS.md) for additional workflows.
+
+## Permissions and trust
+
+Use a trusted, dedicated workspace. Lean macros, tactics, dependencies and Lake configuration can execute code while checking a file. The agent's path checks and Code Mode language restrict direct tool access. They do not isolate that project code. For untrusted material, use an isolated machine without credentials. On Linux, `PROVER_SANDBOX=strict` requires working Bubblewrap and fails closed when unavailable. Diagnostic probes may show an installed executable even when the operating system blocks it.
+
+Unattended operations with no saved permissions require grants for shell commands, edits, file writes, model-assisted gap filling, builds, external challenge checks and online Loogle requests. Configure rules with `/permissions` in the terminal app. Explicit rules and the configured mode affect which tools an agent can run. A model-enabled server can send theorem text and hints to its configured provider. Generated MCP entries use `--no-model` by default.
+
+## Reproducible project checks and local exports
+
+From this checkout, `prover project benchmark/projects/dimensions.json --no-model --offline --out dimensions-check.json` checks the pinned physics example. A changed file fails the input hash check. This is a local regression example. Real competition results require an independently sourced and authorized held-out project.
+
+Project tasks use `"split":"private"` by default. Mark approved training files with `"split":"train"` and reserve held-out tasks with `"split":"evaluation"`. The runner rejects mixing training and evaluation files from one Lake project, identical file digests across those splits and duplicate standalone statements across them. This check applies to one manifest. Keep external indexes and corpora separate as well.
+
+Use `--export-traces approved.jsonl` with a new filename to export steps from explicitly marked training files. The exporter requires a successful whole-file check with kernel replay. It skips proposals and private tasks. A row includes the file digest, task revision, split, declaration, line, preceding goals, tactic, following goals, toolchain, package names and `premises`. Each premise records the theorem or axiom name, kind, module and source line when available. The module is null for a local declaration. `proof_steps` and `prover steps FILE --json` return the same premise lists.
+
+Lean looks at assignments to the goals present before each tactic. For instance, `simp` may use `Nat.zero_add` and equality lemmas that never appear in the tactic text. Multiple tactics on a row share a deduplicated list. A compound tactic can include premises from nested steps. A delayed assignment may yield an empty list. The trace does not enumerate all indirect dependencies. Rows may include sensitive mathematical text. Keep them local unless their owners have authorized sharing.

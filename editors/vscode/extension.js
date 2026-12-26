@@ -6,6 +6,7 @@
  */
 
 const { spawn } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
@@ -53,6 +54,22 @@ function difference(before, after) {
   return [head, before.length - tail, after.slice(head, after.length - tail)];
 }
 
+/** Prover marks the replacement in UTF-8 bytes. VS Code counts UTF-16 units.
+ * Refuse stale results and edits that do not cover exactly the selected gap. */
+function applySuggestion(source, digest, edit, gap) {
+  if (createHash("sha256").update(source).digest("hex") !== digest || !edit) return;
+  const { start, stop, text } = edit;
+  const bytes = Buffer.from(source);
+  const at = Buffer.byteLength(source.slice(0, gap));
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(stop) ||
+      start < 0 || start > at || stop !== at + 5 || stop > bytes.length ||
+      source.slice(gap, gap + 5) !== "sorry" || typeof text !== "string" || !text.trim()) return;
+  const head = bytes.subarray(0, start).toString();
+  if (!Buffer.from(head).equals(bytes.subarray(0, start))) return;
+  if (!/^(?:exact\s+|\s*)$/.test(bytes.subarray(start, at).toString())) return;
+  return head + text + bytes.subarray(stop).toString();
+}
+
 function activate(context) {
   const log = vscode.window.createOutputChannel(SOURCE);
   const marks = vscode.languages.createDiagnosticCollection("prover");
@@ -66,7 +83,8 @@ function activate(context) {
    */
   function run(args, cwd, token, progress) {
     const command = settings().get("command", "prover");
-    log.appendLine(`\n> ${[command, ...args].join(" ")}`);
+    const tool = args[0] === "call";
+    log.appendLine(`\n> ${[command, ...(tool ? args.slice(0, 2) : args)].join(" ")}`);
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, { cwd });
       let out = "";
@@ -91,6 +109,11 @@ function activate(context) {
         stop.dispose();
         if (token.isCancellationRequested) return resolve(null);
         try {
+          if (tool) {
+            const reply = JSON.parse(out);
+            if (code !== 0 || !reply.ok || !reply.result) return reject(new Error(reply.error || "Tool call failed."));
+            return resolve({ found: reply.result, done: true });
+          }
           if (code !== 0 && code !== 1) throw new Error("no answer");
           resolve({ found: args.includes("--json") ? JSON.parse(out) : out, done: code === 0 });
         } catch {
@@ -168,7 +191,7 @@ function activate(context) {
 
   async function fill(document, line) {
     const target = line === undefined ? document.fileName : `${document.fileName}:${line + 1}`;
-    const model = settings().get("useModel", true) ? [] : ["--no-model"];
+    const model = settings().get("useModel", false) ? [] : ["--no-model"];
     const answer = await work(document, line === undefined ? "filling all gaps" : `filling the gap in line ${line + 1}`,
       ["fill", target, "--dry-run", "--json", ...model]);
     if (!answer) return;
@@ -210,6 +233,113 @@ function activate(context) {
     const say = answer.done ? vscode.window.showInformationMessage : vscode.window.showWarningMessage;
     const first = answer.found.trim().split("\n")[0].replace(document.fileName, path.basename(document.fileName));
     if (await say(`${SOURCE}: ${first}`, "Show details")) log.show(true);
+  }
+
+  const call = (document, title, name, args) => work(document, title,
+    ["call", name, JSON.stringify({ path: path.basename(document.fileName), ...args }), "--no-model", "--offline"]);
+
+  async function suggest(document, line, mode = "suggest") {
+    const text = document.getText();
+    const version = document.version;
+    const unchanged = () => !document.isClosed && document.version === version && document.getText() === text;
+    const changed = () => vscode.window.showWarningMessage(`${SOURCE}: the file changed. Run again for the current goal.`);
+    const gaps = gapsIn(text).filter((at) => document.positionAt(at).line === line);
+    if (gaps.length !== 1) {
+      return void vscode.window.showInformationMessage(`${SOURCE}: choose a line with exactly one sorry.`);
+    }
+    const digest = createHash("sha256").update(text).digest("hex");
+    async function tryProofs(proofs) {
+      if (!unchanged()) return void changed();
+      const trial = await call(document, "checking tactics", "try_proofs", { line: line + 1, proofs });
+      if (!trial) return;
+      if (!unchanged() || trial.before !== text || trial.found.base_sha256 !== digest) return void changed();
+      return trial.found;
+    }
+
+    let proofs = ["rfl", "assumption", "simp", "omega", "ring", "linarith", "aesop", "grind"];
+    if (mode === "custom") {
+      const tactic = await vscode.window.showInputBox({
+        title: "Check a tactic at this gap",
+        prompt: "Lean will try this tactic before you choose whether to insert it.",
+        placeHolder: "simpa using Nat.lt_succ_self n",
+        validateInput: (input) => !input.trim() || input.length > 2000 || /\b(?:sorry|admit)\b/.test(input)
+          ? "Enter a tactic of up to 2,000 characters without sorry or admit." : undefined,
+      });
+      if (!tactic?.trim()) return;
+      proofs = [tactic.trim()];
+    }
+    if (mode === "lemmas") {
+      const trial = await tryProofs(["assumption"]);
+      if (!trial) return;
+      const query = trial.goals?.[0];
+      if (!query) return void vscode.window.showInformationMessage(`${SOURCE}: no goal found.`);
+      const answer = await call(document, "finding lemmas", "find_lemmas", { query });
+      if (!answer) return;
+      if (!unchanged() || answer.before !== text) return void changed();
+      const lemmas = answer.found.lemmas;
+      log.appendLine([query, ...lemmas].join("\n\n"));
+      if (!lemmas.length) return void vscode.window.showInformationMessage(`${SOURCE}: no related lemmas in this file's imports.`);
+      // Keep the full signatures in Output. Only plain Lean identifiers enter a tactic.
+      const options = [];
+      for (const signature of lemmas) {
+        const name = signature.split(/\s/)[0];
+        if (/^[\p{L}_][\p{L}\p{N}_'?!]*(?:\.[\p{L}_][\p{L}\p{N}_'?!]*)*$/u.test(name)) {
+          options.push({ label: name, detail: signature });
+        }
+      }
+      if (!options.length) return log.show(true);
+      const choice = await vscode.window.showQuickPick(options, {
+        title: query.split("\n").at(-1), placeHolder: "Choose a lemma to try with Lean", matchOnDetail: true,
+      });
+      if (!choice) return;
+      const name = choice.label;
+      proofs = [`exact ${name}`, `apply ${name}`, `simpa using ${name}`, `simp only [${name}]`];
+    }
+    const trial = await tryProofs(proofs);
+    if (!trial) return;
+    const choices = [];
+    log.appendLine((trial.goals || []).join("\n"));
+    for (const row of trial.results) {
+      if (!row.works || row.goals?.length) {
+        log.appendLine([row.proof, row.error, row.hint, ...(row.goals || [])].filter(Boolean).join("\n"));
+        continue;
+      }
+      if (!proofs.includes(row.proof)) continue;
+      const replacement = row.replacement?.text;
+      if (![row.proof, `by ${row.proof}`, `(by ${row.proof})`, `(${row.proof})`].includes(replacement)) continue;
+      const after = applySuggestion(text, digest, row.replacement, gaps[0]);
+      if (after) choices.push({ label: row.proof, detail: after.split("\n")[line].trim(), after });
+    }
+    if (!choices.length) {
+      const action = await vscode.window.showInformationMessage(`${SOURCE}: no tactic closed this gap.`, "Show details", "Try a tactic");
+      if (action === "Show details") log.show(true);
+      if (action === "Try a tactic" && unchanged()) return suggest(document, line, "custom");
+      return;
+    }
+    const item = await vscode.window.showQuickPick(choices, {
+      title: trial.goals?.[0]?.split("\n").at(-1), placeHolder: "Insert a tactic Lean accepted for this gap",
+    });
+    if (!item) return;
+    // A watcher can lag an external edit while the picker is open.
+    const disk = await fs.readFile(document.fileName).catch(() => null);
+    if (!disk || createHash("sha256").update(disk).digest("hex") !== digest || !unchanged()) return void changed();
+    if (await put(document, text, item.after)) marks.delete(document.uri);
+    else vscode.window.showWarningMessage(`${SOURCE}: VS Code could not apply this suggestion.`);
+  }
+
+  async function showSteps(document, position) {
+    const answer = await call(document, "reading proof steps", "proof_steps", { line: position.line + 1 });
+    if (!answer || document.getText() !== answer.before) return;
+    if (!answer.found.proofs.length) {
+      return void vscode.window.showInformationMessage(`${SOURCE}: place the cursor inside a theorem to see its proof steps.`);
+    }
+    for (const proof of answer.found.proofs) {
+      log.appendLine(proof.name);
+      for (const row of proof.rows) {
+        log.appendLine([`${row.line}  ${row.code}`, ...row.goals, ...row.errors].join("\n"));
+      }
+    }
+    log.show(true);
   }
 
   async function shorten(document, position) {
@@ -269,7 +399,10 @@ function activate(context) {
         .find((l) => l >= range.start.line && l <= range.end.line);
       if (line === undefined) return [];
       return [action("Fill this gap with Prover", "prover.fill", line),
-        action("Look for a counterexample with Prover", "prover.disprove", line)];
+        action("Look for a counterexample with Prover", "prover.disprove", line),
+        action("Suggest checked tactics", "prover.suggestTactics", line),
+        action("Try a tactic at this gap", "prover.tryTactic", line),
+        action("Find lemmas for this goal", "prover.findLemmas", line)];
     },
   };
 
@@ -283,8 +416,12 @@ function activate(context) {
     command("prover.disprove", (document, at) => disprove(document, gapLine(document, at.line))),
     command("prover.check", check),
     command("prover.shorten", shorten),
+    command("prover.suggestTactics", (document, at) => suggest(document, at.line)),
+    command("prover.tryTactic", (document, at) => suggest(document, at.line, "custom")),
+    command("prover.findLemmas", (document, at) => suggest(document, at.line, "lemmas")),
+    command("prover.steps", showSteps),
     command("prover.status", status),
   );
 }
 
-module.exports = { activate, gapsIn, theoremAt, difference };
+module.exports = { activate, gapsIn, theoremAt, difference, applySuggestion };

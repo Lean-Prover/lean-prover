@@ -77,10 +77,56 @@ def split_signature(statement: str) -> str:
 # LLM-generated Lean is arbitrary code the harness executes. PROVER_SANDBOX
 # wraps every compile in a restricted profile: filesystem read-only except
 # the project .lake dir, no network (bwrap), private /tmp. Opt-in because it
-# needs bubblewrap or landrun installed; a missing tool degrades to direct
-# execution with a one-time warning rather than breaking the loop.
+# needs bubblewrap or landrun installed. Strict mode requires bubblewrap.
 
 _warned_missing: set[str] = set()
+
+
+def child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Pass toolchain paths and locale to project code, keeping credentials out.
+
+    Providers may read keys from arbitrary environment variables, so a list of
+    key names to strip would not suffice.
+    """
+    safe = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+        "TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC", "USERPROFILE",
+        "ELAN_HOME", "ELAN_TOOLCHAIN", "ELAN_RECURSION_COUNT", "LEAN", "LEAN_PATH",
+        "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_AR", "LEAN_CC", "LEAN_NUM_THREADS",
+        "LAKE", "LAKE_HOME", "LAKE_PKG_URL_MAP", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+    }
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items() if key in safe}
+
+
+def strict_sandbox() -> bool:
+    return os.environ.get("PROVER_SANDBOX", "").strip().lower() == "strict"
+
+
+def _strict_command(cmd: list[str], cwd: Path) -> list[str]:
+    """An offline namespace with a read-only project and writable build areas."""
+    import shutil
+
+    executable = shutil.which("bwrap")
+    if not executable:
+        raise OSError("PROVER_SANDBOX=strict requires bubblewrap (bwrap). No command was run.")
+    root = cwd.resolve(strict=True)
+    if root in (Path("/"), Path.home().resolve()):
+        raise OSError("strict sandbox needs a project directory below the filesystem or home root")
+    wrapper = [executable, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+               "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+    elan = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan").absolute()
+    for folder in (Path("/usr"), Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"),
+                   Path("/etc/ld.so.cache"), elan, Path(__file__).resolve().parent / "leantools", root):
+        if folder.exists():
+            wrapper += ["--ro-bind", str(folder), str(folder)]
+    for name in (".lake", "tmp"):
+        folder = root / name
+        if folder.is_symlink():
+            raise OSError(f"strict sandbox refuses a symlink for {folder}")
+        folder.mkdir(exist_ok=True)
+        wrapper += ["--bind", str(folder), str(folder)]
+    return [*wrapper, "--chdir", str(root), "--", *cmd]
 
 
 def _warn_once(tool: str) -> None:
@@ -95,9 +141,11 @@ def _warn_once(tool: str) -> None:
 def sandbox_cmd(cmd: list[str], cwd: Path, mode: str | None = None) -> list[str]:
     """Prefix cmd with the configured sandbox wrapper (plain list transform).
 
-    mode: PROVER_SANDBOX value — 'bwrap', 'landrun', or unset/'off'.
+    Strict mode never falls back, even when a helper requests a bypass.
     """
     mode = (mode if mode is not None else os.environ.get("PROVER_SANDBOX", "")).strip().lower()
+    if mode == "strict" or strict_sandbox():
+        return _strict_command(cmd, cwd)
     if not mode or mode in ("off", "0", "none"):
         return cmd
     import shutil
@@ -206,13 +254,15 @@ def run_group(cmd: list[str], cwd: Path, timeout: float, env: dict[str, str] | N
         proc = subprocess.Popen(
             sandbox_cmd(cmd, cwd, sandbox),
             cwd=cwd,
-            env=env,
+            env=child_env(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
     except OSError as exc:
+        if strict_sandbox() or sandbox == "strict":
+            return -1, "", f"(strict sandbox failed: {exc})"
         # Missing `lake`/sandbox wrapper (or the sandbox refused to launch):
         # degrade to a failure result instead of killing the whole run.
         return -1, "", f"(failed to launch: {exc})"

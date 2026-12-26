@@ -319,9 +319,19 @@ def test_status_shows_thinking_level(registry, session) -> None:
 
 
 def test_registry_command_count(registry) -> None:
-    """37 built-ins (28 prover incl. settings/local + 9 Tau-parity: tree, fork,
+    """39 built-ins (30 prover incl. settings/local + 9 Tau-parity: tree, fork,
     login, logout, skills, contexts, tools, stats, update)."""
-    assert len(registry.list_commands()) == 37
+    assert len(registry.list_commands()) == 39
+
+
+def test_project_opens_checkpoint(registry, session):
+    assert registry.execute(session, "/project").project_file == "prover-project.json"
+    assert registry.execute(session, "/project run one.json").project_file == "run one.json"
+
+
+def test_review_opens_candidate(registry, session):
+    assert registry.execute(session, "/review proof.json").review_file == "proof.json"
+    assert registry.execute(session, "/review").message.startswith("Usage")
 
 
 def test_command_result_defaults(registry, session) -> None:

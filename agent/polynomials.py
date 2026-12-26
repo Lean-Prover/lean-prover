@@ -244,6 +244,46 @@ def whole(p: Poly) -> Poly:
 
 # ---- certificates ----
 
+def _scaled_square(p: Poly) -> Poly | None:
+    """Recover a positive multiple of a polynomial square by leading terms.
+
+    Products can collide when grouping into quadratic variables. For example
+    x²y² can come from either (xy)² or x² times y². Work on the expanded
+    polynomial directly, requiring an exact zero remainder.
+    """
+    if len(p) > 80 or degree(p) > 12 or degree(p) % 2:
+        return None
+    names = variables(p)
+    if len(names) > 8:
+        return None
+
+    def order(m):
+        return (len(m), *(m.count(v) for v in names))
+
+    lead = max(p, key=order)
+    scale = p[lead]
+    root = lead[::2]
+    if scale <= 0 or tuple(sorted(root + root)) != lead:
+        return None
+    form = {root: Fraction(1)}
+    for _ in range(16):
+        rest = add(p, mul(form, form), -scale)
+        if not rest:
+            return form
+        top = max(rest, key=order)
+        term = list(top)
+        for v in root:
+            if v not in term:
+                return None
+            term.remove(v)
+        coefficient = rest[top] / (2 * scale)
+        if (tuple(term) in form or coefficient.numerator.bit_length() > 128
+                or coefficient.denominator.bit_length() > 128):
+            return None
+        form[tuple(term)] = coefficient
+    return None
+
+
 def squares(p: Poly) -> tuple[list[Poly], Fraction] | None:
     """For a quadratic polynomial that has a lower bound: linear forms l and a
     number c, so that p is c plus positive multiples of the l².
@@ -253,6 +293,8 @@ def squares(p: Poly) -> tuple[list[Poly], Fraction] | None:
     if degree(p) > 2:
         grouped = _grouped(p)
         found = squares(grouped[0]) if grouped else None
+        if not found and (form := _scaled_square(p)):
+            return [form], Fraction(0)
         return ([{grouped[1].get(m[0], m) if m else m: c for m, c in form.items()} for form in found[0]], found[1]) if found else None
     if degree(p) != 2:
         return None

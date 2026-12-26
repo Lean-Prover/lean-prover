@@ -17,20 +17,36 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .paths import ProverPaths
 from .provider_config import (
     NO_KEY,
+    OpenAICompatibleConfig,
     ProviderConfig,
     load_provider_settings,
     provider_config_for_url,
     provider_config_from_name,
+    require_provider,
 )
-from .settings import keep_damaged_copy
+from .settings import get, keep_damaged_copy
 
 DEFAULT_MODEL = "gpt-4o"
+_provider_override: ContextVar[ProviderConfig | None] = ContextVar("provider", default=None)
+
+
+@contextmanager
+def provider_scope(name: str):
+    """Pin a provider for this caller without modifying process settings."""
+    config = require_provider(name)
+    token = _provider_override.set(config)
+    try:
+        yield config
+    finally:
+        _provider_override.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +64,7 @@ class ModelProfile:
     context_window: int | None = None
     cost_in: float | None = None
     cost_out: float | None = None
+    provider: str = ""
 
     @property
     def display(self) -> str:
@@ -62,6 +79,7 @@ class ModelProfile:
             "context_window": self.context_window,
             "cost_in": self.cost_in,
             "cost_out": self.cost_out,
+            "provider": self.provider,
         }
 
     @classmethod
@@ -88,6 +106,7 @@ class ModelProfile:
             context_window=_int(data.get("context_window")),
             cost_in=_float(data.get("cost_in")),
             cost_out=_float(data.get("cost_out")),
+            provider=str(data.get("provider") or "").strip(),
         )
 
 
@@ -202,8 +221,10 @@ def profile_for(name: str) -> ModelProfile | None:
     provider = provider_for_model(name)
     if provider is None:
         return None
-    profile = _stored_profile(name) or ModelProfile(
-        name=provider.name, context_window=provider.max_context_window)
+    profile = _stored_profile(name)
+    if (profile is None or (profile.provider and profile.provider != provider.name)
+            or (not profile.provider and profile.base_url and profile.base_url != provider.base_url)):
+        profile = ModelProfile(name=name, context_window=provider.max_context_window)
     # NO_KEY rather than "": nothing downstream may then substitute a key
     # that belongs to another host.
     return replace(profile, base_url=provider.base_url,
@@ -213,17 +234,24 @@ def profile_for(name: str) -> ModelProfile | None:
 def provider_for_model(name: str) -> ProviderConfig | None:
     """Endpoint, key and API dialect for a model; None means the env endpoint.
 
-    A stored profile wins, then a provider of that name, then the provider the
+    An explicit provider wins, then a stored profile, a provider of that name and the provider the
     model family belongs to (gpt→openai, claude→anthropic, glm→particle).
     """
+    if override := _provider_override.get():
+        return override
+    if selected := get("provider").strip():
+        return require_provider(selected)
     stored = _stored_profile(name)
     if stored is not None:
-        # "/model x@provider" stores the provider's address without its key, so
-        # look that provider up again. At any other address a missing key means
-        # OPENAI_API_KEY (documented in the README).
+        if stored.provider:
+            return require_provider(stored.provider)
+        # Legacy profiles name an endpoint directly. Only use a vendor key
+        # when the endpoint belongs to that vendor or the paired env URL.
         home = provider_config_for_url(stored.base_url) if stored.base_url else _family_provider(name)
-        base = home or ProviderConfig(name=name, env_key="OPENAI_API_KEY")
-        return replace(base, name=name, base_url=stored.base_url or base.base_url,
+        base = home or ProviderConfig(
+            name=name, compat=OpenAICompatibleConfig(
+                thinking_format="qwen" if stored.base_url and name.lower().startswith("qwen") else None))
+        return replace(base, base_url=stored.base_url or base.base_url,
                        api_key=stored.api_key or base.api_key,
                        max_context_window=stored.context_window)
     return provider_config_from_name(name) or _family_provider(name)
@@ -246,6 +274,18 @@ def _family_provider(name: str) -> ProviderConfig | None:
     if builtin is None or (env_url and env_url.rstrip("/") != builtin.base_url.rstrip("/")):
         return None
     return builtin
+
+
+def selection_warning(name: str, provider: str | None = None) -> str:
+    """Explain when a saved model choice would be hidden by a higher setting."""
+    if os.getenv("PROVER_MODEL") and name != os.getenv("PROVER_MODEL"):
+        return "PROVER_MODEL overrides saved model choices. Unset it to switch."
+    selected = get("provider").strip()
+    if not provider and (stored := _stored_profile(name)):
+        provider = stored.provider
+    if selected and provider and selected != provider:
+        return f"The configured provider {selected} overrides this selection. Check PROVER_PROVIDER and user settings."
+    return ""
 
 
 def _stored_profile(name: str) -> ModelProfile | None:

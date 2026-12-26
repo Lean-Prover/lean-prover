@@ -22,6 +22,10 @@
       { "command": "prover.disprove", "title": "Look for a counterexample at the cursor", "category": "Prover" },
       { "command": "prover.check", "title": "Check this file", "category": "Prover" },
       { "command": "prover.shorten", "title": "Shorten the proof at the cursor", "category": "Prover" },
+      { "command": "prover.suggestTactics", "title": "Suggest checked tactics at the cursor", "category": "Prover" },
+      { "command": "prover.tryTactic", "title": "Check a tactic at the cursor", "category": "Prover" },
+      { "command": "prover.findLemmas", "title": "Find lemmas for the goal at the cursor", "category": "Prover" },
+      { "command": "prover.steps", "title": "Show proof steps and goals at the cursor", "category": "Prover" },
       { "command": "prover.status", "title": "Show a map of what this project still has to prove", "category": "Prover" }
     ],
     "menus": {
@@ -31,6 +35,10 @@
         { "command": "prover.disprove", "when": "editorLangId =~ /^lean4?$/" },
         { "command": "prover.check", "when": "editorLangId =~ /^lean4?$/" },
         { "command": "prover.shorten", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.suggestTactics", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.tryTactic", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.findLemmas", "when": "editorLangId =~ /^lean4?$/" },
+        { "command": "prover.steps", "when": "editorLangId =~ /^lean4?$/" },
         { "command": "prover.status", "when": "editorLangId =~ /^lean4?$/" }
       ]
     },
@@ -45,8 +53,9 @@
         },
         "prover.useModel": {
           "type": "boolean",
-          "default": true,
-          "description": "Ask the model when Lean's own automation does not fill a gap. Without a key only automation is used."
+          "default": false,
+          "scope": "machine",
+          "description": "Allow Prover to ask the configured model when Lean automation leaves a gap. Local servers can run without an API key."
         }
       }
     }

@@ -69,6 +69,8 @@ def test_fill_gaps_reports_every_gap_and_writes_only_when_asked(file) -> None:
 def test_try_proofs_explains_each_attempt(file) -> None:
     works, unknown, open_goal = call("try_proofs", path=str(file), line=10, proofs=[
         "simp only [Demo.twice] at h\nomega", "exact Nat.add_right_cancell h", "apply Eq.symm"])["results"]
+    replacement = works.pop("replacement")
+    assert replacement["start"] < replacement["stop"] and "omega" in replacement["text"]
     assert works == {"proof": "simp only [Demo.twice] at h\nomega", "works": True}
     assert not unknown["works"]
     assert "add_right_cancell" in unknown["error"] and "Nat.add_right_cancel" in unknown["hint"]
@@ -253,7 +255,8 @@ def test_tools_that_prove(client, monkeypatch) -> None:
     assert len(listed) == 28 and {p["difficulty"] for p in listed} == {"hard"}
     client.send(id=5, method="tools/list")
     offered = client.wait(lambda m: m.get("id") == 5)["result"]["tools"]
-    assert {t["name"] for t in offered} == {t["name"] for t in mcp.TOOLS} and len(offered) == 11
+    assert {t["name"] for t in offered} == {t["name"] for t in mcp.TOOLS}
+    assert {"proof_steps", "code_mode", "formalize", "review_patch"} <= {t["name"] for t in offered}
 
 
 def test_every_file_tool_is_offered_with_a_schema() -> None:

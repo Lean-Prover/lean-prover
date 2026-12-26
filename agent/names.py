@@ -218,6 +218,28 @@ class Names:
         have = {name: state for _, name, state in self._rows("SELECT * FROM modules")}
         return [m for m in modules if have.get(m) != states.get(m, "")]
 
+    def origins(self, names: Sequence[str]) -> dict[str, dict]:
+        """Declaration locations in this file's imported modules only."""
+        if not names:
+            return {}
+        placeholders = ", ".join("?" for _ in names)
+        rows = self._rows("SELECT lemmas.name, modules.name, first, last FROM lemmas "
+                          "JOIN modules ON modules.id = lemmas.module "
+                          f"WHERE {self._visible} AND lemmas.name IN ({placeholders})", *names)
+        return {name: {"module": module, "first_line": first, "last_line": last} for name, module, first, last in rows}
+
+    def missing_imports(self, name: str) -> list[str]:
+        """Exact-name hints for standard library modules seen in other imports.
+
+        Remain local to this project's index. Exclude project and arbitrary
+        package declarations outside the requested file's visible scope.
+        """
+        if not re.fullmatch(r"[\w'.]+", name):
+            return []
+        rows = self._rows("SELECT DISTINCT modules.name FROM lemmas JOIN modules ON modules.id = lemmas.module "
+                          f"WHERE NOT ({self._visible}) AND lemmas.name = ? ORDER BY modules.name", name)
+        return [m for m, in rows if re.fullmatch(r"(?:Init|Std|Mathlib)(?:\.[\w']+)+", m)][:8]
+
     def __contains__(self, name: str) -> bool:
         wanted = " AND ".join(words(name))
         return bool(wanted) and bool(self._ask("names", "AND lemmas.name = ? LIMIT 1", wanted, name))

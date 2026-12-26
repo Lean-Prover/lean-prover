@@ -1,0 +1,30 @@
+{
+  "name": "lean-prover-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Node clients for Lean Prover over stdio and authenticated loopback HTTP",
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc --strict --types node --declaration --target es2022 --module commonjs --outDir dist test.ts stdio.ts",
+    "test": "node dist/test.js && node stdio.test.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./stdio": {
+      "types": "./dist/stdio.d.ts",
+      "default": "./dist/stdio.js"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "26.2.0",
+    "typescript": "5.9.3"
+  }
+}

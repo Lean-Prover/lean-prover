@@ -27,13 +27,14 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .lean import busy, kill_group, run_group, sandbox_cmd
+from .lean import busy, child_env, kill_group, run_group, sandbox_cmd, strict_sandbox
 
 TOOL = Path(__file__).resolve().parent / "leantools" / "ProverTool.lean"
 _LAKEFILES = ("lakefile.toml", "lakefile.lean")
 PLAIN_SETUP = {"isModule": False, "importArts": {}, "dynlibs": [], "plugins": [], "options": {}}
 _lock = threading.Lock()
 _projects: dict[tuple, Project] = {}
+_generations: dict[Path, int] = {}
 
 
 class LeanToolError(RuntimeError):
@@ -153,13 +154,57 @@ def find_root(path: Path) -> Path:
     return bundled_root()
 
 
+def _configuration(root: Path) -> tuple:
+    state = []
+    for name in (*_LAKEFILES, "lake-manifest.json", "lean-toolchain"):
+        try:
+            info = (root / name).stat()
+            state.append((name, info.st_ino, info.st_size, info.st_mtime_ns))
+        except FileNotFoundError:
+            pass
+    return tuple(state)
+
+
+def build_state(root: Path) -> tuple:
+    """Identity of locally compiled imports, including external Lake rebuilds."""
+    artifacts = hashlib.sha256()
+    base = root / ".lake/build/lib/lean"
+    for directory, inner, files in os.walk(base):
+        inner.sort()
+        for name in sorted(files):
+            if name.endswith((".olean", ".olean.private", ".olean.server")):
+                path = Path(directory, name)
+                stat = path.stat()
+                artifacts.update(str((path, stat.st_ino, stat.st_size, stat.st_mtime_ns)).encode())
+    with _lock:
+        generation = _generations.get(root, 0)
+    return generation, _configuration(root), artifacts.digest()
+
+
+def invalidate_project(root: Path) -> None:
+    """Forget workers and Lake settings for one project, even after a partial build."""
+    with _changed:
+        _generations[root] = _generations.get(root, 0) + 1
+        for key in list(_projects):
+            if key[0] == root:
+                del _projects[key]
+        retired = [h for h in _idle if h.key[0] == root]
+        for helper in retired:
+            _idle.remove(helper)
+        for helper in _busy:
+            if helper.key[0] == root:
+                helper.retired = True
+        _changed.notify_all()
+    for helper in retired:
+        helper.close()
+
+
 def open_project(path: Path) -> Project:
     """Ask Lake how to run Lean for `path`. Cached until the project changes."""
     root = find_root(path)
-    stamp = tuple(f.stat().st_mtime_ns if (f := root / name).exists() else 0
-                  for name in (*_LAKEFILES, "lake-manifest.json", "lean-toolchain"))
-    key = (root, stamp)
+    stamp = _configuration(root)
     with _lock:
+        key = (root, stamp, strict_sandbox(), _generations.get(root, 0))
         if key in _projects:
             return _projects[key]
     if not root.is_dir():
@@ -170,8 +215,10 @@ def open_project(path: Path) -> Project:
         if "failed to launch" in err:
             raise LeanToolError("`lake` was not found: install Lean from https://lean-lang.org/install/")
         raise LeanToolError(f"Lake could not open the project in {root}:\n{err.strip()[-1500:]}")
-    project = Project(root, {**os.environ, **env}, env["LEAN"])
+    project = Project(root, child_env({**os.environ, **env}), env["LEAN"])
     with _lock:
+        if _generations.get(root, 0) != key[-1]:
+            raise LeanToolError("project rebuilt while opening, retry")
         _projects[key] = project
     return project
 
@@ -266,7 +313,8 @@ def file_lock(path: Path) -> Iterator[None]:
 def _tool_dir(project: Project) -> Path:
     """Compile the helper once per Lean version; later runs load it at once."""
     stamp = hashlib.sha256(TOOL.read_bytes() + project.lean.encode()).hexdigest()[:20]
-    home = _cache_dir() / stamp
+    # Strict workers cannot access the user's cache or write artifacts to it.
+    home = (project.root / ".lake" / "prover" if strict_sandbox() else _cache_dir()) / stamp
     olean = home / "ProverTool.olean"
     if olean.exists():
         return home
@@ -276,7 +324,8 @@ def _tool_dir(project: Project) -> Path:
             return home
         (home / "Run.lean").write_text("import ProverTool\n", encoding="utf-8")
         partial = home / f"partial-{os.getpid()}.olean"
-        # Our own code: no sandbox, which could not write to the cache.
+        # Legacy sandboxes cannot write to the user cache. Strict mode always
+        # runs the project's compiler inside its own namespace.
         code, out, err = run_group([project.lean, f"--root={TOOL.parent}", "-o", str(partial), str(TOOL)],
                                    project.root, 600, project.env, sandbox="off")
         if code != 0:
@@ -306,10 +355,11 @@ class _Helper:
     def __init__(self, project: Project, home: Path) -> None:
         path = os.pathsep.join(filter(None, [str(home), project.env.get("LEAN_PATH", "")]))
         self.key = (project.root, home)
+        self.retired = False
         self.requests = 0
         self.process = subprocess.Popen(
             sandbox_cmd([project.lean, "--run", str(home / "Run.lean"), "--serve"], project.root), cwd=project.root,
-            env={**project.env, "LEAN_PATH": path}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=child_env({**project.env, "LEAN_PATH": path}), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", start_new_session=True)
 
     def ask(self, asked: Path, answered: Path, timeout: float) -> bool:
@@ -364,10 +414,13 @@ def _borrow(project: Project, home: Path) -> _Helper | None:
     the next one that finishes its work: too many would exhaust the memory."""
     if os.name == "nt" or os.environ.get("PROVER_LEAN_SERVER", "1") == "0":
         return None
+    state = build_state(project.root)
     spare = None
     with _changed:
         while True:
-            helper = next((h for h in _idle if h.key == (project.root, home)), None)
+            if _generations.get(project.root, 0) != state[0]:
+                raise LeanToolError("project rebuilt while waiting for Lean, retry")
+            helper = next((h for h in _idle if h.key == (project.root, home) and h.state == state), None)
             if helper is not None:
                 _idle.remove(helper)
                 break
@@ -379,6 +432,7 @@ def _borrow(project: Project, home: Path) -> _Helper | None:
                 spare = _idle.pop(0)        # it serves another project
             try:
                 helper = _Helper(project, home)
+                helper.state = state
             except OSError:
                 helper = None
             break
@@ -401,6 +455,7 @@ def _give_back(helper: _Helper, usable: bool) -> None:
     usable = usable and not _worn(helper)
     with _changed:
         _busy.discard(helper)
+        usable = usable and not getattr(helper, "retired", False)
         if usable:
             _idle.append(helper)
         _changed.notify_all()

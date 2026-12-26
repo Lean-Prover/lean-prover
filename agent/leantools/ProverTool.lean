@@ -2297,6 +2297,26 @@ unsafe def signatures (cache : Cache) (request : Json) : IO Json := do
 
 /-! ### Watching a proof -/
 
+/-- Named theorem and axiom constants in the proof terms assigned to input goals.
+This includes lemmas introduced by automation. Leave unassigned goals alone. -/
+def stepPremises (ctx : ContextInfo) (i : TacticInfo) : Array Json := Id.run do
+  let mut seen : NameSet := {}
+  let mut out := #[]
+  for goal in i.goalsBefore do
+    let some proof := i.mctxAfter.getExprAssignmentCore? goal | continue
+    let proof := (instantiateMVarsCore i.mctxAfter proof).1
+    for c in proof.getUsedConstants do
+      if seen.contains c then continue
+      seen := seen.insert c
+      let some info := ctx.env.find? c | continue
+      let kind := kindOf info
+      if kind != "theorem" && kind != "axiom" then continue
+      let mod := (ctx.env.getModuleIdxFor? c).bind fun j => ctx.env.header.moduleNames[j.toNat]?
+      out := out.push <| Json.mkObj [
+        ("name", (privateToUserName c).toString), ("kind", kind),
+        ("module", Lean.toJson (mod.map toString)), ("line", Lean.toJson (lineOf ctx.env c))]
+  return out
+
 /-- Every tactic of every proof of a file as it was written, in source order, with
 the goals before it, and what is left when a proof ends. `within` and `decl` limit
 this to some declarations. -/
@@ -2332,6 +2352,7 @@ unsafe def steps (cache : Cache) (request : Json) : IO Json := do
     for step in ordered do
       let ((start, stop), ctx, i) := step
       shown := shown.push <| Json.mkObj [("start", start), ("stop", stop),
+        ("premises", .arr (stepPremises ctx i)),
         ("goals", Lean.toJson (← goals ctx i.mctxBefore i.goalsBefore))]
       if stop > last.1.2 then last := step
     let (_, ctx, i) := last

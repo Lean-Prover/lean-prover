@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from contextlib import contextmanager
 
 from ..cli_coding import add_chat_options
 from .common import _lazy_main
@@ -21,10 +22,15 @@ def cli(argv: list[str] | None = None) -> None:
     ap = _build_parser()
 
     args = ap.parse_args(argv)
-    if args.cmd is None:
-        return _m.cmd_tui(argparse.Namespace(parallel=1))
+    if getattr(args, "problems", None) == "benchmark/problems.json" and not os.path.isfile(args.problems):
+        from ..bundled import ROOT
+
+        args.problems = str(ROOT / args.problems)
     try:
-        rc = args.fn(args)
+        if args.cmd is None:
+            return _m.cmd_tui(argparse.Namespace(parallel=1))
+        with _run_options(args):
+            rc = args.fn(args)
         sys.stdout.flush()
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # `prover usage | head`
@@ -33,6 +39,44 @@ def cli(argv: list[str] | None = None) -> None:
         print(f"prover {args.cmd}: {exc}", file=sys.stderr)
         rc = 2
     sys.exit(rc)
+
+
+@contextmanager
+def _run_options(args):
+    """Set process defaults once at the CLI boundary, including worker threads."""
+    if args.cmd == "login":
+        from ..provider_config import offline
+
+        if offline():
+            raise ValueError("login unavailable offline")
+    if not getattr(args, "ai_options", False):
+        yield
+        return
+    selected = {"PROVER_PROVIDER": getattr(args, "provider", None),
+                "PROVER_MODEL": getattr(args, "model", None),
+                "PROVER_OFFLINE": "1" if args.offline else None,
+                "PROVER_NO_MODEL": "1" if getattr(args, "no_model", False) else None}
+    updates = {k: v for k, v in selected.items() if v}
+    previous = {k: os.environ.get(k) for k in updates}
+    workspace = getattr(args, "workspace", None) if args.cmd in ("mcp", "rpc", "acp", "call", "codemode") else None
+    cwd = os.getcwd()
+    try:
+        if workspace:
+            os.chdir(workspace)
+        os.environ.update(updates)
+        if selected["PROVER_PROVIDER"]:
+            from ..provider_config import require_provider
+
+            require_provider(selected["PROVER_PROVIDER"])
+        yield
+    finally:
+        if workspace:
+            os.chdir(cwd)
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -73,7 +117,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hint", default="", help="advice for the model, such as 'use induction on n'")
     p.add_argument("--context", action="append", metavar="FILE",
                    help="file the model should read first, such as a paper proof (repeatable)")
-    p.add_argument("--models", default=None, metavar="A,B",
+    choice = p.add_mutually_exclusive_group()
+    choice.add_argument("--model", help="single model ID")
+    choice.add_argument("--models", default=None, metavar="A,B",
                    help="use this model; with several, all of them work at once and the first proof wins")
     p.add_argument("--link", action="store_true", help="also print a link that opens the proof in Lean's web editor")
     p.set_defaults(fn=_m.cmd_prove)
@@ -88,7 +134,9 @@ def _build_parser() -> argparse.ArgumentParser:
     a.add_argument("--hint", default="", help="advice for the model, such as 'use induction on n'")
     a.add_argument("--context", action="append", metavar="FILE",
                    help="file the model should read first, such as a paper proof (repeatable)")
-    a.add_argument("--models", default=None, metavar="A,B",
+    choice = a.add_mutually_exclusive_group()
+    choice.add_argument("--model", help="single model ID")
+    choice.add_argument("--models", default=None, metavar="A,B",
                    help="use this model; with several, all of them work at once and the first proof wins")
     a.set_defaults(fn=_m.cmd_ask)
 
@@ -178,7 +226,11 @@ def _build_parser() -> argparse.ArgumentParser:
     a.set_defaults(fn=_m.cmd_acp)
 
     f = sub.add_parser("formalize", help="autoformalize a natural-language statement to Lean")
-    f.add_argument("statement", help="natural-language math statement to formalize")
+    f.add_argument("statement", nargs="?", help="natural-language passage to formalize or compare")
+    f.add_argument("--review", metavar="FILE", help="review one Lean declaration or formalization JSON offline, - for stdin")
+    f.add_argument("--json", action="store_true", help="emit a structured review without model history")
+    f.add_argument("--save-project", metavar="NEW.json", help="save a reviewed declaration for prover project")
+    f.add_argument("--confirm", metavar="REVIEW_SHA256", help="confirm the passage and statement shown by --review")
     f.add_argument("--max-attempts", type=int, default=4,
                    help="max formalization+compile attempts (default 4)")
     f.add_argument("--model", default=None, help="model to use (default: PROVER_MODEL)")
@@ -346,4 +398,33 @@ def _build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--model", default=None, help="model id (configure/use)")
     lc.set_defaults(fn=_m.cmd_local)
 
+    from .. import pilots, research, search_eval, service
+    from ..cli_coding import add_code_options, cmd_code
+    from .integrations import add_commands
+    from .providers import add_provider_commands
+
+    pilots.add_commands(sub)
+    research.add_commands(sub)
+    search_eval.add_commands(sub)
+    service.add_commands(sub)
+    add_commands(sub)
+    add_provider_commands(sub)
+    code = sub.add_parser("code", help="one coding task or interactive chat")
+    add_code_options(code)
+    code.set_defaults(fn=cmd_code)
+
+    for name in ("prove", "ask", "bench", "tui", "formalize", "fill", "synth-data", "search",
+                 "rl-data", "disprove", "leaderboard", "chat", "code", "mcp", "rpc", "acp",
+                 "call", "codemode", "connect", "doctor", "project"):
+        command = sub.choices[name]
+        command.set_defaults(ai_options=True)
+        if name not in ("chat", "code", "doctor"):
+            command.add_argument("--provider", help="named provider (default: PROVER_PROVIDER)")
+        if name not in ("prove", "ask", "chat", "code", "formalize", "fill", "synth-data", "doctor"):
+            command.add_argument("--model", help="model ID (default: PROVER_MODEL)")
+        command.add_argument("--offline", action="store_true", help="disable remote model, search and update calls")
+        if name in ("mcp", "rpc", "acp", "call", "codemode"):
+            command.add_argument("--workspace", help="run in this Lean project directory")
+        if name in ("prove", "ask", "mcp", "rpc", "call", "codemode", "bench", "acp", "project"):
+            command.add_argument("--no-model", action="store_true", help="Lean automation only")
     return ap

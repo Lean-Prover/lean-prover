@@ -16,10 +16,10 @@ from contextlib import contextmanager
 from datetime import UTC
 from pathlib import Path
 
+from ..bundled import ROOT as _REPO_ROOT
 from .common import _lazy_main, _warn_model_mismatch
 
 _m = _lazy_main()
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 BOARD_FILE = "leaderboard.json"
 
@@ -58,7 +58,7 @@ def provenance(problems_path: str | None = None) -> dict:
     """
     from pathlib import Path as _Path
 
-    root = _Path(__file__).resolve().parent.parent.parent
+    root = _REPO_ROOT
     commit = None
     try:
         import subprocess

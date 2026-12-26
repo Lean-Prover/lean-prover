@@ -134,8 +134,8 @@ def test_estimate_cost_partial_profile_overrides_falls_back(isolated_config) -> 
     models.save_store(active="partial", profiles=[
         ModelProfile(name="partial", cost_in=1.0, cost_out=None),
     ])
-    # cost_out missing -> no profile override, table has no entry -> free
-    assert llm.estimate_cost(1000, 1000, "partial") == 0.0
+    # A missing half and no price table entry leave the cost unknown.
+    assert llm.estimate_cost(1000, 1000, "partial") is None
 
 
 def test_available_models_empty_without_any_endpoint(isolated_config) -> None:

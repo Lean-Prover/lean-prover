@@ -40,17 +40,17 @@ DEFAULTS: dict[str, tuple[Any, str, str]] = {
     "max_tokens": (4096, "int", "output cap per model reply"),
     "theme": ("prover-dark", "str", "TUI theme name"),
     "thinking": ("off", "str", "default thinking level"),
+    "provider": ("", "str", "provider name, empty for automatic routing"),
     "permission_mode": ("ask", "str", "ask|auto|yolo baseline for tool approval"),
     "quiet": (False, "bool", "suppress non-essential output (best for scripts)"),
 }
 
 # Keys a *project* (committed workspace `<cwd>/.prover/settings.json`) file
-# must never set. A repo is untrusted: letting it set `permission_mode` would
-# weaken the tool-policy ACL. (model/base_url/api_key are not settings at all
-# — they live in the provider/models stores, not DEFAULTS — so only the real
-# ACL knob needs stripping here.)
+# must never set. A project cannot change permissions or route data to a
+# different provider.
 _PROJECT_FORBIDDEN = frozenset({
     "permission_mode",
+    "provider",
 })
 
 

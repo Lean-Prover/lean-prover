@@ -199,3 +199,16 @@ def test_modules_that_can_change(tmp_path) -> None:
     assert set(project.states(modules)) == {"App.Basic"}
     (tmp_path / "app/lake-manifest.json").write_text(json.dumps({"packages": [{"type": "path", "dir": "../near"}, {"type": "git", "name": "far"}]}))
     assert set(project.states(modules)) == {"App.Basic", "Near"}
+
+
+def test_import_visibility_and_origin_hints(tmp_path):
+    path = tmp_path / "origins.db"
+    Names.build(["> Demo.A", "Demo.add\tNat\tNat\t\t5 8", "> Mathlib.A", "Real.fact",
+                 "> Private", "Private.fact"], path)
+    known = Names(path, ["Demo.A"])
+    assert known.origins(["Demo.add", "Real.fact"]) == {
+        "Demo.add": {"module": "Demo.A", "first_line": 5, "last_line": 8}}
+    assert known.missing_imports("Real.fact") == ["Mathlib.A"]
+    assert not known.missing_imports("Private.fact")
+    assert not known.missing_imports("Demo.add")
+    assert not known.missing_imports("a name or term")

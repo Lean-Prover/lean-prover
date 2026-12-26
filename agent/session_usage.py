@@ -82,7 +82,7 @@ class SessionUsage:
     @property
     def total_cost(self) -> float | None:
         costs = [r.estimated_cost for r in self.requests if r.estimated_cost is not None]
-        return sum(costs) if costs else None
+        return sum(costs) if costs and len(costs) == len(self.requests) else None
 
 
 def estimated_request_cost(
@@ -133,7 +133,7 @@ def collect_session_usage(records: list[dict], model: str | None = None) -> Sess
             req_model = model or rec.get("model") or session_model
             # Without a recorded model the price is not known: today's model may cost something else.
             cost = rec.get("cost_usd")
-            if cost is None and req_model:
+            if "cost_usd" not in rec and req_model:
                 cost = estimated_request_cost(prompt, output, req_model)
             requests.append(
                 RequestUsage(
