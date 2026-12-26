@@ -60,11 +60,14 @@ class _Job:
 class Service:
     """Authenticated request handler, independent of sockets for offline tests."""
 
-    def __init__(self, workspace: Path, token: str, port: int = 8765):
+    def __init__(self, workspace: Path, token: str, port: int = 8765, *, tools: list[str] | None = None):
         if not re.fullmatch(r"[!-~]{32,256}", token):
             raise ValueError("set PROVER_SERVICE_TOKEN to a random token of at least 32 ASCII characters")
         if not 1 <= port <= 65535:
             raise ValueError("expected a port between 1 and 65535")
+        self._allowed = frozenset(_ALLOWED if tools is None else tools)
+        if not self._allowed or not self._allowed <= _ALLOWED:
+            raise ValueError("invalid service tool scope")
         self.root = workspace.resolve(strict=True)
         if self.root in (Path("/"), Path.home().resolve()) or not any(
                 (self.root / name).is_file() for name in ("lakefile.toml", "lakefile.lean")):
@@ -78,6 +81,7 @@ class Service:
         self._jobs: dict[str, _Job] = {}
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prover-job")
         self._catalog = _catalog()
+        self._catalog["tools"] = [t for t in self._catalog["tools"] if t["name"] in self._allowed]
 
     def close(self) -> None:
         with self._lock:
@@ -106,7 +110,7 @@ class Service:
     def _validate(self, name, args) -> dict[str, str]:
         from .leantool import find_root
 
-        if not isinstance(name, str) or name not in _ALLOWED:
+        if not isinstance(name, str) or name not in self._allowed:
             raise ValueError("tool not available over HTTP")
         if not isinstance(args, dict) or "source" in args or "path" not in args:
             raise ValueError("expected a saved project file")
@@ -300,6 +304,9 @@ def add_commands(sub) -> None:
     command = sub.add_parser("serve", help="serve read-only Lean tools on authenticated loopback HTTP")
     command.add_argument("--workspace", type=Path, required=True, help="one pre-built Lake project")
     command.add_argument("--port", type=int, default=8765)
+    command.add_argument("--allow-tool", action="append", choices=sorted(_ALLOWED),
+                         help="restrict this server token to these read-only tools (repeatable)")
+    command.add_argument("--check", action="store_true", help="check isolation and project readiness without binding")
     command.set_defaults(fn=_serve)
 
 
@@ -387,11 +394,22 @@ def _handler(service: Service):
 def _serve(args: argparse.Namespace) -> int:
     if not lean.strict_sandbox() or not shutil.which("bwrap"):
         raise ValueError("serve requires PROVER_SANDBOX=strict and bubblewrap (bwrap)")
-    service = Service(args.workspace, os.getenv("PROVER_SERVICE_TOKEN", ""), args.port)
+    service = Service(args.workspace, os.getenv("PROVER_SERVICE_TOKEN", ""), args.port,
+                      tools=getattr(args, "allow_tool", None))
     try:
-        code, _, _ = lean.run_group(["/usr/bin/true"], service.root, 10)
+        # Test actual mounts, private scratch and network isolation before accepting jobs.
+        probe = ('test ! -w . && test -w tmp && test -w .lake && test -w /tmp && '
+                 'test -z "$PROVER_SERVICE_TOKEN" && '
+                 'test -r /proc/net/dev && ! grep -Ev "^(Inter| face| *lo:)" /proc/net/dev | grep -q :')
+        code, _, _ = lean.run_group(["/bin/sh", "-ec", probe], service.root, 10)
         if code:
             raise ValueError("strict sandbox probe failed, check Bubblewrap and user namespaces")
+        if getattr(args, "check", False):
+            code, _, _ = lean.run_group(["lake", "env", "lean", "--version"], service.root, 45)
+            if code:
+                raise ValueError("Lean failed in the strict sandbox, check the pinned toolchain and project build")
+            print(json.dumps({"ok": True, "sandbox": "strict", "tools": sorted(service._allowed), "listening": False}))
+            return 0
         with _Server(("127.0.0.1", args.port), _handler(service)) as server:
             server.serve_forever()
     except KeyboardInterrupt:

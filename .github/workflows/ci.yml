@@ -65,6 +65,7 @@ jobs:
           prover leaderboard --show
           echo '{"type":"get_state","id":1}' | prover rpc
           prover connect mcp --test
+          prover connect acp --test --offline
           prover capabilities --json > "$RUNNER_TEMP/lean-tools.json"
           echo '{"difficulty":"trivial"}' | prover call problems - --no-model --offline
       - name: Verify packaged data in a clean environment
@@ -80,5 +81,6 @@ jobs:
           prover init --dir lean-starter
           test -f lean-starter/src/ProverSupport/ProverSupport.lean
           prover connect mcp --test
+          prover connect acp --test --offline
           prover call problems '{}' --no-model --offline > problems.json
           python -c 'import json; assert json.load(open("problems.json"))["result"]["problems"]'

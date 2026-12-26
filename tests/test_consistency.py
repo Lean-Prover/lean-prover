@@ -39,3 +39,23 @@ def test_loogle_network_failure_falls_back_or_empty(monkeypatch) -> None:
     out = loogle.search_loogle("Nat.Prime", limit=3)
     assert isinstance(out, list)
     assert len(out) <= 3
+
+
+def test_remote_search_distinguishes_results_and_local_fallback(monkeypatch):
+    import io
+
+    from agent import loogle, retrieval
+
+    monkeypatch.setenv("PROVER_EMBED", "1")
+    monkeypatch.setenv("PROVER_OFFLINE", "1")
+    monkeypatch.setattr(retrieval, "search_lemmas", lambda q, k, keyword_only: [{"name": "local"}] if keyword_only else [])
+    monkeypatch.setattr(loogle.urllib.request, "urlopen", lambda *a, **k: 1 / 0)
+    offline = loogle.lookup("Nat.succ")
+    assert offline["status"] == "offline" and offline["hits"][0]["name"] == "local"
+    monkeypatch.delenv("PROVER_OFFLINE")
+    monkeypatch.setenv("LOOGLE_API_URL", "https://example.invalid/json")
+    for data, status in ((b'{"hits":null}', "invalid_response"), (b'[]', "no_matches"),
+                         (b'[{"name":"Nat.succ","doc":null}]', "ok")):
+        monkeypatch.setattr(loogle.urllib.request, "urlopen", lambda *a, raw=data, **k: io.BytesIO(raw))
+        result = loogle.lookup("Nat.succ")
+        assert result["status"] == status and (result["source"] == "loogle") == (status == "ok")

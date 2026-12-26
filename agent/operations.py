@@ -259,6 +259,31 @@ def handle(name, args, progress, stop, workspace):
         finally:
             leantool.invalidate_project(root)
         status = "timeout" if code == -1 and "timeout after" in err else "failed"
+        if compare:
+            import json
+
+            result = {"exit_code": code, "sandbox": "strict" if lean.strict_sandbox() else "project",
+                      "stderr": err[-8000:]}
+            try:
+                report = json.loads(out)
+            except (ValueError, RecursionError):
+                report = None
+            if not isinstance(report, (dict, list)) or not report:
+                return {**result, "ok": False, "status": status, "stdout": out[-32000:],
+                        "reason": "Lake returned no structured comparator report."}
+            rows = report if isinstance(report, list) else [report]
+
+            def passed(row):
+                if not isinstance(row, dict):
+                    return False
+                flags = [row[k] is True for k in ("ok", "success") if k in row]
+                if "status" in row:
+                    flags.append(row["status"] in ("passed", "success", "ok"))
+                return bool(flags) and all(flags) and not row.get("error")
+
+            if code == 0 and all(passed(row) for row in rows):
+                status = "passed"
+            return {**result, "ok": status == "passed", "status": status, "report": report}
         return {"ok": code == 0, "status": "passed" if code == 0 else status,
                 "exit_code": code, "stdout": out[-32000:], "stderr": err[-8000:]}
     path = _lean_file(args["path"])

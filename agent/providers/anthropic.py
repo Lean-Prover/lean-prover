@@ -308,6 +308,10 @@ class AnthropicProvider:
             body["thinking"] = {"type": "enabled", "budget_tokens": budget}
             if max_tokens <= budget:  # it must exceed the budget
                 body["max_tokens"] = budget + max_tokens
+        body["max_tokens"] = settings.cap_output_tokens(body["max_tokens"])
+        if body.get("thinking", {}).get("budget_tokens", 0) >= body["max_tokens"]:
+            # A caller's output cap takes precedence over optional manual thinking.
+            del body["thinking"]
         if host_is_under(self.base_url, "anthropic.com"):
             # Every turn repeats the conversation so far; from the cache that costs a tenth or less.
             body["cache_control"] = {"type": "ephemeral"}

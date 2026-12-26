@@ -40,3 +40,11 @@ python clients/typescript/generate.py
 tsc --strict --target es2022 --module commonjs --outDir /tmp/prover-client clients/typescript/test.ts
 node /tmp/prover-client/test.js
 ```
+
+## Restrict the token and test startup
+
+```bash
+prover serve --workspace /path/to/project --allow-tool check_file --allow-tool diagnostics --check
+```
+
+The same environment settings as launch are required. This checks strict mounts, scratch access, network interfaces, secret exclusion and the pinned Lean command. It exits without opening a port. Remove `--check` to serve. Repeating `--allow-tool` restricts both HTTP jobs and MCP to the specified subset of the four read-only tools. Discovery advertises only those tools. Each process still serves one token and one trusted workspace on loopback.

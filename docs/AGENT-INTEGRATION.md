@@ -187,3 +187,9 @@ Project tasks use `"split":"private"` by default. Mark approved training files w
 Use `--export-traces approved.jsonl` with a new filename to export steps from explicitly marked training files. The exporter requires a successful whole-file check with kernel replay. It skips proposals and private tasks. A row includes the file digest, task revision, split, declaration, line, preceding goals, tactic, following goals, toolchain, package names and `premises`. Each premise records the theorem or axiom name, kind, module and source line when available. The module is null for a local declaration. `proof_steps` and `prover steps FILE --json` return the same premise lists.
 
 Lean looks at assignments to the goals present before each tactic. For instance, `simp` may use `Nat.zero_add` and equality lemmas that never appear in the tactic text. Multiple tactics on a row share a deduplicated list. A compound tactic can include premises from nested steps. A delayed assignment may yield an empty list. The trace does not enumerate all indirect dependencies. Rows may include sensitive mathematical text. Keep them local unless their owners have authorized sharing.
+
+## Test an ACP launch
+
+Run `prover connect acp --test --offline` in the intended project. The CLI starts the generated child, initializes ACP, opens a session, selects each advertised mode and closes the session. The JSON reports the negotiated protocol and modes. This probe sends no model prompts. Test the host editor separately.
+
+For permissioned `loogle_search`, inspect `source` and `status` next to `hits`. A local keyword fallback can follow offline mode, an invalid response, a service failure or an empty result. It never sends the query to an embedding provider. A remote match still requires local Lean verification.

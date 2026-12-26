@@ -283,3 +283,40 @@ run().then(() => process.exit(0)).catch(e => {console.error(e);process.exit(1)})
             timer.cancel()
             if node.poll() is None:
                 node.kill()
+
+
+def test_restricted_token_scope_applies_to_jobs_mcp_and_discovery(api):
+    with pytest.raises(ValueError, match="scope"):
+        service.Service(api.root, "q" * 32, tools=["fill_gaps"])
+    limited = service.Service(api.root, "s" * 32, tools=["diagnostics"])
+    try:
+        listing = {"id": 1, "jsonrpc": "2.0", "method": "tools/list"}
+        catalog = limited.handle("GET", "/v1/tools", _HEADERS)[1]["tools"]
+        assert [entry["name"] for entry in catalog] == ["diagnostics"]
+        assert post(limited, listing, "/mcp")[1]["result"]["tools"] == catalog
+        assert post(limited, _TOOL)[0] == 400
+        blocked = {**listing, "method": "tools/call", "params": {"name": "check_file", "arguments": {"path": "A.lean"}}}
+        assert post(limited, blocked, "/mcp")[1]["error"]["code"] == -32602
+        assert len(api.handle("GET", "/v1/tools", _HEADERS)[1]["tools"]) == 4
+    finally:
+        limited.close()
+
+
+def test_check_runs_project_probe_without_binding(api, monkeypatch, capsys):
+    from agent.cli.parser import _build_parser
+
+    args = _build_parser().parse_args(["serve", "--check", "--workspace", str(api.root), "--allow-tool", "proof_steps"])
+    monkeypatch.setenv("PROVER_SERVICE_TOKEN", "s" * 32)
+    calls = []
+
+    def run(cmd, cwd, timeout):
+        calls.append(cmd)
+        assert cwd == api.root
+        return 0, "", ""
+
+    monkeypatch.setattr(service.lean, "run_group", run)
+    monkeypatch.setattr(service, "_Server", lambda *a: pytest.fail("bind attempted"))
+    assert args.fn(args) == 0
+    assert calls[-1] == ["lake", "env", "lean", "--version"] and len(calls) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "sandbox": "strict", "ok": True, "listening": False, "tools": ["proof_steps"]}

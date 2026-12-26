@@ -41,7 +41,7 @@ def add_commands(sub) -> None:
     p.add_argument("client", nargs="?", default="mcp",
                    choices=["mcp", "claude", "codex", "opencode", "cursor", "vscode", "instructions", "acp",
                             "openai-tools", "responses-tools", "anthropic-tools"])
-    p.add_argument("--test", action="store_true", help="test the generated MCP command over stdio")
+    p.add_argument("--test", action="store_true", help="test the generated MCP or ACP command over stdio")
     p.add_argument("--check-file", metavar="FILE", help="test the MCP connection with a real Lean check")
     p.add_argument("--against", metavar="FILE", help="trusted specification for --check-file")
     p.add_argument("--workspace", type=Path, default=Path.cwd(), help="root for project files")
@@ -120,7 +120,9 @@ def connect(args: argparse.Namespace) -> int:
         raise ValueError("workspace must be a directory")
     if args.against and not args.check_file:
         raise ValueError("--against requires --check-file")
-    if (args.test or args.check_file) and args.client in {"acp", "instructions", "openai-tools", "responses-tools", "anthropic-tools"}:
+    if args.check_file and args.client == "acp":
+        raise ValueError("--check-file requires an MCP configuration")
+    if (args.test or args.check_file) and args.client in {"instructions", "openai-tools", "responses-tools", "anthropic-tools"}:
         raise ValueError("--test supports MCP configurations")
     if args.client.endswith("-tools"):
         from ..sdk import definitions
@@ -159,6 +161,8 @@ Never request the browser link.""")
         if value := getattr(args, option, None):
             argv += [f"--{option}", value]
     item = {"command": command, "args": argv}
+    if args.test and args.client == "acp":
+        return _probe_acp(command, argv, root)
     if args.test or args.check_file:
         check = {}
         for key, value in (("path", args.check_file), ("against", args.against)):
@@ -183,6 +187,52 @@ Never request the browser link.""")
     else:
         result = {"mcpServers": {"lean-prover": item}}
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _probe_acp(command: str, args: list[str], root: Path) -> int:
+    """Negotiate editor modes with the actual child. Do not send a prompt or start inference."""
+    import threading
+
+    try:
+        with subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as proc:
+            timer = threading.Timer(45, proc.kill)
+            timer.start()
+            try:
+                def rpc(number, method, **params):
+                    request = {"jsonrpc": "2.0", "id": number, "method": method, "params": params}
+                    proc.stdin.write(json.dumps(request) + "\n")
+                    proc.stdin.flush()
+                    msg = json.loads(proc.stdout.readline(65536))
+                    if (not isinstance(msg, dict) or msg.get("id") != number or msg.get("jsonrpc") != "2.0"
+                            or "error" in msg or not isinstance(msg.get("result"), dict)):
+                        raise ValueError("invalid ACP response")
+                    return msg["result"]
+
+                info = rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
+                session = rpc(2, "session/new", cwd=str(root), mcpServers=[])
+                sid = session["sessionId"]
+                modes = [m["id"] for m in session["modes"]["availableModes"]]
+                if (info["protocolVersion"] != 1 or not isinstance(sid, str) or not sid
+                        or "prove" not in modes or session["modes"]["currentModeId"] != "prove"):
+                    raise ValueError("incomplete ACP session")
+                for number, mode in enumerate(modes, 3):
+                    rpc(number, "session/set_mode", sessionId=sid, modeId=mode)
+                rpc(3 + len(modes), "session/close", sessionId=sid)
+                proc.stdin.close()
+                if proc.wait(timeout=5):
+                    raise ValueError("ACP did not exit cleanly")
+                result = {"ok": True, "protocol": info["protocolVersion"], "server": info["agentInfo"],
+                          "modes": modes, "closed": True}
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+    except (subprocess.SubprocessError, ValueError, TypeError, LookupError, OSError):
+        print(json.dumps({"ok": False, "error": "ACP launch, handshake or session test failed"}))
+        return 2
+    print(json.dumps(result))
     return 0
 
 

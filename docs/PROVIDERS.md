@@ -95,3 +95,14 @@ PROVER_TEST_REPAIR_LEAN_DIR="$PWD/lean" python -m pytest -q tests/test_provider_
 ```
 
 The second command passed with Lean 4.33.0 for simulated Chat Completions, Anthropic Messages, Responses and Ollama replies. No external account, running inference server or model weights were used.
+
+## Compare configurations and set acceptance criteria
+
+```bash
+prover doctor --route openai my-model --route anthropic my-model --json
+prover doctor --route ollama qwen3:8b --route lmstudio my-model --offline --live --repair --require streaming --json
+```
+
+Use one `--route PROVIDER MODEL` per pair, up to 32 unique pairs. The first command inspects configuration without sending a request. Replace the example models before running live tests. Each live route receives its own probes. A compatible gateway can use the same model alias as another protocol. Check `routes[].ok`, `failed` and the separate discovery, completion, streaming, tool and repair results. Repeat `--require` for discovery, streaming or tools. The process fails if any selected route fails a required check. A successful discovery means some model IDs were returned. Inspect `live.listed` for the specific ID. The repair check only needs the Lean standard library.
+
+For project and theorem token budgets, each generation now requests at most the remaining allowance as its output limit. Anthropic manual thinking is disabled when its budget would exceed that cap. The prompt and other billed usage are only known after the call. The overall token and spend thresholds remain cooperative.

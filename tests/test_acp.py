@@ -99,3 +99,14 @@ def test_unknown_method_returns_error(monkeypatch) -> None:
                   [{"jsonrpc": "2.0", "id": 9, "method": "nope", "params": {}}],
                   lambda *a, **k: _result(False))
     assert resp[0]["error"]["code"] == -32601
+
+
+def test_connect_probes_a_real_stdio_acp_session(tmp_path, monkeypatch, capsys):
+    from agent.cli.integrations import _probe_acp
+
+    args = ["-m", "agent.main", "acp", "--workspace", str(tmp_path), "--offline"]
+    monkeypatch.delenv("PROVER_NO_MODEL", raising=False)
+    for flags, modes in (([], ["prove", "code"]), (["--no-model"], ["prove"])):
+        assert _probe_acp(sys.executable, [*args, *flags], tmp_path) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["closed"] and result["modes"] == modes

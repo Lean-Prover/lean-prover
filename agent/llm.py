@@ -327,7 +327,9 @@ class ModelBudget:
                 self._pending += 1
             charge = {}
             try:
-                reply = invoke()
+                cap = self.limits["token_budget"]
+                with settings.output_limit(None if cap is None else cap - self._tokens):
+                    reply = invoke()
                 counted = reply.prompt_tokens + reply.completion_tokens
                 charge = {**response_cost(reply, name), "tokens": max(reply.total_tokens, counted),
                           "token_usage_complete": getattr(reply, "usage_known", True) and counted > 0}

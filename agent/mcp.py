@@ -29,6 +29,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import events, mcp_files, operations
@@ -318,16 +319,20 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         options = dict(proof_options or {})
         options.setdefault("problem_id", re.sub(r"\W+", "_", statement.split()[1])[:40]
                            if len(statement.split()) > 1 else None)
-        r = prove(
-            statement,
-            notes=args.get("hint", ""),
-            max_steps=int(args.get("max_steps", 20)) if args.get("use_model", True) else 0,
-            verbose=False,
-            **options,
-            goal_feedback=bool(args.get("goal_feedback", True)),
-            on_event=tell,
-            should_stop=lambda: stop() or limit() is not None,
-        )
+        from . import llm
+
+        allowance = llm.ModelBudget(None, args["token_budget"], None) if "token_budget" in args else None
+        with allowance.task("proof", stop) if allowance else nullcontext():
+            r = prove(
+                statement,
+                notes=args.get("hint", ""),
+                max_steps=int(args.get("max_steps", 20)) if args.get("use_model", True) else 0,
+                verbose=False,
+                **options,
+                goal_feedback=bool(args.get("goal_feedback", True)),
+                on_event=tell,
+                should_stop=lambda: stop() or limit() is not None,
+            )
         payload = _result_json(r, statement)
         if not r.proved and not r.error and not r.refutation and not stop() and (reason := limit()):
             payload.update(outcome="unresolved", termination=reason)
@@ -377,13 +382,9 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         return {"ok": r.ok, "reason": r.reason, "axioms_found": r.axioms_found}, r.ok is False
 
     if name == "loogle_search":
-        from .loogle import search_loogle
+        from .loogle import lookup
 
-        try:
-            hits = search_loogle(args.get("query", ""), limit=int(args.get("limit", 5)))
-            return {"hits": hits}, False
-        except Exception as e:  # noqa: BLE001
-            return {"error": str(e)}, True
+        return lookup(args.get("query", ""), limit=int(args.get("limit", 5))), False
 
     return {"error": f"unknown tool: {name}"}, True
 

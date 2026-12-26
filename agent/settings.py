@@ -26,6 +26,8 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -229,10 +231,30 @@ def keep_damaged_copy(path: Path) -> None:
           f"the old file was kept as {copy}", file=sys.stderr)
 
 
+_output_limit: ContextVar[int | None] = ContextVar("output_limit", default=None)
+
+
+@contextmanager
+def output_limit(remaining: int | None):
+    """Share the smaller of nested budgets with the provider request builder."""
+    outer = _output_limit.get()
+    cap = outer if remaining is None else min(outer, remaining) if outer is not None else remaining
+    token = _output_limit.set(cap)
+    try:
+        yield
+    finally:
+        _output_limit.reset(token)
+
+
+def cap_output_tokens(requested: int) -> int:
+    limit = _output_limit.get()
+    return min(limit, requested) if limit is not None else requested
+
+
 def max_output_tokens() -> int:
     """``max_tokens`` for one model request (the default when not positive)."""
     value = get("max_tokens")
-    return value if value > 0 else DEFAULTS["max_tokens"][0]
+    return cap_output_tokens(value if value > 0 else DEFAULTS["max_tokens"][0])
 
 
 def clear_settings_cache() -> None:

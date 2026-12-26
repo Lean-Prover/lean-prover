@@ -29,6 +29,10 @@ def add_provider_commands(sub) -> None:
     doctor = sub.add_parser("doctor", help="check Lean and model configuration")
     doctor.add_argument("--provider", help="provider to inspect")
     doctor.add_argument("--model", help="model ID to inspect")
+    doctor.add_argument("--route", nargs=2, action="append", metavar=("PROVIDER", "MODEL"),
+                        help="compare explicit provider/model pairs, repeat for additional routes")
+    doctor.add_argument("--require", action="append", choices=["discovery", "streaming", "tools"],
+                        help="with --live, fail if this optional capability is unavailable (repeatable)")
     doctor.add_argument("--live", action="store_true", help="send model probes, which may incur charges")
     doctor.add_argument("--repair", action="store_true",
                         help="with --live, ask the model to repair a fixed failing proof and run Lean")
@@ -157,7 +161,12 @@ def _repair_probe(model: str, project: Path) -> dict:
     seed = "exact True.intro"
     tactics = ("rfl", "exact rfl", "decide", "simp", "trivial")
     report = {"status": "not tested", "seed_rejected": False, "verified": False}
-    with TemporaryDirectory(prefix="prover_probe_", dir=project) as tmp:
+    if lean.strict_sandbox():
+        scratch = project / "tmp"
+        if scratch.is_symlink():
+            raise ValueError("unsafe scratch directory")
+        scratch.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="prover_probe_", dir=project / "tmp" if lean.strict_sandbox() else project) as tmp:
         path = Path(tmp) / "Probe.lean"
 
         def check(tactic: str) -> tuple[bool, str]:
@@ -192,10 +201,46 @@ def _repair_probe(model: str, project: Path) -> dict:
 def _doctor(args: argparse.Namespace) -> int:
     if args.repair and not args.live:
         raise ValueError("--repair requires --live, which can incur model charges")
-    model = args.model or llm.model()
-    with models.provider_scope(args.provider) if args.provider else nullcontext():
+    if args.require and not args.live:
+        raise ValueError("--require needs --live")
+    if args.route and (args.provider or args.model):
+        raise ValueError("use either --route pairs or --provider and --model")
+    routes = args.route or [(args.provider, args.model or llm.model())]
+    if args.route:
+        from ..provider_config import require_provider
+
+        if len(routes) > 32 or len(set(map(tuple, routes))) != len(routes):
+            raise ValueError("provide up to 32 unique --route pairs")
+        # Validate the entire list before the first potentially billable probe.
+        for provider, model in routes:
+            if not provider.strip() or not model.strip():
+                raise ValueError("expected provider and model IDs")
+            require_provider(provider)
+    lean = _lean_checks()
+    reports = [_diagnose(args, provider, model, lean) for provider, model in routes]
+    ok = all(r["ok"] for r in reports)
+    if args.json:
+        print(json.dumps({"ok": ok, "routes": reports} if args.route else reports[0]))
+    else:
+        for report in reports:
+            config = report["provider"]
+            print(f"Provider  {config['name']} ({config['kind']})  {config['origin']}")
+            print(f"Model     {report['model']}")
+            for key, value in lean.items():
+                print(f"{key:<12} {value if value is not None else 'unavailable'}")
+            for fix in report["fixes"]:
+                print(fix)
+            if args.live:
+                for key, value in report["live"].items():
+                    print(f"{key:<12} {value if value is not None else 'unknown'}")
+            else:
+                print("No requests sent. Use --live to test the endpoint.")
+    return int(not ok)
+
+
+def _diagnose(args, provider, model, lean):
+    with models.provider_scope(provider) if provider else nullcontext():
         config = llm.provider_for_run(model)
-        lean = _lean_checks()
         fixes = []
         if not lean["lakefile"]:
             fixes.append("Run prover init or set PROVER_LEAN_DIR to the Lean project containing the Lake file.")
@@ -203,7 +248,8 @@ def _doctor(args: argparse.Namespace) -> int:
             fixes.append("Install Lean and Lake with elan and check PATH.")
         if not lean["writable"]:
             fixes.append("Choose a writable workspace for scratch files.")
-        if not lean["mathlib"]:
+        # A repair probe imports only Init and can run in a standard-library project.
+        if not lean["mathlib"] and not args.repair:
             fixes.append("Install the project's Mathlib dependencies and obtain the build cache.")
         report = {"lean": lean, "provider": config.public_info(), "model": model,
                   "offline": offline(), "fixes": fixes, "live": live_probe(config, model) if args.live else None}
@@ -215,19 +261,8 @@ def _doctor(args: argparse.Namespace) -> int:
                 except OSError:
                     repair["status"] = "workspace unavailable"
             report["live"]["repair"] = repair
-    if args.json:
-        print(json.dumps(report))
-    else:
-        print(f"Provider  {config.name} ({config.kind})  {report['provider']['origin']}")
-        print(f"Model     {model}")
-        for key, value in lean.items():
-            print(f"{key:<12} {value if value is not None else 'unavailable'}")
-        for fix in fixes:
-            print(fix)
-        if args.live:
-            for key, value in report["live"].items():
-                print(f"{key:<12} {value if value is not None else 'unknown'}")
-        else:
-            print("No requests sent. Use --live to test the endpoint.")
-    return int(bool(fixes) or (args.live and report["live"]["completion"] != "ok")
-               or (args.repair and not report["live"]["repair"]["verified"]))
+    required = ["completion", *(args.require or [])] if args.live else []
+    failed = [name for name in required if report["live"][name] != "ok"]
+    if args.repair and not report["live"]["repair"]["verified"]:
+        failed.append("repair")
+    return {**report, "ok": not fixes and not failed, "failed": failed}

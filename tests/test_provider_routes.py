@@ -200,6 +200,10 @@ def test_local_profile_stores_reference_not_key(tmp_path, monkeypatch):
     assert cmd_local(Namespace(action="use", model="alias")) == 0
     assert "local-secret" not in models.models_store_path().read_text()
     assert llm.client().api_key == "local-secret"
+    assert cmd_local(Namespace(action="use", model="second-alias")) == 0
+    assert llm.model() == "second-alias" and llm.client().api_key == "local-secret"
+    assert llm.client().base_url.port == 9090
+    assert "local-secret" not in models.models_store_path().read_text()
     assert cmd_local(Namespace(action="reset")) == 0
     assert llm.client().api_key == "unused"
 
@@ -273,6 +277,9 @@ def test_repair_diagnostic_requires_live_and_honors_blocks(requests, monkeypatch
     ("anthropic", "/v1/messages", "decide", "unknown_price"),
     ("responses", "/v1/responses", "trivial", "unknown_price"),
     ("ollama", "/v1/chat/completions", "rfl", "unknown_usage"),
+    ("vllm", "/v1/chat/completions", "rfl", "unknown_usage"),
+    ("lmstudio", "/v1/chat/completions", "rfl", "unknown_usage"),
+    ("llama.cpp", "/v1/chat/completions", "rfl", "unknown_usage"),
 ])
 def test_repair_through_sdk(requests, monkeypatch, capsys, tmp_path, provider, suffix, tactic, pricing):
     """Opt into real Lean by pointing PROVER_TEST_REPAIR_LEAN_DIR at a built Lean project."""
@@ -398,3 +405,45 @@ def test_offline_provider_listing(requests, monkeypatch, capsys):
     assert run_cli("providers", "--offline", "--models", "ollama", "--json") == 0
     assert json.loads(capsys.readouterr().out)["models"] == ["alias"]
     assert len(requests) == 1 and requests[0].url.host == "127.0.0.1"
+
+
+@pytest.mark.parametrize("name", ["openai", "responses", "anthropic", "ollama", "lmstudio", "llama.cpp", "vllm"])
+def test_remaining_allowance_sets_wire_cap_across_provider_routes(requests, monkeypatch, name):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("PROVER_PROVIDER", name)
+    monkeypatch.setenv("PROVER_MAX_TOKENS", "512")
+    budget = llm.ModelBudget(None, 17, None)
+    field = "max_output_tokens" if name == "responses" else "max_tokens"
+    with budget.task("one", lambda: False):
+        first = ask()
+        assert not first.content.startswith("[LLM error")
+        assert json.loads(requests[-1].content)[field] == 17
+        second = ask()
+        if first.usage_known:
+            assert json.loads(requests[-1].content)[field] == 17 - first.total_tokens
+        else:
+            assert second.termination == "unknown_usage" and len(requests) == 1
+    ask()
+    assert json.loads(requests[-1].content)[field] == 512
+
+
+def test_doctor_matrix_scopes_aliases_and_requires_capabilities(requests, capsys, monkeypatch):
+    from agent.cli import providers
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://localhost:8041/private")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private-key")
+    monkeypatch.setattr(providers, "_lean_checks", lambda: {
+        "lakefile": True, "lean": "lean", "lake": "lake", "writable": True, "mathlib": True})
+    opts = ["doctor", "--json", "--offline", "--route", "anthropic", "alias", "--route", "ollama", "alias"]
+    assert run_cli(*opts) == 0 and not requests
+    saved = capsys.readouterr().out
+    assert "private-key" not in saved and "/private" not in saved
+    assert run_cli(*opts, "--live", "--require", "tools") == 1
+    data = json.loads(capsys.readouterr().out)
+    assert not data["ok"] and len(data["routes"]) == 2
+    assert all("tools" in row["failed"] and row["live"]["completion"] == "ok" for row in data["routes"])
+    assert {r.url.port for r in requests} == {8041, 11434}
+    assert not any("private-key" in str(r.headers) for r in requests if r.url.port == 11434)
+    requests.clear()
+    assert run_cli(*opts, "--live", "--route", "missing-profile", "test") == 2 and not requests

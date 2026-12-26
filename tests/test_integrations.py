@@ -301,3 +301,17 @@ def test_review_json_is_machine_readable_on_invalid_reply(capsys):
     assert run("review", "patch.json", "--json") == 1
     reply = json.loads(capsys.readouterr().out)
     assert not reply["ok"] and not reply["written"] and "source" in reply["error"]
+
+
+@pytest.mark.parametrize(("code", "payload", "passed"), [
+    (0, '{"success":true}', True), (0, '[{"ok":true},{"ok":false}]', False),
+    (0, '{"ok":true,"status":"error"}', False), (0, 'not json', False),
+    (1, '{"status":"passed"}', False), (0, '{"unknown":1}', False),
+])
+def test_comparator_requires_successful_status_and_exit(tmp_path, monkeypatch, code, payload, passed):
+    (tmp_path / "lakefile.toml").touch()
+    replies = iter([(0, "  comparator  Compare files", ""), (code, payload, "")])
+    monkeypatch.setattr(operations.lean, "run_group", lambda *_: next(replies))
+    monkeypatch.setattr(operations.leantool, "invalidate_project", lambda *_: None)
+    result = operations.handle("compare_challenge", {"path": "."}, None, None, tmp_path)
+    assert result["ok"] == passed and (result["status"] == "passed") == passed
