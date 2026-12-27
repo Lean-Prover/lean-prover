@@ -13,6 +13,12 @@
     "build": "tsc --strict --types node --declaration --target es2022 --module commonjs --outDir dist test.ts stdio.ts",
     "test": "node dist/test.js && node stdio.test.mjs"
   },
+  "files": [
+    "check.mjs", "example.mjs", "stdio.test.mjs",
+    "index.ts", "stdio.ts", "tools.ts", "test.ts",
+    "dist/index.js", "dist/index.d.ts", "dist/tools.js", "dist/tools.d.ts",
+    "dist/stdio.js", "dist/stdio.d.ts", "dist/test.js"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

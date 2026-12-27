@@ -68,17 +68,18 @@ prover ask --no-model --offline 'theorem add_zero_test (n : Nat) : n + 0 = n'
 
 ### Build both repositories locally
 
-Use sibling checkouts named `lean-prover` and `lean-prover-web`, or set `PROVER_WEB_DIR` to the web checkout. Use Python 3.11+, uv, Node 20+, npm, Elan and a trusted Lean project. From the prover checkout, prepare the dependencies once.
+Use trusted sibling checkouts named `lean-prover` and `lean-prover-web`, or set `PROVER_WEB_DIR` to the web checkout. Install Python 3.11+, uv, Node 20+, npm and Elan. From the prover checkout, run the first command once, then use the second for subsequent builds.
 
 ```bash
-uv venv
-uv pip install -e '.[all]'
-(cd lean && lake exe cache get)
-(cd clients/typescript && npm ci)
-(cd ../lean-prover-web && npm ci)
+./scripts/build-local.sh --setup
+./scripts/build-local.sh --offline
 ```
 
-Run `./scripts/build-local.sh` to build both Lean targets, the wheel, the TypeScript client and the Astro site. The script runs lint, editor, client and site checks and validates the published tool schemas and examples against the installed CLI. It accepts additional arguments for `uv build`, including `--offline` when the build dependencies are cached. Outputs are in `dist/`, `clients/typescript/dist/` and the web checkout's `dist/`. Run `.venv/bin/pytest tests/` for Python tests. The [project guide](docs/PROJECTS.md#reproduce-the-offline-batteries-sample) includes a pinned offline proof sample.
+Setup creates a missing `.venv`, installs the prover with development and TUI dependencies, runs `npm ci` for missing dependency directories and fetches the pinned Mathlib cache. Existing npm directories are preserved. After changing an npm lockfile, run `npm ci` in that package directory. For an already prepared machine, `./scripts/build-local.sh` uses the active dependencies without setup.
+
+The build checks all three Lean targets, creates a fresh wheel, installs it into a temporary environment using the prepared Python dependencies, and checks it against the packaged Node client. Both clients must replay the same Lean theorem. It runs lint, editor, client and web tests, validates the agent tool schemas and parses the example commands from the compiled website. It never publishes.
+
+Find [installation instructions](docs/LOCAL-BUILD.md), checksums and the compiled packages in `dist/lean-prover-local.zip`. The individual packages are also in `dist/`. The web checkout and `clients/typescript` each retain their own `dist/` directory. Pass `--out-dir PATH` for a different package output location. Run `.venv/bin/pytest tests/` for the full Python suite. The [project guide](docs/PROJECTS.md#reproduce-the-offline-batteries-sample) includes an offline proof benchmark.
 
 ### Optional model
 

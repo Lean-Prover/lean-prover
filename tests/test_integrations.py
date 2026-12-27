@@ -152,6 +152,7 @@ def test_candidate_never_trusts_supplied_status(monkeypatch):
 def test_prepare_clean_project(tmp_path):
     dest = bundled.initialize(tmp_path / "new")
     assert (dest / "lean-toolchain").exists() and (dest / "src/ProverSupport/ProverSupport.lean").exists()
+    assert (dest / "src/Physics/Dimension.lean").is_file()
     assert not (dest / ".lake").exists()
     with pytest.raises(ValueError, match="exists"):
         bundled.initialize(dest)

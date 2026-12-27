@@ -28,7 +28,7 @@ def initialize(destination: Path | None = None) -> Path:
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
         for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json",
-                     "src/Prover.lean", "src/ProverSupport/ProverSupport.lean"):
+                     "src/Prover.lean", "src/ProverSupport/ProverSupport.lean", "src/Physics/Dimension.lean"):
             target = Path(tmp, name)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "lean" / name, target)

@@ -1,4 +1,5 @@
 """Regenerate both tool argument maps from the installed lean-prover package."""
+import argparse
 import json
 from pathlib import Path
 
@@ -34,4 +35,11 @@ def generate() -> str:
 
 
 if __name__ == "__main__":
-    Path(__file__).with_name("tools.ts").write_text(generate(), encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="fail instead of writing if the registry changed")
+    target = Path(__file__).with_name("tools.ts")
+    if parser.parse_args().check:
+        if not target.is_file() or target.read_text(encoding="utf-8") != generate():
+            parser.error("stale tools.ts, run python clients/typescript/generate.py")
+    else:
+        target.write_text(generate(), encoding="utf-8")

@@ -3,7 +3,7 @@
     {
       "id": "physics-dimensions",
       "path": "lean/src/Physics/Dimension.lean",
-      "path_sha256": "e17b7f575dce64d72d8f2dadf0d81d9e197bb465d795a41106af22237a2298fa",
+      "path_sha256": "2a6ac06aa8c07a5ecd123f2f9e41b30064c7cb9f345e05097fa55befc586017e",
       "passage": "Dimensional consistency of mechanical quantities",
       "split": "evaluation"
     }

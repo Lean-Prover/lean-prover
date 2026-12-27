@@ -14,3 +14,8 @@ srcDir = "src"
 [[lean_lib]]
 name = "ProverSupport"
 srcDir = "src/ProverSupport"
+
+[[lean_lib]]
+name = "Physics"
+srcDir = "src"
+globs = ["Physics.+"]

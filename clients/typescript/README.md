@@ -2,6 +2,8 @@
 
 The archive includes TypeScript source, compiled CommonJS, type declarations and a local example. Use Node 20 or newer. The compiled client has no runtime dependencies. From the extracted directory run `node dist/test.js` to test it with in-memory responses. This test uses no network or Python service.
 
+The combined local build produces `dist/lean-prover-client-<version>.tgz`. Install it into a Node project with `npm install --offline --no-fund --no-audit /path/to/dist/lean-prover-client-*.tgz`. You can use the compiled modules directly after installation.
+
 ## Use all tools through standard input and output
 
 The local client starts a single `prover rpc` process in a trusted workspace. It requires the installed CLI and Lean toolchain. It defaults to `--no-model --offline` and needs no HTTP service, open port or service token. Existing tool permissions apply. Lean can execute code during compilation. Keep untrusted projects isolated.
