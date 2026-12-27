@@ -227,6 +227,9 @@ def _workspace_gate(cwd: Path, authorize):
     from .coding_tools import _resolve_workspace_path
 
     async def check(call):
+        if INVALID_ARGUMENTS in call.arguments:
+            # Incomplete JSON: let the tool report that, not the ACL gate.
+            return False, ""
         for key in ("path", "against"):
             raw = call.arguments.get(key)
             if isinstance(raw, str):
