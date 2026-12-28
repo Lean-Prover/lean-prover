@@ -41,6 +41,27 @@ jobs:
           npm run build
           npm test
 
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
+          echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  $RUNNER_TEMP/install.sh" | sha256sum --check
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, build and test the native CLI
+        run: make -C blood test
+      - name: Compare with the Python CLI
+        run: |
+          pip install -e '.[tui]'
+          make -C blood compat-test
+
   test:
     runs-on: ubuntu-latest
     strategy:

@@ -1648,24 +1648,11 @@ class CliTest(
         self.assertFalse(invocation.exists())
         self.assertIn("1.10.3", self.cli("update", "--offline").stdout)
         self.cli("update", "--check", "--offline", code=1)
-        self.cli("update", "--install", "--offline", code=1)
         self.cli("update", "--install", "--version", "1 ; other", code=2)
+        for args in (("--install",), ("--install", "--offline"), ("--install", "--version", "0.2.3")):
+            self.assertIn("--from DIR", self.cli("update", *args, code=2).stderr)
+        self.assertIn("--from", self.cli("update", "--version", "0.2.3", code=2).stderr)
         self.assertFalse(invocation.exists())
-        self.cli("update", "--install", "--version", "0.2.3")
-        args = json.loads(invocation.read_text())
-        self.assertEqual(args[:4], ["uv", "pip", "install", "--python"])
-        self.assertEqual(args[-2:], ["--upgrade", "lean-prover==0.2.3"])
-        (self.cwd / "bin/uv").unlink()
-        self.cli("update", "--install")
-        self.assertEqual(
-            json.loads(invocation.read_text()), ["pipx", "upgrade", "lean-prover"]
-        )
-        (self.cwd / "fail-install").touch()
-        self.cli("update", "--install", "--version", "0.3", code=1)
-        self.assertEqual(
-            json.loads(invocation.read_text()),
-            ["pipx", "install", "--force", "lean-prover==0.3"],
-        )
         fresh = {
             "package": "lean-prover",
             "checked_at": time.time(),

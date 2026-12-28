@@ -203,7 +203,7 @@ Usage: prover COMMAND [options]
   mcp                  Serve the Model Context Protocol on stdio
   rpc                  Serve native JSONL requests on stdio
   login PROVIDER       Sign in with openai-codex, anthropic or github-copilot
-  update               Check PyPI releases [--check] [--install] [--version PIN]
+  update               Check for releases [--check] or install one [--from DIR --install]
   version              Print the version
 
 Use prover COMMAND --help to see available options.

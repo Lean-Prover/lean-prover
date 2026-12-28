@@ -173,7 +173,7 @@ Pass `--model ID` with the provider. Each installed client manages its own crede
 
 For a **native update**, pass an unpacked platform archive to `prover update --offline --from DIR --check`. The CLI verifies the files listed in `BLOOD-RELEASE` and prints the SHA-256 of the manifest. To install a trusted release, use `prover update --offline --from DIR --install --prefix PATH --sha256 DIGEST`. The digest must come from a trusted source. It identifies the manifest inside the archive. `--version PIN` can also require a specific version.
 
-Without `--from`, `prover update` checks the **Python package** release on PyPI using a one-day cache. `--check` refreshes the cache. `--install` alone requests a Python package upgrade.
+Without `--from`, `prover update` checks the **Python package** release on PyPI using a one-day cache. `--check` refreshes the cache. It never runs a Python package manager: `--install` requires `--from DIR`.
 
 `providers` lists routes locally. `providers --models NAME` queries one provider. `doctor --route PROVIDER MODEL` accepts repeated routes. **Only add `--live` if you accept potential model charges.** Live checks exercise discovery, completion, streaming and an inert tool call. `--repair` additionally checks a fixed proof before and after repair.
 

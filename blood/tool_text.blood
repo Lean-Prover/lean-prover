@@ -1,0 +1,83 @@
+// The wording that agents read for each parameter. The website publishes the
+// same catalog and refuses a prover whose text differs.
+namespace prover
+
+priv fn parameter_text(tool: str, key: str) -> str {
+    match "$tool.$key" {
+        "prove_theorem.statement" =>
+            "Lean theorem statement",
+        "prove_theorem.statement_sha256" =>
+            "Reject any change to this reviewed statement.",
+        "prove_theorem.seconds" | "fill_gaps.seconds" =>
+            "Cooperative time limit",
+        "prove_theorem.max_model_calls" | "fill_gaps.max_model_calls" =>
+            "Maximum generation attempts, including retries and helper calls",
+        "prove_theorem.token_budget" | "fill_gaps.token_budget" =>
+            "Cumulative reported tokens. Limits the next request's output.",
+        "prove_theorem.cost_budget_usd" | "fill_gaps.cost_budget_usd" =>
+            "Estimated spend limit in USD",
+        "prove_theorem.reserve_input" | "fill_gaps.reserve_input" =>
+            "Reserve prompt bytes under a token or cost budget",
+        "validate_proof.lean_code" =>
+            "Full Lean file text to validate",
+        "validate_proof.statement" =>
+            "Expected theorem signature for match",
+        "loogle_search.query" =>
+            "Loogle pattern e.g. (?a -> ?b) -> List ?a -> List ?b",
+        "project_status.path" =>
+            "The folder of a Lake project, or a file in it",
+        "fill_gaps.path" | "try_proofs.path" | "check_file.path" =>
+            "A .lean file inside a Lake project",
+        "fill_gaps.line" =>
+            "Only the `sorry` on this line",
+        "fill_gaps.declaration" =>
+            "Only the gaps of this theorem",
+        "fill_gaps.hint" =>
+            "Author notes for the optional model.",
+        "fill_gaps.use_model" =>
+            "Also let prover's own model work on the open gaps",
+        "fill_gaps.base_sha256" =>
+            "Require this file revision",
+        "fill_gaps.write" =>
+            "Put the proofs into the file",
+        "try_proofs.line" =>
+            "The line of the `sorry`",
+        "try_proofs.search" =>
+            "Use ordered candidates, branch on open goals or complete a partial sketch.",
+        "try_proofs.attempts" =>
+            "Search cap, default 8",
+        "try_proofs.beam_width" =>
+            "Beam width, default 2",
+        "try_proofs.seconds" =>
+            "Seconds per search attempt",
+        "try_proofs.base_sha256" =>
+            "Reject stale source before trying tactics",
+        "try_proofs.proofs" =>
+            "Optional starting tactics in search mode. Otherwise supply at least one proof.",
+        "check_file.against" =>
+            "A .lean file with the statements to prove",
+        "disprove.statement" =>
+            "For example: ∀ n : ℕ, n ^ 2 < 2 ^ n",
+        "find_lemmas.path" =>
+            "The file whose imports to search (default: all of Mathlib)",
+        "refactor.declaration" =>
+            "Name to change. Optional for format, omitted for merge.",
+        "refactor.new_name" =>
+            "Fresh simple identifier for rename or factor.",
+        "refactor.width" =>
+            "Preferred line width for format. Default 100.",
+        "refactor.kind" =>
+            "For normalize.",
+        "refactor.source" =>
+            "Second complete file using only imports already present, for merge.",
+        "refactor.proof" =>
+            "One replacement tactic for repair, without 'by'.",
+        "proof_steps.path" | "shorten_proofs.path" | "inspect_position.path" | "diagnostics.path" | "review_patch.path" =>
+            "Lean file relative to the workspace",
+        "review_patch.dependents" =>
+            "Rebuild transitive importers in the built Lake project.",
+        "review_patch.repair_declaration" =>
+            "Named theorem with one broken tactic in the original file.",
+        _ => "",
+    }
+}

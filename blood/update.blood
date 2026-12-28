@@ -68,64 +68,30 @@ priv fn latest_release(force: bool, offline: bool) -> str needs { Runtime } fail
     latest
 }
 
-priv fn upgrade_args(pipx: bool, uv: bool, python: str, version: str) -> Vec<str> {
-    let target = if version.is_empty() { "lean-prover" } else { "lean-prover==$version" }
-    if uv { return ["uv", "pip", "install", "--python", python.clone(), "--upgrade", target] }
-    if pipx {
-        if version.is_empty() { return ["pipx", "upgrade", target] }
-        return ["pipx", "install", "--force", target]
-    }
-    [python.clone(), "-m", "pip", "install", "--upgrade", target]
-}
-
-priv fn install_release(version: str) -> u8 needs { Runtime } fails { Problem } {
-    let python = std.sys.which("python3", .AllowScripts) ?? "python3"
-    let args = upgrade_args(std.sys.which("pipx", .AllowScripts).is_some(),
-                            std.sys.which("uv", .AllowScripts).is_some(), python, version)
-    let cmd = std.sys.command(args[0])
-    cmd.args = args.slice(1, args.len())
-    cmd.timeout_ns = 300000000000
-    let entries: Vec<str> = []
-    for key in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "VIRTUAL_ENV", "PIPX_HOME", "PIPX_BIN_DIR",
-                "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
-        if std.sys.Env.var(key) is .Some(value) { entries.push("$key=$value") }
-    }
-    cmd.env = .Some(move entries)
-    put_line("Updating the Python distribution of lean-prover. Rebuild the Blood executable from source separately.")?
-    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { fail problem("cannot run ${args[0]}") }
-    if out.timed_out { fail problem("package installation timed out") }
-    put_line("${std.text.join(args, " ")}  (${out.status})")?
-    if succeeded(out) { put_line("Package installation completed.")?; return 0 }
-    std.sys.Stdio.eprintln("package installation failed")
-    1
-}
-
 priv fn update_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
     let version = opt(cli, "version")
     if has(cli, "version") && !pin_syntax(version) { fail problem("invalid --version pin") }
     if has(cli, "from") { return native_update(cli)? }
     if has(cli, "prefix") || has(cli, "sha256") { fail problem("--prefix and --sha256 require --from DIR") }
-    if !has(cli, "install") && !version.is_empty() { fail problem("--version requires --install") }
+    // Never hand this command to a Python package manager. It would replace the
+    // native build with whatever that package name resolves to.
+    if has(cli, "install") { fail problem("--install needs --from DIR, an unpacked Blood release") }
+    if !version.is_empty() { fail problem("--version requires --from DIR") }
     let offline = has(cli, "offline") || enabled("PROVER_OFFLINE")
-    if offline && has(cli, "install") { std.sys.Stdio.eprintln("offline mode prevents installation"); return 1 }
     let latest = match try latest_release(has(cli, "check"), offline) {
         .Ok(value) => value.clone(),
         .Err(e) => { std.sys.Stdio.eprintln("update check failed: ${e.message}"); return 1 },
     }
     let newer = newer_release(latest, version_string())?
     if newer { put_line("update available: ${version_string()} -> $latest")? }
-    if has(cli, "install") && (newer || !version.is_empty()) { return install_release(version)? }
-    if newer { put_line("run with --install to upgrade the PyPI package")? }
+    if newer { put_line("unpack a Blood release and run with --from DIR --install")? }
     else { put_line("lean-prover ${version_string()} is up to date")? }
     0
 }
 
-test "compare Python releases numerically and keep pins as a single argument" {
+test "compare Python releases numerically and reject unsafe pins" {
     assert newer_release("0.10.0", "0.9.0")?
     assert !newer_release("0.1rc1", "0.1.0")? && !newer_release("0.1", "0.1.0")?
     assert !newer_release("0.1.dev4", "0.1.0")? && newer_release("v0.1.post3", "0.1.0")?
     assert !pin_syntax("--help") && !pin_syntax("0.1\n") && !pin_syntax("0.3 /example")
-    assert upgrade_args(true, false, "python3", "1.0")[3] == "lean-prover==1.0"
-    assert upgrade_args(true, true, "python3", "")[0] == "uv"
-    assert upgrade_args(false, false, "python3", "")[2] == "pip"
 }

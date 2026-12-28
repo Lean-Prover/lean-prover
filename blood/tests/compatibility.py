@@ -14,17 +14,8 @@ BLOOD = Path(__file__).resolve().parents[1]
 NATIVE = Path(os.environ.get("PROVER_BINARY", BLOOD / "target/prover")).resolve()
 
 
-def contract(value):
-    """Allow prose changes while checking nested JSON Schema and tool metadata."""
-    if isinstance(value, list):
-        return [contract(item) for item in value]
-    if isinstance(value, dict):
-        return {k: contract(v) for k, v in value.items() if k != "description"}
-    return value
-
-
 def schema_contract(payload):
-    tools = {item["name"]: contract(item) for item in payload["tools"]}
+    tools = {item["name"]: item for item in payload["tools"]}
     assert len(tools) == len(payload["tools"])
     return payload["schema_version"], tools
 
@@ -144,7 +135,7 @@ def compare(workspace):
     print(f"{len(actual)} tool schemas, defaults, constraints and effects match")
     for dialect in ("openai-tools", "anthropic-tools", "responses-tools"):
         py, blood = [
-            contract(json_result(exe, "connect", dialect)) for exe in (python, NATIVE)
+            json_result(exe, "connect", dialect) for exe in (python, NATIVE)
         ]
         assert py == blood, dialect
     assert run(python, "connect", "instructions") == run(

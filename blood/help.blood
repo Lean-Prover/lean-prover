@@ -22,7 +22,7 @@ priv fn option_usage(cmd: str, flag: str) -> str {
         }
     }
     let note = match key {
-        "install" => "Install a native bundle with --from, or upgrade the PyPI package without it.",
+        "install" => "Install the unpacked Blood release given with --from.",
         "from" => "Check a trusted, unpacked Blood release directory locally.",
         "prefix" => "Install the native command under this directory (default ~/.local).",
         "sha256" => "Require this SHA-256 digest for the local release manifest.",
