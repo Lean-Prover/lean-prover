@@ -1,0 +1,185 @@
+namespace prover
+
+priv fn load_spec(p: Project, dir: str, original: str) -> Module needs { Runtime } fails { Problem } {
+    let errors: Vec<Finding> = []
+    let spec = compile_module(p, dir, original, mut errors)?
+    if !errors.is_empty() { fail problem("the reference does not compile: ${errors[0].text}") }
+    if !spec.constants.any({ c => c.line.is_some() }) { fail problem("no written declarations to compare") }
+    spec
+}
+
+priv fn extract_declarations(p: Project, dir: str, source: str, spans: Vec<Span>, names: Vec<str>,
+                             selected: str, mut spec: Module) -> (str, Vec<str>) needs { Runtime } fails { Problem } {
+    let path = "$dir/ProverTarget.olean"
+    let artifacts: Vec<str> = [path.clone()]
+    for part in ["server", "private"] { if exists("$path.$part") { artifacts.push("$path.$part") } }
+    let files = array([array([string("ProverTarget"), encode(artifacts)])])
+    let result = tool(p, object([("command", string("status")), ("files", files)]))?
+    let modules = decode<Vec<BuiltModule>>(field(result, "modules"))?
+    if modules.len() != 1 { fail problem("missing declaration dependencies") }
+    let todo: Vec<str> = []
+    for query in selected.split(",") { todo.push(names[select_span(names, query.trim())?].clone()) }
+    let keep = Set.new<str>()
+    while !todo.is_empty() {
+        let name = todo.pop() ?? ""
+        if !keep.insert(name.clone()) { continue }
+        let matches = modules[0].declared.filter({ d => d.name == name })
+        if matches.len() != 1 || !names.contains(name) { fail problem("unknown dependency $name") }
+        todo.append_cloned(matches[0].uses)
+    }
+    let edits: Vec<Edit> = []
+    for i in 0..names.len() {
+        if keep.contains(names[i]) { continue }
+        let d = spans[i]
+        let before = (source[0..d.start].rfind("\n") ?? d.start)
+        let line = if before == d.start { 0u64 } else { before+1 }
+        let start = if source[line..d.start].trim().is_empty() { line } else { d.start }
+        let stop = if d.stop < source.len() && source.byte(d.stop) == 10 { d.stop+1 } else { d.stop }
+        edits.push(Edit { start, stop, replacement: "" })
+    }
+    spec.constants = spec.constants.filter({ c => c.line.is_none() || keep.contains(c.name) })
+    (splice(source, move edits)?, [name.clone() for name in names if keep.contains(name)])
+}
+
+priv fn merge_sources(original: str, extra: str) -> str fails { Problem } {
+    let available = Set.new<str>()
+    let pieces: Vec<str> = []
+    for (copy, source) in [(false, original.clone()), (true, extra.clone())] {
+        let previous = 0u64
+        let words = tokens(source)
+        for i in 0..words.len() {
+            let token = words[i]
+            if token.word != "import" { continue }
+            let end = source.find_from("\n", token.stop) ?? source.len()
+            let last = i+1
+            while last+1 < words.len() && words[last+1].start < end { last += 1 }
+            if last >= words.len() || words[last].stop > end { fail problem("missing imported module") }
+            let name = source[words[i+1].start..words[last].stop].clone()
+            if name.split(".").any({ part => !simple_name(part) }) { fail problem("expected one module per import") }
+            if !copy { available.insert(name.clone()); continue }
+            if !available.contains(name) { fail problem("the destination must already import $name") }
+            pieces.push(source[previous..token.start].clone())
+            pieces.push(source[token.stop..words[i+1].start].clone())
+            previous = words[last].stop
+        }
+        if copy { pieces.push(source[previous..source.len()].clone()) }
+    }
+    "${original.trim_end()}\n\n${std.text.join(pieces, "").trim()}\n"
+}
+
+priv fn local_rename(p: Project, original: str, change: Rename, reverse: bool) -> str needs { Runtime } fails { Problem } {
+    let dir = scratch(p.dir)?
+    defer discard_dir(dir)
+    let index = "$dir/Rename.ilean"
+    let path = "$dir/Rename.lean"
+    let plan = "$dir/Rename.setup.json"
+    save(path, original)?
+    save(plan, setup_text(p.setup, text(p.setup.meta, "name").is_empty()))?
+    let out = run_process(p.root, p.vars, p.lean, ["--root=$dir", "--setup=$plan", "-i", index.clone(), path], p.timeout)?
+    if !succeeded(out) || !exists(index) { fail problem("Lean did not produce a reference index") }
+    rename_edits(json_document(index)?, change.owner, original, change, reverse)?
+}
+
+priv fn declaration_preview(p: Project, path: str, original: str, args: std.json.Value, candidate: str)
+    -> (str, Report, std.json.Value) needs { Runtime } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let spans = named_spans(p, path, original)?
+    let action = text(args, "action")
+    let selected = text(args, "declaration")
+    let info = object([("action", string(action))])
+    let reference = original.clone()
+    let source = ""
+    if action == "repair" {
+        let repair = repair_proof(p, path, original, spans, args)?
+        reference = repair.reference.clone()
+        source = if candidate.is_empty() { repair.changed.clone() } else { candidate.clone() }
+        info = merged(info, object([("repair_declaration", string(repair.name)), ("diagnostics", encode(repair.diagnostics))]))
+    }
+    let dir = "${p.dir}/reference"
+    let spec = load_spec(p, dir, reference)?
+    let names = qualified_spans(spec, spans)?
+    if action == "merge" {
+        let extra = text(args, "source").replace("\r\n", "\n")
+        guard_source(extra, true)?
+        source = merge_sources(original, extra)?
+        let other = load_spec(p, "${p.dir}/second", extra)?
+        let _ = qualified_spans(other, named_spans(p, path, extra)?)?
+        spec.constants.append_cloned(other.constants)
+        let _ = index_constants(spec)?
+    } else if action == "extract" {
+        let (body, included) = extract_declarations(p, dir, original, spans, names, selected, mut spec)?
+        source = move body
+        info = merged(info, object([("included", encode(included))]))
+    } else {
+        let query = if action == "factor" { selected.split(":").get(0) ?? "" } else { selected.clone() }
+        let index = select_span(names, query)?
+        let d = spans[index]
+        let name = names[index]
+        if d.kind == "def" { fail problem("this action requires a theorem or lemma") }
+        let new = text(args, "new_name")
+        if action == "rename" || action == "factor" {
+            if !simple_name(new) || tokens(original).any({ t => t.word == new }) { fail problem("expected a fresh simple new_name") }
+        }
+        match action {
+            "exercise" => {
+                source = "${original[0..d.assignment]} by sorry${original[d.stop..original.len()]}"
+                let note = object([("name", string(name)), ("line", number(d.line))])
+                info = merged(info, object([("intentional_gaps", array([note]))]))
+            },
+            "normalize" => {
+                let kind = field(args, "kind").as_str() ?? "theorem"
+                let block = original[d.identifier..d.stop]
+                let tidy = [row.trim_end() for row in block.lines()]
+                source = "${original[0..d.keyword]}$kind ${std.text.join(tidy, "\n")}${original[d.stop..original.len()]}"
+            },
+            "rename" => {
+                let owner = field(p.setup.meta, "name").as_str() ?? "ProverTarget"
+                let change = rename_spec(owner, name, new)?
+                source = local_rename(p, original, change, false)?
+                if local_rename(p, source, change, true)? != original { fail problem("reference resolution changed during rename") }
+                adjust_spec(change, mut spec)?
+            },
+            "factor" => {
+                let trace = proof_trace(p, path, original, d)?
+                if trace.decl != name { fail problem("unexpected declaration in Lean proof trace") }
+                let (body, details) = factor_proof(original, d, trace, args)?
+                source = move body
+                info = merged(info, object([("factor", details)]))
+            },
+            "repair" => {
+                if name != text(info, "repair_declaration") { fail problem("declaration changed during repair") }
+            },
+            _ => fail problem("unsupported refactoring action"),
+        }
+    }
+    let report = Report { file: path.clone(), receipt: object([]) }
+    verify_candidate(p, p.dir, source, .Some(move spec), true, false, mut report)?
+    report.seconds = elapsed(start)
+    (source, report, info)
+}
+
+priv fn refactor_patch(path: str, args: std.json.Value, candidate: str = "", timeout: u64 = 300)
+    -> Patch needs { Runtime } fails { Problem } {
+    let original = require_base(path, text(args, "base_sha256"))?
+    let clean = original.replace("\r\n", "\n")
+    let crlf = original.contains("\r\n")
+    if clean.contains("\r") || (crlf && original.count("\r\n") != clean.count("\n")) {
+        fail problem("refactoring requires consistent line endings")
+    }
+    let p = open_project(path, timeout)?
+    defer discard_dir(p.dir)
+    let before = receipt(p, [path.clone()])?
+    let (source, report, info) = declaration_preview(p, path, clean, args, candidate.replace("\r\n", "\n"))?
+    if read(path)? != original || before.encode() != receipt(p, [path.clone()])?.encode() {
+        fail problem("source or project changed during refactoring")
+    }
+    report.receipt = before.clone()
+    let result = if crlf { source.replace("\n", "\r\n") } else { source.clone() }
+    Patch { path: path.clone(), original, source: result, info, ok: report.ok && text(args, "action") != "exercise", check: encode(report) }
+}
+
+test "merging keeps comments and rejects new imports" {
+    let src = merge_sources("import A\ntheorem t : True := by trivial", "import A -- shared\ntheorem u : True := t")?
+    assert src.count("import A") == 1 && src.contains("-- shared") && src.contains("theorem u")
+    assert (try merge_sources("import A", "import B\n")).is_err()
+}

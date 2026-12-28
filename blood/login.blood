@@ -1,0 +1,128 @@
+// Keep interactive authorization in the provider's supported client. The
+// client owns sign-in and refresh. No browser credentials cross this boundary.
+namespace prover
+
+priv fn client_provider(name: str) -> bool {
+    name == "openai-codex" || name == "github-copilot" || name == "claude-cli"
+}
+
+priv fn client_program(name: str) -> str fails { Problem } {
+    match name {
+        "openai-codex" => "codex",
+        "anthropic" | "claude-cli" => "claude",
+        "github-copilot" => "copilot",
+        _ => fail problem("expected openai-codex, anthropic or github-copilot"),
+    }
+}
+
+priv fn client_keys(program: str, interactive: bool) -> Vec<str> {
+    let keys: Vec<str> = ["PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+        "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS", "SSL_CERT_FILE", "SSL_CERT_DIR"]
+    if interactive { keys.append_move(["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]) }
+    if program == "claude" { keys.push("CLAUDE_CONFIG_DIR") }
+    if program == "codex" { keys.push("CODEX_HOME") }
+    if program == "copilot" { keys.push("COPILOT_HOME") }
+    keys
+}
+
+priv fn client_path(program: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let .Some(path) = std.sys.which(program, .AllowScripts) else { fail problem("install $program and add it to PATH") }
+    if !std.path.is_abs(path) { fail problem("use an absolute PATH entry for $program") }
+    path
+}
+
+priv fn client_sign_in(name: str) -> bool needs { Runtime } fails { Problem } {
+    let program = client_program(name)?
+    let args: Vec<str> = [client_path(program)?]
+    if program == "claude" { args.append_move(["auth", "login", "--console"]) }
+    else if program == "copilot" { args.append_move(["login", "--device-code"]) }
+    else { args.push("login") }
+    let argv: Vec<std.bytes.Bytes> = []
+    for arg in args {
+        let part = std.bytes.Bytes.new()
+        part.push_str(arg)
+        argv.push(move part)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let work = scratch(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+    defer discard_dir(work)
+    cmd.in_dir(work)
+    let vars = std.sys.EnvMap.empty()
+    for key in client_keys(program, true) {
+        if std.sys.Env.var(key) is .Some(value) {
+            try { vars = vars.set(key, value)? } catch {
+                std.Malformed { .. } => fail problem("invalid environment for sign-in"),
+            }
+        }
+    }
+    cmd.env = .Some(move vars)
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+                                      own_group: false, reset_sigpipe: true }
+    let .Ok(status) = (try std.sys.run_raw_inherit(cmd, opts)) else { fail problem("cannot launch $program login") }
+    status is .Code { code: 0 }
+}
+
+priv fn key_file() -> str needs { std.sys.Env } { "${configuration()}/provider-keys.json" }
+
+priv fn key_for_endpoint(route: Route) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let configured = text(route.custom, "api_key")
+    if !configured.is_empty() { return configured }
+    let variable = if route.prefix.is_empty() { text(route.custom, "env_key") } else { "${route.prefix}_API_KEY" }
+    if !variable.is_empty() {
+        if variable.contains("=") || !safe_header_value(variable) { fail problem("invalid provider variable") }
+        if std.sys.Env.var_non_empty(variable) is .Some(value) { return value.clone() }
+    }
+    if route.custom.is_object() {
+        let vendor = if wire_name(route) == "anthropic" { "ANTHROPIC" } else { "OPENAI" }
+        let origin = origin_of(route.base).lower()
+        if origin == "https://api.${vendor.lower()}.com" || origin == origin_of(env("${vendor}_BASE_URL")).lower() {
+            if std.sys.Env.var_non_empty("${vendor}_API_KEY") is .Some(value) { return value.clone() }
+        }
+    }
+    let entry = field(config_object(key_file())?, route.name)
+    if text(entry, "endpoint") == route.base { text(entry, "key") } else { "" }
+}
+
+priv fn store_key(route: Route, key: str) needs { Runtime } fails { Problem } {
+    if key.is_empty() || key.len() > 16384 { fail problem("invalid API key length") }
+    for i in 0..key.len() {
+        if key.byte(i) <= 32 || key.byte(i) >= 127 { fail problem("invalid API key") }
+    }
+    let path = key_file()
+    mkdir(parent(path))?
+    try {
+        let fd = std.sys.Fs.open(parent(path), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let before = config_object(path)?
+        let entry = object([("endpoint", string(route.base)), ("key", string(key))])
+        let after = merged(before, object([(route.name.clone(), entry)]))
+        write_mode(path, "${after.encode()}\n", 384)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the configuration directory"),
+        _ => ?
+    }
+}
+
+priv fn login_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let name = cli.args[0].lower()
+    let offline = has(cli, "offline") || enabled("PROVER_OFFLINE")
+    if has(cli, "key") {
+        if opt(cli, "key") != "-" || std.sys.Stdio.is_tty(0) { fail problem("pipe an API key to login PROVIDER --key -") }
+        if client_provider(name) || name == "llama.cpp" { fail problem("choose an HTTP API provider for --key -") }
+        let r = provider_route(name, "", offline)?
+        if client_provider(wire_name(r)) { fail problem("this provider requires client sign-in") }
+        let key = stdin_text()?.trim()
+        store_key(r, key)?
+        put_line("Saved the $name API key for this endpoint.")?
+        return 0
+    }
+    let _ = client_program(name)?
+    if offline { std.sys.Stdio.eprintln("offline mode prevents sign-in"); return 1 }
+    if !client_sign_in(name)? { std.sys.Stdio.eprintln("sign-in did not complete"); return 1 }
+    put_line("signed in to $name")?
+    let route = if name == "anthropic" { "claude-cli" } else { name.clone() }
+    put_line("Use --provider $route --model ID to select this client.")?
+    0
+}

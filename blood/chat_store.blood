@@ -1,0 +1,201 @@
+namespace prover
+
+priv struct Conversation {
+    name: str, root: str, path: str, header: std.json.Value, history: Vec<std.json.Value> = [],
+    previous: str = "", context_bytes: u64 = 196608, proposal: std.json.Value = .Null, record: bool = true,
+    pending: Vec<std.json.Value> = [], inode: u64 = 0, device: u64 = 0, interactive: bool = false,
+    images: bool = false, plain: bool = false,
+}
+
+priv fn valid_chat_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.len() > 100 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn last_chat(root: str, dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !exists(dir) { return "" }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail problem("cannot list chats") }
+    let latest = ""
+    let time = 0i64
+    for f in entries {
+        if !(f.kind is .File) || !f.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${f.name}"
+        let .Ok(stat) = (try std.sys.Fs.lstat(path)) else { continue }
+        if stat.modified.ns <= time { continue }
+        let .Ok(raw) = (try bounded_read(path, 16777216)) else { continue }
+        let first = raw[0..(raw.find("\n") ?? raw.len())].clone()
+        if text(parse(first) ?? .Null, "cwd") == root {
+            latest = f.name.strip_suffix(".jsonl") ?? ""
+            time = stat.modified.ns
+        }
+    }
+    latest
+}
+
+priv fn chat_text(value: str) -> std.json.Value {
+    object([("type", string("text")), ("text", string(value))])
+}
+
+// Only text blocks can contribute to a textual prompt or terminal output.
+priv fn chat_content(row: std.json.Value) -> str {
+    let content = field(row, "content")
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = ""
+    for part in elements(content) ?? [] {
+        if text(part, "type") == "text" { out.push(text(part, "text")) }
+    }
+    out
+}
+
+// A crash may leave calls without results. Keep complete pairs and ordinary
+// text. Replaying a saved conversation must never run a tool a second time.
+priv fn restore_chat(mut chat: Conversation, data: str) fails { Problem } {
+    let header = true
+    let rows: Vec<std.json.Value> = []
+    for line in data.split("\n") {
+        if header {
+            let row = parse(line)?
+            if text(row, "cwd") != chat.root { fail problem("chat belongs to a different project") }
+            chat.header = row.clone()
+            header = false
+            continue
+        }
+        let row = parse(line) ?? .Null
+        let role = text(row, "role")
+        if role == "compactionSummary" {
+            rows.clear()
+            rows.push(chat_message("user", "Summary of earlier turns\n${text(row, "summary")}"))
+        } else if role == "user" || role == "assistant" || role == "toolResult" { rows.push(row.clone()) }
+    }
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let role = text(row, "role")
+        i += 1
+        if role == "user" {
+            let blocks = safe_content(row, chat.images)
+            if !blocks.is_empty() {
+                chat.history.push(object([("role", string("user")), ("content", array(move blocks))]))
+            }
+            continue
+        }
+        if role != "assistant" { continue }
+        let start = i
+        while i < rows.len() && text(rows[i], "role") == "toolResult" { i += 1 }
+        let blocks = safe_content(row, false)
+        let replies: Vec<std.json.Value> = []
+        let seen = Set.new<str>()
+        for part in elements(field(row, "content")) ?? [] {
+            if text(part, "type") != "toolCall" || replies.len() >= 16 { continue }
+            let id = text(part, "id")
+            let name = text(part, "name")
+            let args = field(part, "arguments")
+            if !valid_call(id, name, args) || !seen.insert(id.clone()) { continue }
+            for j in start..i {
+                if text(rows[j], "toolCallId") != id || text(rows[j], "toolName") != name { continue }
+                let content = safe_content(rows[j], chat.images)
+                if content.is_empty() { content.push(chat_text("[empty result]")) }
+                blocks.push(tool_call(id, name, args))
+                replies.push(object([("role", string("toolResult")), ("toolCallId", string(id)),
+                                     ("toolName", string(name)), ("content", array(move content)),
+                                     ("isError", boolean(flag(rows[j], "isError")))]))
+                break
+            }
+        }
+        if !blocks.is_empty() {
+            chat.history.push(object([("role", string("assistant")), ("content", array(move blocks))]))
+            chat.history.append_move(move replies)
+        }
+    }
+    chat.previous = digest(data)
+}
+
+priv fn open_chat(cli: Cli, root: str, route: Route) -> Conversation needs { Runtime } fails { Problem } {
+    let dir = "${configuration()}/chats"
+    let name = opt(cli, "session-id")
+    if name.is_empty() && has(cli, "continue") { name = last_chat(root, dir)? }
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    if name.is_empty() {
+        let (_, seed) = std.sys.Fs.temp_seed("chat")
+        name = "${time[0..10]}-$seed"
+    }
+    if !valid_chat_name(name) { fail problem("use letters, digits, hyphens and underscores in a chat name") }
+    let path = "$dir/$name.jsonl"
+    let record = !has(cli, "no-record") && !enabled("PROVER_NO_SESSIONS")
+    let header = object([("cwd", string(root)), ("started", string(time))])
+    let window = model_window(.Some(route.clone()))?
+    let context_bytes = if window == 0 { 196608u64 } else { std.num.min(196608u64, window*3) }
+    let chat = Conversation { name, root: root.clone(), path: path.clone(), header, record, context_bytes,
+                              plain: has(cli, "text-tools"), images: has(cli, "images") }
+    if exists(path) { restore_chat(mut chat, bounded_read(path, 16777216)?)? }
+    chat
+}
+
+priv fn remember_chat(mut chat: Conversation, row: std.json.Value) needs { std.sys.Clock } {
+    let when = std.json.Value.from_i64(std.sys.Clock.wall().ns / 1000000)
+    chat.history.push(row.clone())
+    if chat.record { chat.pending.push(merged(row, object([("timestamp", when)]))) }
+}
+
+priv fn remember_user(mut chat: Conversation, message: str) needs { std.sys.Clock } {
+    remember_chat(mut chat, chat_message("user", message))
+}
+
+priv fn remember_assistant(mut chat: Conversation, route: Route, turn: ChatTurn, before: Budget, after: Budget)
+    needs { std.sys.Clock } {
+    let blocks: Vec<std.json.Value> = []
+    if !turn.answer.is_empty() { blocks.push(chat_text(turn.answer)) }
+    for call in turn.calls { blocks.push(call.clone()) }
+    let tokens_in = after.input-before.input
+    let tokens_out = after.output-before.output
+    let cache_read = after.cached-before.cached
+    let cache_write = after.stored-before.stored
+    let usage = object([("input", number(tokens_in-std.num.min(tokens_in,cache_read+cache_write))),
+                        ("output", number(tokens_out)), ("totalTokens", number(tokens_in+tokens_out)),
+                        ("cacheRead", number(cache_read)), ("cacheWrite", number(cache_write))])
+    remember_chat(mut chat, object([("role", string("assistant")), ("content", array(move blocks)),
+        ("model", string(route.model)), ("provider", string(route.name)), ("usage", usage),
+        ("stopReason", string(turn.reason))]))
+}
+
+// The caller holds the same exclusive file lock used by Python. Append to
+// that inode so neither program invalidates the other's lock or prior rows.
+priv fn persist_chat(mut chat: Conversation) needs { Runtime } fails { Problem } {
+    if !chat.record || chat.pending.is_empty() { return }
+    let path = chat.path.clone()
+    let before = bounded_read(path, 16777216)?
+    if chat.previous != digest(before) { fail problem("this chat was changed in another terminal") }
+    let raw = if before.is_empty() { "${chat.header.encode()}\n" } else if before.ends_with("\n") { "" } else { "\n" }
+    for item in chat.pending { raw.push("${item.encode()}\n") }
+    if before.len() + raw.len() > 16777216 { fail problem("chat is full. Start another session") }
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if stat.inode != chat.inode || stat.dev != chat.device || stat.len != before.len() {
+            fail problem("chat file changed while it was open")
+        }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(raw)
+        let at = 0u64
+        while at < bytes.len() {
+            let n = std.sys.Fs.write_at(fd, stat.len + at, bytes.view_range(at, bytes.len()))?
+            if n == 0 { fail problem("short write to $path") }
+            at += n
+        }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot append to $path"),
+        _ => ?
+    }
+    chat.previous = digest("$before$raw")
+    chat.pending.clear()
+}
+
+test "chat names cannot escape the directory" {
+    assert valid_chat_name("project-3.2") && !valid_chat_name("../other")
+    assert !valid_chat_name("/") && !valid_chat_name(".hidden")
+}

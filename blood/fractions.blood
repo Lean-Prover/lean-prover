@@ -1,0 +1,100 @@
+// Small exact calculations for Lean proof hints. Reject oversized results,
+// ill-formed literals and zero denominators before generating any tactic.
+namespace prover
+
+@derive(std.Eq)
+priv struct Fraction { top: std.bigint.BigInt, bottom: std.bigint.BigInt }
+
+priv fn whole_q(n: i64) -> Fraction {
+    Fraction { top: std.bigint.BigInt.from_i64(n), bottom: std.bigint.BigInt.one() }
+}
+
+priv fn count_q(n: u64) -> Fraction {
+    Fraction { top: std.bigint.BigInt.from_u64(n), bottom: std.bigint.BigInt.one() }
+}
+
+priv fn reduce_q(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Fraction fails { Problem } {
+    if b.is_zero() { fail problem("zero denominator") }
+    if a.is_zero() { return whole_q(0) }
+    let x = a.abs()
+    let y = b.abs()
+    while !y.is_zero() {
+        let z = x.rem(y) ?? std.bigint.BigInt.zero()
+        x = move y
+        y = move z
+    }
+    let gcd = if b.is_neg() { x.neg() } else { x.clone() }
+    let top = a.div(gcd) ?? std.bigint.BigInt.zero()
+    let bottom = b.div(gcd) ?? std.bigint.BigInt.zero()
+    if top.bit_len() > 256 || bottom.bit_len() > 256 { fail problem("large proof coefficient") }
+    Fraction { top, bottom }
+}
+
+priv fn literal_q(token: str) -> Fraction fails { Problem } {
+    if token.is_empty() || token.len() > 40 { fail problem("expected a small numeral") }
+    let parts = token.split(".")
+    if parts.len() > 2 || parts.any({ s => s.is_empty() }) { fail problem("malformed number") }
+    for s in parts {
+        for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { fail problem("expected a numeral") } }
+    }
+    let digits = std.text.join(parts, "")
+    let ten = if parts.len() == 2 { "1${"0".repeat(parts[1].len())}" } else { "1" }
+    let .Ok(top) = (try std.bigint.BigInt.parse(digits)) else { fail problem("bad numerator") }
+    let .Ok(bottom) = (try std.bigint.BigInt.parse(ten)) else { fail problem("bad denominator") }
+    reduce_q(top, bottom)?
+}
+
+priv fn minus_q(a: Fraction) -> Fraction {
+    Fraction { top: a.top.neg(), bottom: a.bottom.clone() }
+}
+
+priv fn add_q(a: Fraction, b: Fraction) -> Fraction fails { Problem } {
+    let x = a.top.mul(b.bottom)
+    let y = b.top.mul(a.bottom)
+    reduce_q(x.add(y), a.bottom.mul(b.bottom))?
+}
+
+priv fn mul_q(a: Fraction, b: Fraction) -> Fraction fails { Problem } {
+    reduce_q(a.top.mul(b.top), a.bottom.mul(b.bottom))?
+}
+
+priv fn div_q(a: Fraction, b: Fraction) -> Fraction fails { Problem } {
+    reduce_q(a.top.mul(b.bottom), a.bottom.mul(b.top))?
+}
+
+priv fn power_q(a: Fraction, n: u64) -> Fraction fails { Problem } {
+    if n > 128 { fail problem("exponent is too large for a hint") }
+    let result = whole_q(1)
+    let base = a.clone()
+    let k = n
+    while k > 0 {
+        if k%2 == 1 { result = mul_q(result, base)? }
+        k /= 2
+        if k > 0 { base = mul_q(base, base)? }
+    }
+    result
+}
+
+priv fn as_natural(a: Fraction) -> u64 fails { Problem } {
+    if a.bottom != std.bigint.BigInt.one() || a.top.is_neg() { fail problem("expected a natural number") }
+    let .Ok(value) = (try a.top.to_u64_checked()) else { fail problem("expected a small natural number") }
+    value
+}
+
+priv fn show_q(a: Fraction) -> str {
+    if a.bottom == std.bigint.BigInt.one() { a.top.to_str() }
+    else { "${a.top.to_str()} / ${a.bottom.to_str()}" }
+}
+
+test "exact proof hint fractions reject oversized powers and normalize signs" {
+    try {
+        let x = literal_q("1.125")?
+        assert show_q(x) == "9 / 8"
+        assert show_q(add_q(x, div_q(whole_q(1), whole_q(-8))?)?) == "1"
+        assert show_q(power_q(whole_q(2), 80)?) == "1208925819614629174706176"
+        assert (try power_q(whole_q(99), 100)).is_err()
+        assert (try div_q(whole_q(1), whole_q(0))).is_err()
+        assert (try literal_q("0.1.2")).is_err()
+        assert as_natural(whole_q(2))? == 2
+    } catch { _ => assert false }
+}

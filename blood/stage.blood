@@ -1,0 +1,104 @@
+namespace prover
+
+priv fn redirect_artifacts(arts: std.json.Value, old: str, overlay: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    if arts.is_array() {
+        let paths: Vec<std.json.Value> = []
+        for a in elements(arts)? { paths.push(redirect_artifacts(a, old, overlay)?) }
+        return array(move paths)
+    }
+    if arts.as_str() is .Some(path) && path.starts_with("$old/") {
+        let staged = "$overlay${path[old.len()..path.len()]}"
+        if !exists(staged) || absolute(staged)? != staged { fail problem("missing staged artifact $staged") }
+        return string(staged)
+    }
+    arts.clone()
+}
+
+priv fn staged_setup(setup: LakeSetup, deps: Vec<str>, lib: str, overlay: str)
+    -> LakeSetup needs { std.sys.Fs } fails { Problem } {
+    let result = setup.clone()
+    for name in deps {
+        let arts = setup.imports.lookup(name) ?? ""
+        let path = "$lib/${module_path(name)?}.olean"
+        if !arts.contains(string(path).encode()) { fail problem("unsupported import layout for $name") }
+        result.imports.insert(name.clone(), redirect_artifacts(parse(arts)?, lib, overlay)?.encode())
+    }
+    result
+}
+
+priv fn export_module(p: Project, overlay: str, source: str, index: str) needs { Runtime } fails { Problem } {
+    let name = text(p.setup.meta, "name")
+    let out = "$overlay/${module_path(name)?}.olean"
+    mkdir(parent(out))?
+    let dir = p.dir
+    let plan = "$dir/module.setup.json"
+    let file = "$dir/Candidate.lean"
+    save(plan, setup_text(p.setup, false))?
+    save(file, source)?
+    let args: Vec<str> = ["--root=$dir", "--setup=$plan", "-o", out.clone()]
+    if !index.is_empty() { args.append_move(["-i", index.clone()]) }
+    args.push(move file)
+    let result = run_process(p.root, p.vars, p.lean, args, p.timeout)?
+    if !succeeded(result) || !exists(out) { fail problem("could not rebuild $name: ${detail(result)}") }
+}
+
+// Pin local imports and Lake configuration in addition to the files being reviewed.
+priv fn pinned_files(root: str, workspace: str, entries: Vec<Entry>, modules: Vec<str>)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let files = config_files(root)
+    for e in entries { files.push(e.patch.path.clone()) }
+    let paths = sources(root)?
+    let names = aliases(paths)
+    let lib = "$root/.lake/build/lib/lean"
+    for e in entries {
+        for dep in e.setup.imports.keys_view() {
+            if modules.contains(dep) || !names.contains(dep) { continue }
+            if !(e.setup.imports.lookup(dep) ?? "").contains("$lib/") { continue }
+            let index = names.lookup(dep) ?? paths.len()
+            if index >= paths.len() { fail problem("ambiguous local import $dep") }
+            let source = project_file(workspace, "$root/${paths[index]}")?
+            if !files.contains(source) { files.push(move source) }
+        }
+    }
+    files
+}
+
+priv fn stage_files(p: Project, entries: Vec<Entry>, modules: Vec<str>, workspace: str, change: Option<Rename>)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let overlay = "${p.dir}/lib"
+    mkdir(overlay)?
+    let deps: Vec<Vec<str>> = []
+    for e in entries {
+        deps.push([name.clone() for name in modules if e.setup.imports.contains(name)])
+    }
+    let files: Vec<std.json.Value> = []
+    for i in dependency_order(modules, deps)? {
+        let e = entries[i]
+        let patch = e.patch
+        let name = modules[i]
+        let setup = staged_setup(e.setup, deps[i], "${p.root}/.lake/build/lib/lean", overlay)?
+        let reference = Project { setup: e.setup.clone(), ..p.clone() }
+        let staged = Project { setup, ..p.clone() }
+        let prior = p.vars.lookup("LEAN_PATH") ?? ""
+        staged.vars.insert("LEAN_PATH", if prior.is_empty() { overlay.clone() } else { "$overlay:$prior" })
+        let unchanged = patch.original == patch.source
+        let report = verify_pair(staged, reference, patch.path, patch.source, .Some(patch.original.clone()), true, false, unchanged, change)?
+        if !report.ok {
+            return object([("ok", boolean(false)), ("written", boolean(false)), ("failed_path", string(patch.path)),
+                           ("error", string("verification failed for $name")), ("check", encode(report))])
+        }
+        let index = if change.is_some() { "${p.dir}/Candidate$i.ilean" } else { "" }
+        export_module(staged, overlay, patch.source, index)?
+        if change is .Some(r) {
+            if report.replayed != .Some(true) { fail problem("kernel replay unavailable for $name") }
+            if rename_edits(json_document(index)?, name, patch.source, r, true)? != patch.original {
+                fail problem("rename changed reference resolution in $name")
+            }
+        }
+        let path = std.path.relative(workspace, patch.path)
+        files.push(object([("path", string(path)), ("module", string(name)), ("dependent", boolean(e.dependent)),
+                           ("sha256", string(digest(patch.source))), ("check", encode(report)),
+                           ("diff", string(diff(path, patch.original, patch.source)))]))
+    }
+    object([("ok", boolean(true)), ("files", array(move files)), ("written", boolean(false))])
+}

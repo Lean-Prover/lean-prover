@@ -1,0 +1,251 @@
+// Check a compiled module against Lean's elaborated declarations. See agent/check.py.
+namespace prover
+
+@derive(std.Json)
+priv struct Expression { text: str, used: Vec<str> }
+
+@derive(std.Json)
+priv struct Constant {
+    name: str, kind: str, line: Option<u64>, levels: u64,
+    shape: str, parts: Vec<str>,
+    @std.Json(rename: "type")
+    signature: Expression,
+    value: Option<Expression>, hole: bool, axioms: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Module { constants: Vec<Constant>, axioms: Vec<str> }
+
+@derive(std.Json)
+priv struct Finding {
+    kind: str, text: str, name: str = "", line: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Theorem { name: str, line: Option<u64>, axioms: Vec<str> }
+
+@derive(std.Json)
+priv struct Report {
+    ok: bool = false, file: str, spec: Option<str> = .None,
+    findings: Vec<Finding> = [], theorems: Vec<Theorem> = [], axioms: Vec<str> = [],
+    replayed: Option<bool> = .None, seconds: f64 = 0.0, receipt: std.json.Value,
+}
+
+priv fn issue(c: Constant, kind: str, message: str) -> Finding {
+    Finding { kind: kind.clone(), name: c.name.clone(), line: c.line, text: message.clone() }
+}
+
+priv fn index_constants(m: Module) -> Map<str, u64> fails { Problem } {
+    let by_name = Map.new<str, u64>()
+    for i in 0..m.constants.len() {
+        let name = m.constants[i].name.clone()
+        if by_name.contains(name) { fail problem("ambiguous Lean declaration $name") }
+        by_name.insert(move name, i)
+    }
+    by_name
+}
+
+// Visit even the generated constants reachable from a written statement. Proof terms may differ.
+priv fn compare_modules(spec: Module, target: Module, mut findings: Vec<Finding>) fails { Problem } {
+    let old = index_constants(spec)?
+    let new = index_constants(target)?
+    let todo = [c.name.clone() for c in spec.constants if c.line.is_some()]
+    let visited = Set.new<str>()
+    while !todo.is_empty() {
+        let name = todo.pop() ?? ""
+        if !visited.insert(name.clone()) { continue }
+        let .Some(i) = old.lookup(name) else { continue }
+        let .Some(j) = new.lookup(name) else {
+            findings.push(Finding { kind: "missing", name: name.clone(), text: "$name is in the spec but missing here" })
+            continue
+        }
+        let a = spec.constants[i]
+        let b = target.constants[j]
+        if a.kind != b.kind {
+            findings.push(issue(b, "statement", "$name is a ${b.kind} here and a ${a.kind} in the spec"))
+            continue
+        }
+        todo.append_cloned(a.signature.used)
+        todo.append_cloned(a.parts)
+        let same = a.levels == b.levels && a.shape == b.shape && a.parts == b.parts &&
+                   a.signature.text == b.signature.text
+        if a.kind == "def" && !a.hole {
+            if a.value is .Some(v) {
+                todo.append_cloned(v.used)
+                same = same && (b.value is .Some(w) && v.text == w.text)
+            }
+        }
+        if !same {
+            let what = if a.kind == "theorem" || a.kind == "axiom" { "statement" } else { "definition" }
+            findings.push(issue(b, "statement", "the $what of $name differs from the spec"))
+        }
+    }
+}
+
+priv fn audit(target: Module, spec: Option<Module>, mut report: Report,
+              partial: bool = false) fails { Problem } {
+    let allowed: Vec<str> = ["propext", "Classical.choice", "Quot.sound"]
+    let gaps = Set.new<str>()
+    if spec is .Some(before) {
+        for c in before.constants {
+            if c.kind == "axiom" { allowed.push(c.name.clone()) }
+            if partial && c.hole { gaps.insert(c.name.clone()) }
+        }
+        // A preview may retain existing holes. Never accept an additional assumption.
+        if partial {
+            for a in before.axioms {
+                if a != "sorryAx" { allowed.push(a.clone()) }
+            }
+        }
+    }
+    let seen = Set.new<str>()
+    report.axioms = target.axioms.clone()
+    report.axioms.sort()
+    for c in target.constants {
+        if c.line.is_none() { continue }
+        let used = c.axioms.clone()
+        used.sort()
+        if c.kind == "theorem" {
+            report.theorems.push(Theorem { name: c.name.clone(), line: c.line, axioms: used.clone() })
+        }
+        if c.kind == "axiom" && !allowed.contains(c.name) {
+            report.findings.push(issue(c, "axiom", "${c.name} is assumed, not proved"))
+        }
+        for ax in used {
+            seen.insert(ax.clone())
+            if allowed.contains(ax) { continue }
+            if ax == "sorryAx" {
+                if partial && (!c.hole || gaps.contains(c.name)) { continue }
+                if c.hole {
+                    report.findings.push(issue(c, "gap", "${c.name} contains sorry"))
+                } else {
+                    report.findings.push(issue(c, "unfinished", "${c.name} depends on an unfinished proof"))
+                }
+            } else if ax != c.name || c.kind != "axiom" {
+                report.findings.push(issue(c, "axiom", "${c.name} depends on the axiom $ax"))
+            }
+        }
+    }
+    for ax in report.axioms {
+        if !seen.contains(ax) && !allowed.contains(ax) {
+            report.findings.push(Finding { kind: "axiom", text: "a generated declaration depends on $ax" })
+        }
+    }
+    if spec is .Some(before) { compare_modules(before, target, mut report.findings)? }
+    report.theorems.sort_by_key { t => t.line ?? 0 }
+}
+
+priv fn compile(p: Project, dir: str, source: str) -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
+    mkdir(dir)?
+    let path = "$dir/ProverTarget"
+    save("$path.setup.json", setup_text(p.setup, true))?
+    save("$path.lean", source)?
+    let out = run_process(p.root, p.vars, p.lean,
+        ["--json", "--root=$dir", "--setup=$path.setup.json", "-o", "$path.olean", "$path.lean"], p.timeout)?
+    let messages: Vec<std.json.Value> = []
+    let failed = false
+    for row in out.stdout.lines() {
+        let msg = parse(row) ?? .Null
+        if !has_key(msg, "severity") { continue }
+        if text(msg, "severity") == "error" { failed = true }
+        let pos = field(msg, "pos")
+        messages.push(object([("severity", field(msg, "severity")), ("line", number(count(pos, "line"))),
+                              ("col", number(count(pos, "column"))), ("text", field(msg, "data"))]))
+    }
+    if !succeeded(out) && !failed { fail problem("Lean stopped: ${detail(out)}") }
+    messages
+}
+
+priv fn compile_module(p: Project, dir: str, source: str, mut errors: Vec<Finding>)
+    -> Module needs { Runtime } fails { Problem } {
+    let path = "$dir/ProverTarget"
+    for msg in compile(p, dir, source)? {
+        if text(msg, "severity") == "error" {
+            errors.push(Finding { kind: "error", text: text(msg, "text"), line: field(msg, "line").as_u64() })
+        }
+    }
+    if !errors.is_empty() { return Module { constants: [], axioms: [] } }
+    if !exists("$path.olean") { fail problem("Lean produced no compiled module") }
+    let result = tool(p, object([("command", string("inspect")), ("module", string("ProverTarget"))]), dir)?
+    decode<Module>(result)?
+}
+
+priv fn elapsed(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1000000000.0
+}
+
+priv fn verify(p: Project, file: str, source: str, against: Option<str>,
+               replay: bool = true, partial: bool = false) -> Report needs { Runtime } fails { Problem } {
+    verify_pair(p, p, file, source, against, replay, partial, false)?
+}
+
+// The reference must see the original imports even when the candidate uses staged modules.
+priv fn verify_pair(p: Project, reference: Project, file: str, source: str, against: Option<str>,
+                    replay: bool, partial: bool, allow_empty: bool, change: Option<Rename> = .None) -> Report needs { Runtime } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let dir = scratch(p.dir)?
+    defer discard_dir(dir)
+    let report = Report { file: file.clone(), receipt: object([]) }
+    let spec: Option<Module> = .None
+    if against is .Some(original) {
+        let errors: Vec<Finding> = []
+        let before = compile_module(reference, "$dir/spec", original, mut errors)?
+        if !errors.is_empty() { fail problem("the spec does not compile: ${errors[0].text}") }
+        if !partial && !allow_empty && !before.constants.any({ c => c.line.is_some() }) {
+            fail problem("the specification has no declarations to compare")
+        }
+        if change is .Some(r) && text(reference.setup.meta, "name") == r.owner { adjust_spec(r, mut before)? }
+        spec = .Some(move before)
+    }
+    verify_candidate(p, dir, source, spec, replay, partial, mut report)?
+    report.seconds = elapsed(start)
+    report
+}
+
+priv fn verify_candidate(p: Project, dir: str, source: str, spec: Option<Module>, replay: bool,
+                         partial: bool, mut report: Report) needs { Runtime } fails { Problem } {
+    let folder = "$dir/target"
+    let target = compile_module(p, folder, source, mut report.findings)?
+    if report.findings.is_empty() { audit(target, spec, mut report, partial)? }
+    let checker = "${parent(p.lean)}/leanchecker"
+    if replay && report.findings.is_empty() && exists(checker) {
+        let out = run_process(p.root, p.vars, checker, ["ProverTarget"], p.timeout, folder)?
+        report.replayed = .Some(succeeded(out))
+        if !succeeded(out) {
+            report.findings.push(Finding { kind: "kernel", text: "kernel replay failed: ${detail(out)}" })
+        }
+    }
+    report.ok = report.findings.is_empty()
+}
+
+priv fn receipt(p: Project, files: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let hashes = std.json.object()
+    for file in files { hashes.push(file, string(digest(read(file)?))) }
+    let toolchain = (read("${p.root}/lean-toolchain") ?? p.lean.clone()).trim()
+    let packages = std.json.object()
+    let manifest = parse(read("${p.root}/lake-manifest.json") ?? "{}") ?? .Null
+    for pkg in (elements(field(manifest, "packages")) ?? []) {
+        let revision = for key in ["rev", "dir", "type"] {
+            if !text(pkg, key).is_empty() { break text(pkg, key) }
+        } else { "" }
+        packages.push(text(pkg, "name"), string(revision))
+    }
+    object([("sha256", hashes.finish()), ("lean", string(toolchain)), ("packages", packages.finish())])
+}
+
+priv fn check_file(path: str, against: str, replay: bool, timeout: u64) -> Report needs { Runtime } fails { Problem } {
+    let p = open_project(path, timeout)?
+    defer discard_dir(p.dir)
+    let files: Vec<str> = [path.clone()]
+    if !against.is_empty() && against != path { files.push(against.clone()) }
+    let before = receipt(p, files)?
+    let source = read(path)?
+    let spec: Option<str> = if against.is_empty() { .None } else { .Some(read(against)?) }
+    let report = verify(p, path, source, spec, replay)?
+    if receipt(p, files)?.encode() != before.encode() {
+        fail problem("files changed while checking $path")
+    }
+    if !against.is_empty() { report.spec = .Some(against.clone()) }
+    report.receipt = move before
+    report
+}

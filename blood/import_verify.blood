@@ -1,0 +1,122 @@
+namespace prover
+
+priv struct ImportContext { root: str, dir: str, seconds: u64, project: Option<Project> = .None }
+priv struct ImportBatch { rows: Vec<std.json.Value> = [], error: str = "" }
+priv struct ImportProgress {
+    finished: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    stopped: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+
+priv fn import_messages(mut session: LeanSession, ctx: ImportContext, source: str, severity: str)
+    -> Vec<str> needs { Runtime } fails { Problem } {
+    let found: Vec<str> = []
+    if ctx.project is .Some(p) {
+        if (try session_scan(mut session, p, Target { path: "Problem.lean" }, source, object([]))) is .Ok(scan) {
+            for m in scan.messages {
+                if m.severity != severity { continue }
+                if severity == "error" {
+                    found.push("Problem.lean:${m.line}: error: ${m.text}")
+                    if found.len() == 3 { break }
+                } else { found.push(m.text.clone()) }
+            }
+            return found
+        }
+    }
+    // Projects that cannot load ProverTool can still use lake env lean.
+    let path = "${ctx.dir}/Problem.lean"
+    save(path, source)?
+    let out = run_process(ctx.root, child_environment(), "lake", ["env", "lean", path.clone()], ctx.seconds)?
+    if severity == "error" {
+        if !succeeded(out) {
+            let description = detail(out).replace(path, "Problem.lean")
+            if !description.contains("error:") { fail problem("Lean failed to check the import: $description") }
+            let total = 0u64
+            for line in description.lines() {
+                if line.contains(".lean:") && line.contains("error:") { total += 1 }
+                if total > 3 { break }
+                found.push(line.clone())
+            }
+        }
+    } else {
+        for line in out.stdout.lines() {
+            if (try line.split_once(": info: ")) is .Ok(parts) { found.push(parts.after.clone()) }
+            else if line.starts_with("means ") { found.push(line.clone()) }
+        }
+    }
+    found
+}
+
+priv fn import_errors(mut session: LeanSession, ctx: ImportContext, original: str, statement: str)
+    -> str needs { Runtime } fails { Problem } {
+    let text = "${header()}set_option autoImplicit false\n$statement\n"
+    let errors = import_messages(mut session, ctx, text, "error")?
+    if !errors.is_empty() { return std.text.join(errors, "\n") }
+    let program = compare_imports(original, statement)?
+    let changes = import_messages(mut session, ctx, program, "error")?
+    if changes.is_empty() { "" } else { "not the same as the original: ${std.text.join(changes, "\n")}" }
+}
+
+priv fn settle_import(mut session: LeanSession, ctx: ImportContext, row: std.json.Value)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let original = text(row, "statement")
+    let statement = original.clone()
+    let error = import_errors(mut session, ctx, original, statement)?
+    if !error.is_empty() {
+        let names = import_identifiers(original)
+        let words = import_vocabulary(names)
+        let program = import_pair(original, original, meaning_query(words))
+        let messages = import_messages(mut session, ctx, program, "info")?
+        statement = qualify_import(original, names, words, messages)?
+        if statement != original { error = import_errors(mut session, ctx, original, statement)? }
+    }
+    merged(row, object([("statement", string(statement)), ("compiles", boolean(error.is_empty())), ("error", string(error))]))
+}
+
+priv fn import_partition(rows: Vec<std.json.Value>, root: str, seconds: u64, lane: u64, workers: u64, progress: ImportProgress)
+    -> ImportBatch needs { Runtime } fails { Problem } {
+    let project = Option.None<Project>
+    if exists("$root/lakefile.toml") || exists("$root/lakefile.lean") {
+        if (try open_project("", seconds)) is .Ok(p) { project = .Some(p.clone()) }
+    }
+    let dir = if project is .Some(p) { p.dir.clone() } else { scratch("$root/.lake/prover")? }
+    defer discard_dir(dir)
+    let ctx = ImportContext { root: root.clone(), dir: dir.clone(), seconds, project }
+    let session = LeanSession {}
+    defer close_helper(move session)
+    let batch = ImportBatch {}
+    let i = lane
+    while i < rows.len() && progress.stopped.load(.Acquire) == 0 {
+        batch.rows.push(settle_import(mut session, ctx, rows[i])?)
+        let n = progress.finished.fetch_add(1, .AcqRel)+1
+        if n%25 == 0 { put_line("checked $n of ${rows.len()}")? }
+        i += workers
+    }
+    batch
+}
+
+priv fn import_worker(rows: Vec<std.json.Value>, vars: std.sys.EnvMap, root: str, seconds: u64, lane: u64, workers: u64,
+                      progress: ImportProgress)
+    -> ImportBatch needs { Worker } {
+    provide { std.sys.Env.Fixed(vars.clone()) } {
+        try { import_partition(rows, root, seconds, lane, workers, progress)? } catch {
+            Problem { message } => { progress.stopped.store(1, .Release); ImportBatch { error: message.clone() } },
+        }
+    }
+}
+
+priv fn verify_imports(rows: Vec<std.json.Value>, root: str, seconds: u64, jobs: u64) -> Vec<std.json.Value>
+    needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let workers = std.num.min(rows.len(), jobs)
+    if workers == 0 { return [] }
+    let vars = try { std.sys.Env.snapshot().set("PROVER_LEAN_DIR", root)? } catch {
+        std.Malformed { .. } => fail problem("invalid Lean directory"),
+    }
+    let progress = ImportProgress {}
+    let batches = std.tasks.for_n_bounded(workers, workers, { lane => import_worker(rows, vars, root, seconds, lane, workers, progress) })
+    for group in batches { if !group.error.is_empty() { fail problem(group.error) } }
+    let checked: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        checked.push(batches[i%workers].rows[i/workers].clone())
+    }
+    checked
+}

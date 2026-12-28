@@ -2,6 +2,8 @@
 
 Use Lean 4 from a terminal, a coding agent, or an editor. Try tactics with the agent's own model, run Lean automation alone, or let the prover call a configured model. Review proposed changes against the saved specification before applying them.
 
+The [native Blood port](blood/README.md) includes the CLI, agent protocols, benchmark utilities and a Blood SDK. Build it with `make -C blood` and run `blood/target/prover --help`.
+
 ## First proof without a model
 
 With the CLI and Lean installed, try a fresh project. The initial Lake build warns about two unfinished proofs.

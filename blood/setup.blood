@@ -1,0 +1,78 @@
+namespace prover
+
+priv fn demo(dir: str) needs { std.sys.Fs } fails { Problem } {
+    save("$dir/lakefile.toml", "name = \"prover_example\"\ndefaultTargets = [\"Demo\"]\n\n[[lean_lib]]\nname = \"Demo\"\n")?
+    save("$dir/Ready.lean", "theorem ready : True := by trivial\n")?
+    save("$dir/Demo.lean", "import Demo.Second\n")?
+    for name in ["Demo", "Spec"] {
+        mkdir("$dir/$name")?
+        save("$dir/$name/First.lean", "theorem leftSide (n : Nat) : 0 + n = n := by\n  sorry\n")?
+        save("$dir/$name/Second.lean", "import Demo.First\n\ntheorem rightSide (n : Nat) : 0 + n + 0 = n := by\n  sorry\n")?
+    }
+    save("$dir/.gitignore", ".lake/\nprover-project.json\n")?
+    save("$dir/AGENTS.md", r#"# Prover example
+
+Run `lake build` first. The two warnings about missing proofs are expected.
+Test your connection with `prover connect mcp --check-file Ready.lean --offline`.
+Use `prover capabilities --json` to discover tools. Inspect each gap under Demo,
+try tactics, then propose changes with `prover project Demo --fill --no-model --offline`.
+Use `--resume` if a checkpoint already exists. Leave Spec unchanged.
+
+Review the proposed changes together with `prover review --project prover-project.json`.
+Wait for human approval before applying them. After approval use the same command
+with `--apply`, then run `lake build`. Check both files against Spec with
+`prover connect mcp --check-file Demo/First.lean --against Spec/First.lean --offline`
+and the corresponding command for Second. Only report the proofs as verified
+when the file checks return verified and the kernel replay succeeded.
+"#)?
+}
+
+priv fn init_project(cli: Cli) needs { Runtime } fails { Problem } {
+    let source = "${resources()?}/lean"
+    let example = has(cli, "demo")
+    let dest = opt(cli, "dir", if example { "prover-demo" } else { source.clone() })
+    if example || has(cli, "dir") {
+        mkdir(parent(dest))?
+        try { std.sys.Fs.create_dir_mode(dest, 493)? } catch {
+            std.sys.IoError { .. } => fail problem("destination exists or cannot be created: $dest"),
+        }
+        errdefer discard_dir(dest)
+        save("$dest/lean-toolchain", read("$source/lean-toolchain")?)?
+        if example { demo(dest)? }
+        else {
+            for relative in ["lakefile.toml", "lake-manifest.json", "src/Prover.lean",
+                             "src/ProverSupport/ProverSupport.lean", "src/Physics/Dimension.lean"] {
+                let path = "$dest/$relative"
+                mkdir(parent(path))?
+                save(path, read("$source/$relative")?)?
+            }
+        }
+    }
+    let path = absolute(dest)?
+    put_line("Project in $path")?
+    if example {
+        put_line("Run lake build there, then prover check Ready.lean and prover fill Demo/First.lean --no-model --dry-run.")?
+    } else {
+        put_line("Run lake exe cache get and lake build Prover ProverSupport there.")?
+        if has(cli, "dir") { put_line("Set PROVER_LEAN_DIR to $path to use this workspace.")? }
+    }
+}
+
+priv fn doctor(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let root = bundled()?
+    let lean = std.sys.which("lean", .AllowScripts)
+    let lake = std.sys.which("lake", .AllowScripts)
+    let sandbox = std.sys.which("bwrap", .AllowScripts)
+    let lakefile = exists("$root/lakefile.toml") || exists("$root/lakefile.lean")
+    let mathlib = exists("$root/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean")
+    let pin = (read("$root/lean-toolchain") ?? "").trim()
+    let fixes: Vec<str> = []
+    if lean.is_none() || lake.is_none() { fixes.push("Install Lean and Lake and add them to PATH.") }
+    if !lakefile { fixes.push("Select a Lake project with PROVER_LEAN_DIR.") }
+    if !mathlib && !has(cli, "repair") { fixes.push("Prepare Mathlib with lake exe cache get and lake build.") }
+    if env("PROVER_SANDBOX").trim().lower() == "strict" && sandbox.is_none() { fixes.push("Install bwrap for strict isolation.") }
+    let details = object([("project", string(root)), ("lean", encode(lean)), ("lake", encode(lake)),
+                          ("lakefile", boolean(lakefile)), ("mathlib", boolean(mathlib)),
+                          ("toolchain", optional_string(pin)), ("sandbox", encode(sandbox))])
+    diagnose_routes(cli, details, fixes)?
+}

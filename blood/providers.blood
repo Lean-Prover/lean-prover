@@ -1,0 +1,55 @@
+namespace prover
+
+priv fn public_route(r: Route) -> std.json.Value {
+    let origin = origin_of(r.base)
+    let kind = match wire_name(r) {
+        "openai-codex" | "claude-cli" | "github-copilot" => "cli",
+        "anthropic" => "anthropic",
+        "responses" => "openai_responses",
+        _ => "openai_compatible",
+    }
+    object([("name", string(r.name)), ("kind", string(kind)), ("origin", string(origin))])
+}
+
+priv fn list_models(r: Route) -> Vec<str> needs { Runtime } fails { Problem } {
+    let config = curl_config(r, "models")?
+    let data = provider_json(config, std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", 30)?
+    let models: Vec<str> = []
+    for item in elements(field(data, "data"))? {
+        let id = text(item, "id")
+        if !id.is_empty() && !models.contains(id) { models.push(move id) }
+    }
+    models.sort()
+    models
+}
+
+priv fn providers_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let output = has(cli, "json")
+    if has(cli, "models") {
+        let r = provider_route(opt(cli, "models"), "", has(cli, "offline") || enabled("PROVER_OFFLINE"))?
+        let models = list_models(r)?
+        if output { put_line(object([("provider", public_route(r)), ("models", encode(models))]).encode())? }
+        else if models.is_empty() { put_line("No models listed.")? }
+        else { put_line(std.text.join(models, "\n"))? }
+        return if models.is_empty() { 1 } else { 0 }
+    }
+    let rows: Vec<std.json.Value> = []
+    let entries = provider_entries()?
+    let names = [text(entry, "name") for entry in entries]
+    for builtin in presets() { if !names.contains(builtin) { names.push(builtin.clone()) } }
+    for name in names {
+        let row = public_route(provider_route(name, "", false)?)
+        if !output { put_line("$name  ${text(row, "kind")}  ${text(row, "origin")}")? }
+        rows.push(move row)
+    }
+    if output { put_line(object([("providers", array(move rows))]).encode())? }
+    0
+}
+
+test "offline provider requests require a loopback authority" {
+    assert local_url("http://127.0.0.1:11434/v1") && local_url("https://[::1]/v1")
+    assert !local_url("http://localhost.example.org/v1") && !local_url("https://localhost:8080@outside")
+    assert !local_url("http://127.0.0.1:65536/") && !local_url("file:///tmp/data")
+    let info = public_route(Route { name: "openai", model: "m", base: "https://example.org/tenant/secret/v1", prefix: "OPENAI", local: false })
+    assert text(info, "origin") == "https://example.org"
+}

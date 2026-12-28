@@ -1,0 +1,80 @@
+namespace prover
+
+// Split only unambiguous, single-line conjunctions. The assembled proof still
+// has to pass Lean's checks against the complete, original declaration.
+priv fn conjuncts(statement: str) -> Vec<str> {
+    let s = statement.trim()
+    if !s.contains("∧") { return [] }
+    for disallow in ["\n", "\"", "\x60", "«", "»", "--", "/-", ":=", "->"] {
+        if s.contains(disallow) { return [] }
+    }
+    let header = tokens(s)
+    if header.len() < 4 || (header[0].word != "lemma" && header[0].word != "theorem") { return [] }
+    let name = header[1]
+    let end = 0u64
+    for i in 2..header.len() {
+        let word = header[i]
+        if word.depth > 1 { return [] }
+        if word.depth > 0 { continue }
+        if word.word == ":" { end = word.stop; break }
+        if word.word != "(" && word.word != ")" { return [] }
+    }
+    if end == 0 { return [] }
+    let start = end
+    let parts: Vec<str> = []
+    let level = 0u64
+    let i = end
+    while i < s.len() {
+        let n = std.text.decode_char(s, i).len
+        let token = s[i..i+n].clone()
+        if token == "(" { level += 1 }
+        else if token == ")" {
+            if level == 0 { return [] }
+            level -= 1
+        } else if level == 0 {
+            if "→↔∀∃∨,;:[]{}|>".contains(token) { return [] }
+            if token == "∧" { parts.push(s[start..i].trim()); start = i+n }
+        }
+        i += n
+    }
+    parts.push(s[start..s.len()].trim())
+    if level != 0 || parts.len() < 2 || parts.len() > 8 || parts.any({ p => p.is_empty() }) { return [] }
+    let declarations: Vec<str> = []
+    for j in 0..parts.len() {
+        declarations.push("${s[0..name.stop]}_part${j+1}${s[name.stop..end-1].trim_end()} : ${parts[j]}")
+    }
+    declarations
+}
+
+priv fn revision_task(task: std.json.Value, deps: Vec<str>, mut revisions: Map<str, str>) -> std.json.Value {
+    let inputs = [revisions.lookup(d) ?? "" for d in deps]
+    let revision = digest(checkpoint_json(array([task.clone(), encode(inputs)])))
+    revisions.insert(text(task, "id"), revision.clone())
+    let status = if deps.is_empty() { "ready" } else { "blocked" }
+    merged(task, object([("revision", string(revision)), ("status", string(status))]))
+}
+
+priv fn combined_tactic(task: std.json.Value, done: Map<str, str>) -> str fails { Problem } {
+    let parts = decode<Vec<str>>(field(task, "parts"))?
+    let combined = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let body = done.lookup(parts[i]) ?? ""
+        if body.is_empty() { fail problem("cannot isolate the verified proof of ${parts[i]}") }
+        if combined.is_empty() { combined = body.clone() }
+        else { combined = "constructor\n· ${body.replace("\n", "\n  ")}\n· ${combined.replace("\n", "\n  ")}" }
+    }
+    combined
+}
+
+test "decompose top level conjunctions and preserve their binders" {
+    assert conjuncts("theorem t (x : Nat) : x = x ∧ (True ∧ True)") == [
+        "theorem t_part1 (x : Nat) : x = x", "theorem t_part2 (x : Nat) : (True ∧ True)"]
+    assert conjuncts("theorem t : False → True ∧ True").is_empty()
+    assert conjuncts("theorem t : (False ∧ True)").is_empty()
+    let done = Map.new<str, str>()
+    done.insert("left", "rfl")
+    done.insert("right", "trivial")
+    assert combined_tactic(parse(r#"{"parts":["left","right"]}"#)?, done)? == "constructor\n· rfl\n· trivial"
+}

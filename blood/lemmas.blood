@@ -1,0 +1,95 @@
+namespace prover
+
+priv fn goal_declaration(source: str, query: str) -> str fails { Problem } {
+    let header = ""
+    for line in source.lines() {
+        if line.starts_with("import ") || line.starts_with("public import ") || line.starts_with("open ") {
+            header.push("$line\n")
+        }
+    }
+    let raw = query.trim()
+    if raw.contains("--") || raw.contains("/-") || raw.contains("-/") { fail problem("unexpected comment in query") }
+    if (try raw.rsplit_once("⊢")) is .Ok(pair) {
+        let binders = ""
+        for line in pair.before.lines() {
+            if line.contains(" : ") && !line.contains(":=") { binders.push("(${line.trim()}) ") }
+        }
+        raw = "$binders: ${pair.after.trim()}"
+    }
+    let target = std.text.join(raw.split_whitespace(), " ")
+    guard_source(target, true)?
+    let statement = signature(target, true)?
+    "$header\n$statement\n  sorry\n"
+}
+
+priv fn goal_lemmas(mut session: LeanSession, p: Project, source: str, query: str, limit: u64)
+    -> Vec<Premise> needs { Runtime } {
+    let goal = query.clone()
+    let parts = std.json.Value.Null
+    if (try goal_declaration(source, query)) is .Ok(probe) {
+        let answer = try session_scan(mut session, p, Target { path: "LemmaQuery.lean" }, probe, object([]))
+        if answer is .Ok(scan) && !scan.sorries.is_empty() && (try require_clean(scan.messages)).is_ok() {
+            let site = scan.sorries[scan.sorries.len()-1]
+            if site.proof && !site.goals.is_empty() {
+                goal = site.goals[0].clone()
+                parts = site.parts.at(0) ?? .Null
+            }
+        }
+    }
+    let q = premise_query(goal, "", parts)
+    let selected = nearby(session.listing, q, .Null, 0, limit)
+    let result: Vec<Premise> = []
+    for i in 0..std.num.min(3u64, selected.related.len()) { add_distinct(mut result, selected.related[i], limit) }
+    for item in selected.likely { add_distinct(mut result, item, limit) }
+    if result.is_empty() { return rank_words(session.listing, q.words, limit) }
+    result
+}
+
+priv fn origin(hit: Premise) -> std.json.Value {
+    let row = object([("name", string(hit.name)), ("source", string("local_index"))])
+    if hit.module.is_empty() { return row }
+    let first = if hit.has_lines { number(hit.start) } else { std.json.Value.Null }
+    let last = if hit.has_lines { number(hit.end) } else { std.json.Value.Null }
+    merged(row, object([("module", string(hit.module)), ("first_line", first), ("last_line", last)]))
+}
+
+priv fn find_lemmas(path: str, query: str, limit: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    let wanted = query.trim()
+    if wanted.is_empty() || wanted.len() > 1000 { fail problem("expected a short search query") }
+    let source = if path.is_empty() { header() } else { read(path)? }
+    let p = open_project(path, 900)?
+    defer discard_dir(p.dir)
+    let session = LeanSession {}
+    defer close_helper(move session)
+    lemma_index(mut session, p, source)?
+    let hits: Vec<Premise> = []
+    if wanted.split_whitespace().len() > 1 || wanted.contains("⊢") {
+        hits = goal_lemmas(mut session, p, source, wanted, limit)
+        if !session.indexed { lemma_index(mut session, p, source)? }
+    } else { hits = rank_names(session.listing, wanted, limit) }
+    let names = [h.name.clone() for h in hits]
+    let exact = names.contains(wanted)
+    let hints = if exact { [] } else { suggested_imports(session.cache, wanted, session.listing) }
+    let shown = show_lemmas(mut session, p, source, names)?
+    let lemmas: Vec<str> = []
+    let provenance: Vec<std.json.Value> = []
+    for hit in hits {
+        let signature = field(shown, hit.name).as_str() ?? hit.name.clone()
+        lemmas.push(std.text.join(signature.split_whitespace(), " "))
+        provenance.push(origin(hit))
+    }
+    object([("exists", boolean(exact)), ("lemmas", encode(lemmas)), ("provenance", array(move provenance)),
+            ("suggested_imports", encode(hints)), ("imports_verified", boolean(false))])
+}
+
+test "lemma queries extract local binders and preserve declaration ranges" {
+    let source = "import Mathlib\nopen Nat\ntheorem unrelated : True := by trivial"
+    let body = goal_declaration(source, "x : Nat\nh : x < 10\n⊢ x + 0 = x")?
+    assert body.contains("theorem prover_example (x : Nat) (h : x < 10) : x + 0 = x := by")
+    assert body.contains("open Nat") && !body.contains("unrelated")
+    assert (try goal_declaration(source, "x = x\nrun_cmd unsafe")).is_err()
+    let listing = "> Std.Nat\nNat.add_zero\tNat.add Eq\t\t\t20 21\nNat.add_comm\tNat.add Eq\t\t\t23 23\n"
+    let items = rank_names(listing, "Nat.add_zero", 2)
+    assert items.len() == 2 && items[0].name == "Nat.add_zero"
+    assert count(origin(items[0]), "first_line") == 20 && count(origin(items[0]), "last_line") == 21
+}

@@ -1,0 +1,166 @@
+namespace prover
+
+priv fn batch_entries(workspace: str, tasks: Vec<std.json.Value>, allow_unchanged: bool)
+    -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let entries: Vec<Entry> = []
+    let paths = Set.new<str>()
+    let data = policy()?
+    let changes = false
+    for task in tasks {
+        let status = text(task, "status")
+        let unfinished: Vec<str> = ["running", "cancelled", "paused", "ready", "blocked"]
+        if unfinished.contains(status) {
+            fail problem("finish or resume all tasks before batch review")
+        }
+        if has_key(task, "against") || has_key(task, "statement") {
+            fail problem("batch review requires file tasks with original sources as specifications")
+        }
+        let path = project_file(workspace, text(task, "path"))?
+        if !paths.insert(path.clone()) { fail problem("duplicate project file $path") }
+        let base = text(task, "path_sha256")
+        if base.is_empty() { fail problem("expected a source digest for $path") }
+        let original = require_base(path, base)?
+        let candidate = task.get("candidate") ?? object([])
+        if !candidate.is_object() || has_key(candidate, "repair_declaration") {
+            fail problem("invalid or unsupported candidate for $path")
+        }
+        let source = original.clone()
+        let args = object([("path", string(path))])
+        let name = "check_file"
+        if has_key(candidate, "source") {
+            source = text(candidate, "source")
+            if source.is_empty() || text(candidate, "base_sha256") != base ||
+               (has_key(candidate, "path") && project_file(workspace, text(candidate, "path"))? != path) {
+                fail problem("candidate does not match $path")
+            }
+            args = merged(args, object([("source", string(source))]))
+            name = "review_patch"
+        }
+        let _ = validate_arguments(name, args)?
+        if permission(data, name, args, workspace) == "deny" { fail problem("permission denied for $name on $path") }
+        changes = changes || source != original
+        let patch = Patch { path, original, source, info: object([]) }
+        entries.push(Entry { patch, setup: LakeSetup { meta: .Null, imports: Map.new<str, str>() } })
+    }
+    if entries.is_empty() || (!changes && !allow_unchanged) { fail problem("no proposed changes to review") }
+    entries
+}
+
+priv fn require_current(entries: Vec<Entry>) needs { std.sys.Fs } fails { Problem } {
+    for entry in entries {
+        let p = entry.patch
+        if absolute(p.path)? != p.path || read(p.path)? != p.original { fail problem("file changed during review: ${p.path}") }
+    }
+}
+
+priv fn apply_batch(entries: Vec<Entry>) needs { Runtime } fails { Problem } {
+    for e in entries {
+        if e.patch.source != e.patch.original { may_write(e.patch.path)? }
+    }
+    require_current(entries)?
+    let written: Vec<u64> = []
+    try {
+        for i in 0..entries.len() {
+            let p = entries[i].patch
+            if p.source == p.original { continue }
+            if absolute(p.path)? != p.path || read(p.path)? != p.original { fail problem("file changed: ${p.path}") }
+            replace_source(p.path, p.source)?
+            written.push(i)
+        }
+    } catch {
+        Problem { message } => {
+            let failed: Vec<str> = []
+            while !written.is_empty() {
+                let p = entries[written.pop() ?? 0].patch
+                if (absolute(p.path) ?? "") != p.path || (read(p.path) ?? "") != p.source ||
+                   (try replace_source(p.path, p.original)).is_err() { failed.push(p.path.clone()) }
+            }
+            if !failed.is_empty() { fail problem("$message. Could not restore ${std.text.join(failed, ", ")}") }
+            fail problem(message)
+        }
+    }
+}
+
+priv fn review_batch(workspace: str, tasks: Vec<std.json.Value>, timeout: u64, dependents: bool,
+                     apply: bool = false, document: str = "", hash: str = "", allow_unchanged: bool = false,
+                     rename: std.json.Value = .Null, expected: str = "")
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let entries = batch_entries(workspace, tasks, allow_unchanged)?
+    let root = lake_root(entries[0].patch.path)?
+    if root.is_empty() || (root != workspace && !root.starts_with("$workspace/")) {
+        fail problem("select a Lake project inside this workspace")
+    }
+    let p = open_project(root, timeout)?
+    defer discard_dir(p.dir)
+    let before = receipt(p, config_files(root))?
+    for e in mut entries {
+        if lake_root(e.patch.path)? != root { fail problem("select files in one Lake project") }
+        e.setup = lake_setup(e.patch.path, root, "", timeout, true)?
+    }
+    let revision = if dependents { add_dependents(root, workspace, mut entries)? } else { "" }
+    if before.encode() != receipt(p, config_files(root))?.encode() { fail problem("Lake configuration changed") }
+    let modules = [text(e.setup.meta, "name") for e in entries]
+    for name in modules { let _ = module_path(name)? }
+    let paths = pinned_files(root, workspace, entries, modules)?
+    let initial = receipt(p, paths)?
+    require_current(entries)?
+    let change: Option<Rename> = .None
+    if rename.is_object() {
+        let specification = rename_spec(modules[0], text(rename, "declaration"), text(rename, "new_name"))?
+        propose_rename(p, workspace, mut entries, specification)?
+        change = .Some(move specification)
+    }
+    let result = stage_files(p, entries, modules, workspace, change)?
+    if !flag(result, "ok") { return result }
+    if initial.encode() != receipt(p, paths)?.encode() || (dependents && revision != fingerprint(root)?) {
+        fail problem("project or build changed during review")
+    }
+    if !document.is_empty() && digest(read(document)?) != hash { fail problem("checkpoint changed during review") }
+    if change is .Some(r) {
+        let hashes = [array([string(e.patch.path), string(digest(e.patch.source))]) for e in entries]
+        let key = digest(array([string(r.declaration), string(r.replacement), string(revision), initial.clone(), encode(hashes)]).encode())
+        if apply && expected != key { fail problem("rename revision does not match. Preview the project again") }
+        result = merged(result, object([("action", string("rename_project")), ("declaration", string(r.declaration)),
+                                        ("new_name", string(r.replacement)), ("revision", string(key))]))
+    }
+    if apply { apply_batch(entries)? }
+    merged(result, object([("written", boolean(apply)), ("receipt", initial),
+        ("scope", string(if dependents { "built_dependents" } else { "selected" }))]))
+}
+
+priv fn candidate_task(doc: std.json.Value) -> std.json.Value {
+    object([("path", field(doc, "path")), ("path_sha256", field(doc, "base_sha256")), ("candidate", doc.clone())])
+}
+
+priv fn batch_command(cli: Cli, doc: std.json.Value, file: str, hash: str, timeout: u64) -> u8 needs { Runtime } fails { Problem } {
+    let tasks: Vec<std.json.Value> = if has(cli, "project") { task_list(doc, true)? } else { [candidate_task(doc)] }
+    let result = review_batch(absolute(".")?, tasks, timeout, has(cli, "dependents") || flag(doc, "dependents"),
+                              has(cli, "apply"), file, hash)?
+    if has(cli, "json") { put_line(result.encode())? }
+    else if !flag(result, "ok") { put_line(render_check(decode<Report>(field(result, "check"))?, false))? }
+    else {
+        for row in elements(field(result, "files"))? {
+            put_line("Checked ${text(row, "path")}${if flag(row, "dependent") { " (dependent)" } else { "" }}")?
+            let delta = text(row, "diff")
+            if !delta.is_empty() { put_line(delta)? }
+        }
+        put_line(if flag(result, "written") { "Applied changes. Run lake build to refresh the project." } else { "Preview only." })?
+    }
+    if flag(result, "ok") { 0 } else { 1 }
+}
+
+priv fn review_dependents(args: std.json.Value, workspace: str) -> std.json.Value needs { Runtime } fails { Problem } {
+    let path = project_file(workspace, text(args, "path"))?
+    let base = field(args, "base_sha256").as_str() ?? digest(read(path)?)
+    let doc = merged(args, object([("base_sha256", string(base)), ("dependents", boolean(true))]))
+    let result = review_batch(workspace, [candidate_task(doc)], 600, true)?
+    let fields = merged(doc, result)
+    if !flag(result, "ok") { return fields }
+    for file in elements(field(result, "files"))? {
+        if !flag(file, "dependent") {
+            return merged(fields, object([("sha256", field(file, "sha256")), ("diff", field(file, "diff")),
+                                          ("check", field(file, "check"))]))
+        }
+    }
+    fail problem("no selected file")
+}

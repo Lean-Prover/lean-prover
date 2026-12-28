@@ -1,0 +1,91 @@
+namespace prover
+
+priv fn sessions_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PROVER_SESSIONS_DIR") ?? "${env("HOME")}/.prover/sessions"
+}
+
+priv fn save_race(mut run: Run, opts: Options) needs { Runtime } {
+    let _ = stamp_events(mut run.events)
+    if !opts.record || run.events.is_empty() { return }
+    let .Ok(output) = (try begin_transcript(text(run.events[0], "problem_id"))) else { std.sys.Stdio.eprintln("could not create proof transcript"); return }
+    let identity = object([("session_id", string(session_id(output.path)))])
+    let end = run.events.len()-1
+    run.events[0] = merged(run.events[0], identity)
+    run.events[end] = merged(run.events[end], merged(identity, object([("session", string(output.path))])))
+    let lines = [e.encode() for e in run.events]
+    if (try append_transcript(output, "${std.text.join(lines, "\n")}\n")).is_err() {
+        std.sys.Stdio.eprintln("could not save proof events")
+        return
+    }
+    run.session = output.path.clone()
+    index_run(run)
+    grow_corpus(run, opts) ?? ()
+}
+
+priv fn session_ids() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let dir = sessions_dir()
+    if !exists(dir) { return [] }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail problem("cannot list $dir"),
+    }
+    let names = [(entry.name.strip_suffix(".jsonl") ?? "") for entry in entries
+                  if entry.kind is .File && entry.name.ends_with(".jsonl") && entry.name != "index.jsonl" && !entry.name.ends_with(".export.jsonl")]
+    names.sort_by { a, b => b.cmp(a) }
+    names
+}
+
+priv fn sessions_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let usage = cli.command == "usage"
+    let dir = sessions_dir()
+    let limit = numeric(cli, "limit", 20)?
+    let requested = cli.args.get(0) ?? ""
+    let id = requested.strip_suffix(".jsonl") ?? requested.clone()
+    let detail = !id.is_empty() && !(usage && id.lower() == "all")
+    let total = 0u64
+    let titles = session_titles(dir)
+    let totals = UsageTotals {}
+    let solved = 0u64
+    for name in session_ids()? {
+        if detail && name != id && !name.ends_with("-$id") {
+            if !usage || (name.lower() != id.lower() && !name.lower().ends_with("-${id.lower()}")) { continue }
+        }
+        let events = read("$dir/$name.jsonl")?
+        let last = std.json.Value.Null
+        let requests: Vec<std.json.Value> = []
+        for row in events.lines() {
+            let event = parse(row) ?? .Null
+            if !event.is_object() { continue }
+            if text(event, "event") == "result" { last = event.clone() }
+            if usage && text(event, "event") == "llm_response" { requests.push(event.clone()) }
+            if detail && !usage {
+                if has(cli, "raw") { put_line(row)? }
+                else {
+                    let kind = text(event, "event")
+                    let body = event_body(event)
+                    put_line("$kind  $body")?
+                }
+            }
+        }
+        total += 1
+        if usage {
+            if requests.is_empty() { add_usage(mut totals, last) }
+            else { for request in requests { add_usage(mut totals, request) } }
+        }
+        if flag(last, "proved") { solved += 1 }
+        if !usage && !detail {
+            let status = if flag(last, "proved") { "proved" } else { "unproved" }
+            let label = titles.lookup(name) ?? ""
+            if !label.is_empty() { label = "  $label" }
+            put_line("$name  $status  steps=${count(last, "steps")}  tokens=${count(last, "tokens")}$label")?
+        }
+        if detail || (!usage && total == limit) { break }
+    }
+    if detail && total == 0 { put_line("session not found: $id")?; return 1 }
+    if total == 0 { put_line("No sessions in $dir")? }
+    else if usage {
+        put_line("$total sessions, $solved proved, ${totals.calls} model calls, ${totals.tokens} tokens")?
+        put_line("Prompt tokens: ${totals.input}\nCompletion tokens: ${totals.output}")?
+        put_line("Estimated cost: ${cost_text(aggregate_price(totals))} (${totals.status})")?
+    }
+    0
+}

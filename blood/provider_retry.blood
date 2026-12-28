@@ -1,0 +1,75 @@
+namespace prover
+
+priv fn transient_status(status: u64) -> bool {
+    status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504) ||
+        (status >= 520 && status <= 524) || status == 529
+}
+
+priv fn final_response(path: str) -> bool needs { std.sys.Fs } {
+    let reply = (bounded_read(path, 65536) ?? "").lower()
+    contains_any(reply, ["insufficient_quota", "invalid_api_key", "invalid api key", "credit balance is too low", "no api key"])
+}
+
+priv fn retryable_completion(opts: Options) -> bool {
+    opts.max_calls.is_none() && opts.cost_limit.is_none() && opts.token_limit.is_none() && opts.deadline == 0
+}
+
+// Keep request headers and response bodies in the private pipe and workspace.
+// Only the HTTP status is read from stdout. Early DNS/connection failures and
+// explicit transient HTTP rejections are retryable. Replaying a timed-out
+// or partial response can charge the user twice, so return those immediately.
+priv fn curl_request(config: str, path: str, timeout: u64, retry: bool, signals: RunSignals)
+    needs { Runtime } fails { Problem } {
+    let deadline = std.sys.Clock.now() + timeout*1000000000
+    let delay = 250000000u64
+    let tries = if retry { 5u64 } else { 1u64 }
+    for attempt in 0..tries {
+        if signals.stop.load(.Acquire) != 0 { fail problem("model request cancelled") }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail problem("model request timed out") }
+        let seconds = (deadline-now+999999999)/1000000000
+        let cmd = std.sys.command("curl")
+        cmd.args = ["--disable", "--silent", "--fail-with-body", "--globoff", "--noproxy", "*",
+                    "--max-time", "$seconds", "--max-filesize", "4194304", "--output", path.clone(),
+                    "--write-out", "%{http_code}", "--config", "-"]
+        cmd.env = .Some(["PATH=${env("PATH")}"])
+        cmd.timeout_ns = deadline-now
+        let result = try {
+            let pipe = std.sys.spawn_stdin(cmd)?
+            let sent = try pipe.write_all(config)
+            let out = pipe.close()?
+            if sent.is_err() { fail problem("could not send model request") }
+            out
+        } catch {
+            std.sys.IoError { .. } => fail problem("could not run curl for model request"),
+            _ => ?
+        }
+        let status = std.num.parse_u64(result.stdout.trim()) ?? 0
+        if succeeded(result) && (result.stdout.trim().is_empty() || (status >= 200 && status < 300)) { return }
+        let exit = match result.status { .Code { code } => code.to_u64(), _ => 0u64 }
+        if result.timed_out || exit == 28 { fail problem("model request timed out") }
+        let transient = (transient_status(status) && !final_response(path)) || (status == 0 && (exit == 6 || exit == 7))
+        if !transient || attempt+1 == tries {
+            let code = if status > 0 && status <= 599 { " (HTTP $status)" } else { "" }
+            fail problem("model request failed$code. Check the endpoint and API key")
+        }
+        let (_, seed) = std.sys.Fs.temp_seed("retry")
+        let until = std.num.min(deadline, std.sys.Clock.now() + seed%delay)
+        loop {
+            let current = std.sys.Clock.now()
+            if current >= until || signals.stop.load(.Acquire) != 0 { break }
+            let pause = std.num.min(until-current, 50000000u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+        }
+        delay *= 2
+    }
+    fail problem("model request exhausted its attempts")
+}
+
+test "only transient HTTP responses may be retried on unconstrained proof runs" {
+    for status in [408u64,429,500,502,503,504,520,521,522,523,524,529] { assert transient_status(status) }
+    for status in [200u64,301,400,401,403,404,422,501,505] { assert !transient_status(status) }
+    assert retryable_completion(Options {})
+    assert !retryable_completion(Options { max_calls: .Some(1) })
+    assert !retryable_completion(Options { token_limit: .Some(100) })
+}

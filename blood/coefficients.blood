@@ -1,0 +1,170 @@
+// Small linear systems for matching coefficients in equalities and for
+// fitting induction hypotheses to a finite sequence of exact values.
+namespace prover
+
+priv fn coefficients(rows: Vec<Vec<Fraction>>, require_unique: bool) -> Vec<Fraction> fails { Problem } {
+    if rows.is_empty() || rows[0].len() < 2 || rows[0].len() > 65 || rows.len() > 160 {
+        fail problem("invalid coefficient system")
+    }
+    let a = rows.clone()
+    let n = a[0].len()-1
+    if a.any({ row => row.len() != n+1 }) { fail problem("ragged coefficient system") }
+    let pivots: Vec<u64> = []
+    let result: Vec<Fraction> = []
+    for j in 0..n {
+        result.push(whole_q(0))
+        let i = pivots.len()
+        let at = i
+        while at < a.len() && a[at][j].top.is_zero() { at += 1 }
+        if at == a.len() {
+            if require_unique { fail problem("underdetermined coefficient system") }
+            continue
+        }
+        if i != at { a.swap(i, at) }
+        let c = a[i][j].clone()
+        for k in j..n+1 {
+            if !a[i][k].top.is_zero() { a[i][k] = div_q(a[i][k], c)? }
+        }
+        for other in 0..a.len() {
+            if other == i || a[other][j].top.is_zero() { continue }
+            let multiple = minus_q(a[other][j])
+            for k in j..n+1 {
+                if !a[i][k].top.is_zero() { a[other][k] = add_q(a[other][k], mul_q(multiple, a[i][k])?)? }
+            }
+        }
+        pivots.push(j)
+    }
+    for i in pivots.len()..a.len() {
+        if !a[i][n].top.is_zero() { fail problem("inconsistent coefficient system") }
+    }
+    for i in 0..pivots.len() { result[pivots[i]] = a[i][n].clone() }
+    result
+}
+
+priv struct Multiplier { index: u64, powers: Vec<str>, product: Vec<Monomial> }
+
+priv fn combination(target: Vec<Monomial>, given: Vec<AlgebraFact>, limits: Vec<u64>) -> Vec<Vec<Monomial>> fails { Problem } {
+    if given.len() != limits.len() || given.is_empty() || target.is_empty() { fail problem("missing polynomial data") }
+    let names = poly_variables(target)
+    for fact in given {
+        for name in poly_variables(fact.body) { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    if names.len() > 8 { fail problem("large set of variables") }
+    names.sort()
+    let unknowns: Vec<Multiplier> = []
+    let all: Vec<Vec<str>> = [t.powers.clone() for t in target]
+    for i in 0..given.len() {
+        if limits[i] > 6 { fail problem("large multiplier degree") }
+        let powers: Vec<Vec<str>> = [[]]
+        let first = 0u64
+        for _ in 0..limits[i] {
+            let end = powers.len()
+            for j in first..end {
+                let prev = powers[j].clone()
+                for v in names {
+                    if !prev.is_empty() && prev[prev.len()-1] > v { continue }
+                    let next = prev.clone()
+                    next.push(v.clone())
+                    powers.push(move next)
+                    if powers.len()+unknowns.len() > 64 { fail problem("large combination") }
+                }
+            }
+            first = end
+        }
+        for m in powers {
+            let product = mul_poly(given[i].body, [Monomial { powers: m.clone(), coeff: whole_q(1) }])?
+            for t in product {
+                if !all.contains(t.powers) { all.push(t.powers.clone()) }
+                if all.len() > 160 { fail problem("large coefficient system") }
+            }
+            unknowns.push(Multiplier { index: i, powers: m.clone(), product })
+        }
+    }
+    let rows: Vec<Vec<Fraction>> = []
+    for m in all {
+        let row = [poly_coeff(v.product, m) for v in unknowns]
+        row.push(poly_coeff(target, m))
+        rows.push(move row)
+    }
+    let solved = coefficients(rows, false)?
+    let out: Vec<Vec<Monomial>> = []
+    for _ in given { out.push([]) }
+    for i in 0..unknowns.len() {
+        let v = unknowns[i]
+        poly_term(mut out[v.index], v.powers, solved[i])?
+    }
+    // Reconstruct the identity before sending a candidate to Lean.
+    let rest = target.clone()
+    for i in 0..given.len() { rest = add_poly(rest, mul_poly(given[i].body, out[i])?, whole_q(-1))? }
+    if !rest.is_empty() { fail problem("unmatched coefficients") }
+    out
+}
+
+priv fn poly_degree(p: Vec<Monomial>) -> u64 {
+    let degree = 0u64
+    for t in p { degree = std.num.max(degree, t.powers.len()) }
+    degree
+}
+
+priv fn algebra_certificate(aim: Aim, g: AlgebraGoal) -> str fails { Problem } {
+    let sides = goal_cut(aim.target, " ∣ ")
+    let divisor = sides.len() == 2 && g.kind == "ℤ"
+    let natural = aim.variables.any({ v => v.kind == "Nat" || v.kind == "ℕ" })
+    let target: Vec<Monomial> = []
+    let facts: Vec<AlgebraFact> = []
+    let first = 0u64
+    if divisor {
+        let d = polynomial(sides[0], g.kind)?
+        target = polynomial(sides[1], g.kind)?
+        if d.is_empty() || poly_degree(d) > poly_degree(target) { fail problem("invalid divisor") }
+        first = poly_degree(target) - poly_degree(d)
+        facts.push(AlgebraFact { name: "", body: d })
+    } else if g.sign == "=" && !natural {
+        target = add_poly([], g.rest, whole_q(-1))?
+    } else { fail problem("unsupported identity") }
+    facts.append_cloned(g.equations)
+    if goal_context(aim).contains("Complex.I") {
+        let body = add_poly(power_poly(var_poly("Complex.I"), 2)?, constant_poly(whole_q(1)), whole_q(1))?
+        facts.push(AlgebraFact { name: "Complex.I_sq", body })
+    }
+    if facts.is_empty() || target.len() > 60 { fail problem("no suitable hypotheses") }
+    for degree in 0..3 {
+        let limits = [degree for _ in facts]
+        if divisor { limits[0] = first }
+        let .Ok(found) = (try combination(target, facts, limits)) else { continue }
+        if g.kind == "ℤ" && found.any({ p => p.any({ t => t.coeff.bottom != std.bigint.BigInt.one() ||
+            (natural && t.coeff.top.is_neg()) }) }) { continue }
+        let terms: Vec<str> = []
+        for i in 0..facts.len() {
+            if facts[i].name.is_empty() || found[i].is_empty() { continue }
+            terms.push("(${show_poly(found[i])}) * ${facts[i].name}")
+        }
+        let tactic = if terms.is_empty() { "ring" } else { "linear_combination ${std.text.join(terms, " + ")}" }
+        if divisor { return "${g.prefix}exact ⟨${show_poly(found[0])}, by $tactic⟩" }
+        return "${g.prefix}$tactic"
+    }
+    fail problem("no small combination")
+}
+
+test "matching coefficients confirms every term and rejects inconsistent rows" {
+    try {
+        let a = AlgebraFact { name: "a", body: polynomial("x + y + z + 6")? }
+        let b = AlgebraFact { name: "b", body: polynomial("(x - y) ^ 2 + (y - z) ^ 2 + (z - x) ^ 2 - x * y * z")? }
+        let target = polynomial("x ^ 3 + y ^ 3 + z ^ 3")?
+        let result = combination(target, [a.clone(), b.clone()], [2, 1])?
+        assert result.len() == 2
+        assert show_poly(add_poly(mul_poly(result[0], a.body)?, mul_poly(result[1], b.body)?, whole_q(1))?) == show_poly(target)
+        let x = AlgebraFact { name: "h", body: polynomial("x - 1")? }
+        let second = polynomial("x ^ 2")?
+        assert (try combination(second, [x.clone()], [2])).is_err()
+    } catch { _ => assert false }
+}
+
+test "calculated scripts produce equality certificates and divisibility witnesses" {
+    let a = goal_scripts("x y : ℂ\nh : x + y = 3\n⊢ 2 * x = 6 - 2 * y", [])
+    assert a.contains("linear_combination (2) * h")
+    let b = goal_scripts("x y z : ℤ\nh : x ^ 2 = y * z\n⊢ x - 1 ∣ y * z - 1", [])
+    assert b.contains("exact ⟨x + 1, by linear_combination (-1) * h⟩")
+    let c = goal_scripts("m n : ℤ\n⊢ m - n ∣ m ^ 3 - 12 * m - n ^ 3 + 12 * n", [])
+    assert c.contains("exact ⟨m ^ 2 + m * n + n ^ 2 - 12, by ring⟩")
+}

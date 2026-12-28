@@ -1,0 +1,96 @@
+namespace prover
+
+priv fn event_body(event: std.json.Value) -> str {
+    let kind = text(event, "event")
+    let parts: Vec<str> = []
+    if kind == "start" { return text(event, "statement") }
+    if kind == "result" {
+        let status = if flag(event, "proved") { "verified" }
+                     else if field(event, "refutation").is_object() { "refuted" }
+                     else { field(event, "outcome").as_str() ?? "unresolved" }
+        parts.push("$status    ${count(event, "steps")} steps    ${count(event, "tokens")} tokens")
+        for key in ["proof", "error", "best_attempt", "open_goals"] {
+            if !text(event, key).is_empty() { parts.push(text(event, key).trim_end()) }
+        }
+        let counter = text(field(event, "refutation"), "lean")
+        if !counter.is_empty() { parts.push(move counter) }
+    } else {
+        for key in ["tactic", "error", "message", "text", "content", "body", "summary", "reason", "output", "goals"] {
+            if !text(event, key).is_empty() { parts.push(text(event, key)) }
+        }
+        for goal in (elements(field(event, "goals")) ?? []) {
+            if goal.as_str() is .Some(s) { parts.push(s.clone()) }
+        }
+        if parts.is_empty() { return event.encode() }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn transcript(records: Vec<std.json.Value>, format: str) -> str {
+    let body = match format {
+        "html" => r#"<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lean Prover session</title>
+<style>
+body{margin:3rem auto;max-width:56rem;padding:0 5%;font:16px/1.55 system-ui;color:#202932;background:#fafafa}
+h1{font-size:1.7rem;letter-spacing:-.03em}section{border-top:1px solid #cbd5d8}
+h2{font-size:.9rem;color:#006056;letter-spacing:.05em;text-transform:uppercase}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:15px/1.55 monospace}
+</style><main><h1>Lean Prover session</h1>
+"#,
+        "md" => "# Lean Prover session\n\n",
+        _ => "",
+    }
+    for item in records {
+        if format == "jsonl" { body.push("${item.encode()}\n"); continue }
+        let name = field(item, "event").as_str() ?? "entry"
+        let detail = event_body(item)
+        if format == "html" {
+            body.push("<section><h2>${html(name)}</h2><pre>${html(detail)}</pre></section>\n")
+        } else {
+            let heading = if tokens(name).len() == 1 && name.len() < 64 && !name.contains("\n") { html(name) } else { "entry" }
+            let fence = "\x60".repeat(3)
+            while detail.contains(fence) { fence.push("\x60") }
+            body.push("## $heading\n\n$fence\n$detail\n$fence\n\n")
+        }
+    }
+    if format == "html" { body.push("</main></html>\n") }
+    body
+}
+
+priv fn export_session(cli: Cli) needs { Runtime } fails { Problem } {
+    let path = cli.args[0].clone()
+    if !exists(path) {
+        let id = path.strip_suffix(".jsonl") ?? path.clone()
+        if !session_ids()?.contains(id) { fail problem("session not found: $id") }
+        path = "${sessions_dir()}/$id.jsonl"
+    }
+    let out = opt(cli, "output")
+    let guess = if out.ends_with(".jsonl") { "jsonl" }
+                else if out.ends_with(".md") || out.ends_with(".markdown") { "md" } else { "html" }
+    let format = opt(cli, "format", guess)
+    if format == "markdown" { format = "md" }
+    if format != "md" && format != "jsonl" && format != "html" { fail problem("expected html, jsonl or md") }
+    if out.is_empty() {
+        let name = path.strip_suffix(".jsonl") ?? path.clone()
+        out = if format == "jsonl" { "$name.export.jsonl" } else { "$name.$format" }
+    }
+    if exists(out) && absolute(path)? == absolute(out)? { fail problem("export would overwrite this session") }
+    let records = session_events(path)?
+    mkdir(parent(out))?
+    may_write(out)?
+    write_mode(out, transcript(records, format), 384)?
+    put_line("wrote $out")?
+}
+
+test "session export escapes HTML and preserves multiline code and JSON" {
+    let records: Vec<std.json.Value> = [object([("event", string("start")), ("statement", string("<script>\n\x60\x60\x60\n&"))])]
+    let page = transcript(records, "html")
+    assert page.contains("&lt;script&gt;") && !page.contains("<script>") && page.contains("&amp;")
+    assert transcript(records, "md").contains("\x60\x60\x60\x60\n<script>")
+    assert text(parse(transcript(records, "jsonl"))?, "event") == "start"
+}

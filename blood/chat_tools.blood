@@ -1,0 +1,67 @@
+namespace prover
+
+priv fn chat_tools() -> Vec<str> {
+    ["check_file", "proof_steps", "fill_gaps", "diagnostics", "project_status", "find_lemmas", "shorten_proofs",
+     "try_proofs", "review_patch", "validate_proof", "prove_theorem", "refactor", "disprove", "inspect_position"]
+}
+
+priv fn chat_request(reply: str) -> std.json.Value {
+    let body = reply.trim()
+    let fence = "\x60\x60\x60"
+    if body.starts_with("${fence}json\n") { body = body[8..body.len()].trim() }
+    if body.ends_with(fence) { body = body[0..body.len()-3].trim() }
+    let value = parse(body) ?? .Null
+    if value.is_object() && has_key(value, "tool") { value } else { .Null }
+}
+
+priv fn chat_operation(root: str, name: str, args: std.json.Value, interactive: bool, images: bool = false) -> std.json.Value needs { Runtime } fails { Problem } {
+    if !args.is_object() { fail problem("expected a tool arguments object") }
+    if name == "read" { return coding_read(root, args, images)? }
+    if name == "edit" || name == "write" { return coding_write(root, name, args, interactive)? }
+    if name == "bash" { return coding_command(root, args, interactive)? }
+    if name == "list_files" {
+        let paths: Vec<str> = []
+        let rules = policy()?
+        for file in sources(root)? {
+            let input = object([("path", string(std.path.join(root, file)))])
+            if permission(rules, "read", input, root) != "deny" { paths.push(file.clone()) }
+            if paths.len() == 500 { break }
+        }
+        return object([("files", encode(paths))])
+    }
+    if !chat_tools().contains(name) { fail problem("tool unavailable in chat") }
+    script_allowed(root, name, args)?
+    operate(name, args, root)?
+}
+
+priv fn use_chat_tool(mut chat: Conversation, call: std.json.Value) -> std.json.Value needs { Runtime } {
+    let name = text(call, "name")
+    let args = field(call, "arguments")
+    let result = try { chat_operation(chat.root, name, args, chat.interactive, chat.images)? } catch {
+        Problem { message } => object([("error", string(message))]),
+    }
+    let summary = std.json.object()
+    summary.push("name", string(name))
+    if has_key(args, "path") { summary.push("path", field(args, "path")) }
+    for key in ["error", "ok", "written", "verified", "exit_code", "truncated", "outcome"] {
+        if has_key(result, key) { summary.push(key, field(result, key)) }
+    }
+    if field(result, "written").as_bool() == .Some(false) && has_key(result, "source") &&
+       has_key(result, "base_sha256") && has_key(result, "path") {
+        let proposal = object([("path", field(result, "path")), ("source", field(result, "source")),
+                               ("base_sha256", field(result, "base_sha256"))])
+        chat.proposal = proposal.clone()
+        summary.push("proposal", proposal)
+    }
+    let body = merged(result, object([]), ["image"]).encode()
+    if body.len() > 80000 {
+        body = object([("truncated", boolean(true)), ("preview", string(excerpt(body, 40000)))]).encode()
+    }
+    let blocks: Vec<std.json.Value> = [chat_text(body)]
+    if chat.images && name == "read" && field(result, "image").is_object() {
+        blocks.push(field(result, "image"))
+    }
+    remember_chat(mut chat, object([("role", string("toolResult")), ("toolCallId", field(call, "id")),
+        ("toolName", string(name)), ("content", array(move blocks)), ("isError", boolean(!text(result, "error").is_empty()))]))
+    summary.finish()
+}

@@ -1,0 +1,89 @@
+namespace prover
+
+priv fn model_list(value: str) -> Vec<str> fails { Problem } {
+    let models: Vec<str> = []
+    for raw in value.split(",") {
+        let name = raw.trim()
+        if name.is_empty() || models.len() == 16 { fail problem("use 1 to 16 comma-separated model IDs") }
+        if models.contains(name) { fail problem("duplicate model $name") }
+        models.push(move name)
+    }
+    models
+}
+
+priv fn model_worker(i: u64, statement: str, opts: Options, model: str, signals: RunSignals,
+                     snapshot: std.sys.EnvMap) -> Run needs { Worker } {
+    provide { std.sys.Env.Fixed(snapshot.clone()) } {
+        let config = Options { record: false, skip_hammers: true, ..opts.clone() }
+        if config.route is .Some(r) {
+            let price = model_price(r.name, model, r.base)
+            config.route = .Some(Route { model: model.clone(), price, ..r.clone() })
+        }
+        let run = prove(statement, config, "model-${i+1}", signals)
+        if !run.proof.is_empty() { let _ = signals.stop.compare_exchange(0, i+1, .AcqRel, .Acquire) }
+        run
+    }
+}
+
+priv fn closer(run: Run, other: Run) -> bool {
+    if run.error.is_empty() != other.error.is_empty() { return run.error.is_empty() }
+    if run.best.is_empty() != other.best.is_empty() { return !run.best.is_empty() }
+    if run.goals.count("⊢") != other.goals.count("⊢") { return run.goals.count("⊢") < other.goals.count("⊢") }
+    run.budget.calls > other.budget.calls
+}
+
+// One automation pass. Once Lean has verified a proof, stop scheduling further
+// model calls. Join in-flight work to account for its usage and clean scratch files.
+priv fn race_models(statement: str, models: Vec<str>, mut opts: Options) -> Run needs { Runtime, std.tasks.Tasks } {
+    if models.len() <= 1 || opts.route.is_none() { return prove(statement, opts) }
+    let start = std.sys.Clock.now()
+    let opening = prove(statement, Options { route: .None, record: false, ..opts.clone() })
+    if outcome(opening) != "unresolved" {
+        save_race(mut opening, opts)
+        return opening
+    }
+    let signals = RunSignals {}
+    let snapshot = std.sys.Env.snapshot()
+    let config = opts.clone()
+    let runs = std.tasks.for_n_bounded(models.len(), models.len(),
+        { i => model_worker(i, statement, config, models[i], signals, snapshot) })
+    let index = signals.stop.load(.Acquire)
+    let selected = 0u64
+    if index != 0 { selected = index-1 }
+    else { for i in 1..runs.len() { if closer(runs[i], runs[selected]) { selected = i } } }
+    if opts.route is .Some(r) { opts.route = .Some(Route { model: models[selected].clone(), ..r.clone() }) }
+    let result = runs[selected].clone()
+    result.events = opening.events.slice(0, opening.events.len()-1)
+    result.attempts = runs.len()
+    result.budget = Budget {}
+    result.attempt_usage.clear()
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let details = merged(usage_fields(opts, run.budget), object([("model", string(models[i]))]))
+        result.attempt_usage.push(details)
+        result.budget.calls += run.budget.calls
+        result.budget.cached += run.budget.cached
+        result.budget.stored += run.budget.stored
+        result.budget.input += run.budget.input
+        result.budget.output += run.budget.output
+        result.budget.price_known = result.budget.price_known && run.budget.price_known
+        result.budget.usage_known = result.budget.usage_known && run.budget.usage_known
+        result.budget.cost += run.budget.cost
+        for event in run.events {
+            let kind = text(event, "event")
+            if kind == "start" || kind == "automation" { continue }
+            let label = if kind == "result" { "model_result" } else { kind.clone() }
+            result.events.push(merged(event, object([("event", string(label)), ("model", string(models[i]))])))
+        }
+    }
+    result.seconds = elapsed(start)
+    result.events.push(merged(payload(result, opts), object([("event", string("result")), ("models", encode(models))])))
+    save_race(mut result, opts)
+    result
+}
+
+test "model race rejects duplicate and empty names" {
+    assert model_list("a, b")? == ["a", "b"]
+    assert (try model_list("a,,b")).is_err()
+    assert (try model_list("a, a")).is_err()
+}

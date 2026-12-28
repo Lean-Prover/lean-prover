@@ -1,0 +1,218 @@
+// Rank terms directly from the Lean helper's listing. Both statement search
+// and identifier lookup use the same BM25 weights as the Python FTS5 index.
+namespace prover
+
+priv struct NameMatch {
+    pos: u64, module: str, size: u64, terms: Vec<u64>,
+    score: f64 = 0.0, cost: u64 = 0, chars: u64 = 0,
+}
+
+priv struct TermIndex {
+    ids: Map<str,u64>, words: Vec<str> = [], counts: Vec<u64>, tokens: u64 = 0, documents: u64 = 0,
+    hits: Vec<NameMatch> = [], exact: Option<Premise> = .None,
+}
+
+priv struct TermWeights { rank: Vec<u64> = [], values: Vec<f64> = [], words: Vec<str> = [] }
+
+priv fn listed_premise(listing: str, pos: u64, module: str) -> Premise {
+    let end = listing.find_from("\n", pos) ?? listing.len()
+    let parts = listing[pos..end].clone().split("\t")
+    let range = (parts.get(4) ?? "").split_whitespace()
+    let start: Option<u64> = try std.num.parse_u64(range.get(0) ?? "")
+    let finish: Option<u64> = try std.num.parse_u64(range.get(1) ?? "")
+    Premise { name: parts[0].clone(), module: module.clone(), score: 0,
+              has_lines: start.is_some() && finish.is_some(),
+              start: start ?? 0, end: finish ?? 0, cited: parts.get(3) ?? "" }
+}
+
+// Each occurrence is a distinct token, up to six. A constant in a hypothesis
+// is different from the same constant in the conclusion.
+priv fn add_statement_terms(mut out: Vec<str>, words: Vec<str>, prefix: str) {
+    let seen = Map.new<str,u64>()
+    for word in words {
+        let n = (seen.lookup(word) ?? 0)+1
+        if n > 6 { continue }
+        seen.insert(word.clone(), n)
+        let suffix = if n == 1 { "" } else { "#$n" }
+        out.push("$prefix${word.lower()}$suffix")
+    }
+}
+
+priv fn counted_terms(says: Vec<str>, given: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    add_statement_terms(mut out, says, "")
+    add_statement_terms(mut out, given, ":")
+    out
+}
+
+priv fn listing_terms(row: str) -> Vec<str> {
+    let cols = row.split("\t")
+    counted_terms((cols.get(1) ?? "").split_whitespace(), (cols.get(2) ?? "").split_whitespace())
+}
+
+// Store only the terms in the query. Position is also the original row order,
+// which breaks ties. This avoids a dense table for every name in Mathlib.
+priv fn match_terms(listing: str, wanted: Vec<str>, statements: bool, exact: str = "") -> TermIndex {
+    let data = TermIndex { ids: Map.new<str,u64>(), counts: [] }
+    for word in wanted {
+        if data.ids.contains(word) { continue }
+        data.ids.insert(word.clone(), data.counts.len())
+        data.words.push(word.clone())
+        data.counts.push(0)
+    }
+    if data.counts.is_empty() { return data }
+    let module = ""
+    let pos = 0u64
+    while pos < listing.len() {
+        let start = pos
+        let end = listing.find_from("\n", start) ?? listing.len()
+        pos = end+1
+        let row = listing[start..end]
+        if row.starts_with("> ") { module = row[2..row.len()].clone(); continue }
+        let name = row[0..(row.find("\t") ?? row.len())]
+        if !indexed_lemma(name) { continue }
+        data.documents += 1
+        let parts = if statements {
+            if name.len() == row.len() { continue }
+            listing_terms(row)
+        } else { lemma_words(name) }
+        data.tokens += parts.len()
+        let found: Vec<u64> = []
+        for part in parts {
+            if data.ids.lookup(part) is .Some(i) {
+                if !found.contains(i) { data.counts[i] += 1 }
+                found.push(i)
+            }
+        }
+        if found.is_empty() { continue }
+        if name == exact { data.exact = .Some(listed_premise(listing, start, module)) }
+        data.hits.push(NameMatch { pos: start, module: module.clone(), size: parts.len(), terms: move found })
+    }
+    data
+}
+
+// For statement similarity the Python solver uses at most ten rare terms,
+// stopping after the first three if the next term exceeds the read budget.
+priv fn term_weights(data: TermIndex, rare: bool) -> TermWeights {
+    let weights = TermWeights {}
+    let order: Vec<u64> = []
+    for i in 0..data.counts.len() { order.push(i); weights.rank.push(i); weights.values.push(0.0) }
+    if rare {
+        order.sort_by { a,b =>
+            if data.counts[a] == data.counts[b] { a.cmp(b) } else { data.counts[a].cmp(data.counts[b]) }
+        }
+    }
+    let visited = 0u64
+    for i in 0..order.len() {
+        let k = order[i]
+        weights.rank[k] = i
+        let count = data.counts[k]
+        visited += count
+        if rare && (i >= 10 || (i >= 3 && visited > 50000)) { continue }
+        let idf = std.f64.ln(((data.documents-count).to_f64()+0.5)/(count.to_f64()+0.5))
+        weights.values[i] = if idf <= 0.0 { 0.000001 } else { idf }
+        weights.words.push(data.words[k].clone())
+    }
+    weights
+}
+
+priv fn average_size(data: TermIndex) -> f64 {
+    std.num.max(1u64, data.tokens).to_f64()/std.num.max(1u64, data.documents).to_f64()
+}
+
+priv fn score_names(mut hits: Vec<NameMatch>, avg: f64, weights: TermWeights, limit: u64) {
+    for hit in mut hits {
+        // FTS5 sums contributions in MATCH order. Even a small rounding
+        // difference can reverse the order of otherwise tied declarations.
+        for i in 0..hit.terms.len() { hit.terms[i] = weights.rank[hit.terms[i]] }
+        hit.terms.sort()
+        let scale = 1.2*(0.25+0.75*hit.size.to_f64()/avg)
+        let i = 0u64
+        while i < hit.terms.len() {
+            let j = i+1
+            while j < hit.terms.len() && hit.terms[j] == hit.terms[i] { j += 1 }
+            let freq = (j-i).to_f64()
+            hit.score += weights.values[hit.terms[i]] * (2.2*freq/(freq+scale))
+            i = j
+        }
+    }
+    hits.sort_by { a,b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.pos.cmp(b.pos) }
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+    while !hits.is_empty() && hits[hits.len()-1].score <= 0.0 { hits.truncate(hits.len()-1) }
+}
+
+// Rerank the best sixty by the number of shared and unrelated words, with
+// short names first on a tie. Keep the original order as the last tiebreaker.
+priv fn refine_names(mut hits: Vec<NameMatch>, listing: str, query: Map<str,u64>) {
+    for i in 0..hits.len() {
+        let name = listed_premise(listing, hits[i].pos, hits[i].module).name
+        let unique = Set.new<str>()
+        let cost = i+6*query.len()
+        for word in lemma_words(name) {
+            if !unique.insert(word.clone()) { continue }
+            if query.contains(word) { cost -= 6 } else { cost += 6 }
+        }
+        hits[i].cost = cost
+        hits[i].chars = name.char_count()
+    }
+    hits.sort_by { a,b =>
+        if a.cost != b.cost { a.cost.cmp(b.cost) }
+        else if a.chars != b.chars { a.chars.cmp(b.chars) }
+        else if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { a.pos.cmp(b.pos) }
+    }
+}
+
+priv fn rank_words(listing: str, words: Vec<str>, limit: u64, exact: str = "") -> Vec<Premise> {
+    if words.is_empty() || limit == 0 { return [] }
+    let data = match_terms(listing, words, false, exact)
+    if data.hits.is_empty() { return [] }
+    let weights = term_weights(data, false)
+    let avg = average_size(data)
+    score_names(mut data.hits, avg, weights, 60)
+    refine_names(mut data.hits, listing, data.ids)
+    let result: Vec<Premise> = []
+    if data.exact is .Some(item) { result.push(item.clone()) }
+    for hit in data.hits {
+        if result.len() == limit { break }
+        let candidate = listed_premise(listing, hit.pos, hit.module)
+        if data.exact.is_some() && result.any({ r => r.name == candidate.name }) { continue }
+        result.push(move candidate)
+    }
+    result
+}
+
+priv fn rank_names(listing: str, query: str, limit: u64, exact_first: bool = true) -> Vec<Premise> {
+    rank_words(listing, lemma_words(query), limit, if exact_first { query.clone() } else { "" })
+}
+
+test "name ranking splits camel case and excludes implementation declarations" {
+    let rows = "> Nat\nNat.succLeIff\nNat.succ_le_iff\nNat.instFoo.hidden\nNat.eq_1\nNat.eq_1_more\nLean.succ_le_iff\n"
+    let names = [r.name.clone() for r in rank_names(rows, "succLeIff", 5)]
+    assert names == ["Nat.succLeIff", "Nat.succ_le_iff"]
+    assert rank_names(rows, "Nat.succ_le_iff", 1)[0].name == "Nat.succ_le_iff"
+    assert rank_names(rows, "hidden", 1).is_empty()
+    assert !indexed_lemma("Nat.eq_1") && indexed_lemma("Nat.eq_1_more")
+    assert !indexed_lemma("Nat.match_2.helper") && indexed_lemma("Nat.match_cases")
+    assert rank_names(rows, "π", 1).is_empty()
+}
+
+test "statement index separates assumptions and caps repeated terms" {
+    let args: Vec<str> = ["Eq", "Eq", "Eq", "Eq", "Eq", "Eq", "Eq", "Nat"]
+    assert counted_terms(args, ["Nat", "Nat"]) ==
+        ["eq", "eq#2", "eq#3", "eq#4", "eq#5", "eq#6", "nat", ":nat", ":nat#2"]
+}
+
+test "equal statement scores preserve source order when query frequencies differ" {
+    let rows = "> Demo\nfirst\tpair left common\nsecond\tpair common right\nthird\tcommon\nfourth\tcommon\nfifth\tcommon\nsixth\n"
+    let data = match_terms(rows, ["pair", "left", "common", "right"], true)
+    let weights = term_weights(data, true)
+    assert weights.words == ["left", "right", "pair", "common"]
+    let avg = average_size(data)
+    score_names(mut data.hits, avg, weights, 2)
+    assert data.hits.len() == 2 && data.hits[0].score == data.hits[1].score
+    assert listed_premise(rows, data.hits[0].pos, "Demo").name == "first"
+}

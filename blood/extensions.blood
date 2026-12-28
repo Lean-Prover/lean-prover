@@ -1,0 +1,159 @@
+namespace prover
+
+priv fn extension_message(mut pipe: std.sys.PipeChild, msg: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let frame = std.bytes.Bytes.new()
+    try {
+        pipe.write_all("${msg.encode()}\n")?
+        loop {
+            let n = pipe.read_within(mut frame, 30000000000)?
+            if n == 0 { fail problem("extension host disconnected") }
+            if frame.len() > 1048576 { fail problem("extension response exceeds 1 MiB") }
+            if frame.view_of()[frame.len()-1] == 10 { break }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail problem("extension host did not respond"),
+        _ => ?
+    }
+    let result = parse(frame.to_str() ?? "")?
+    if !result.is_object() { fail problem("invalid extension response") }
+    result
+}
+
+priv fn terminal_builtin(name: str) -> bool {
+    let builtin: Vec<str> = ["show", "clear", "help", "list", "model", "workers", "run", "prove", "fill", "project", "resume",
+     "export", "usage", "sessions", "status", "check", "steps", "models", "quit", "exit", "reload", "extensions",
+     "tool", "permissions", "update", "login", "version", "providers", "settings", "doctor", "bench",
+     "leaderboard", "hotkeys", "review", "local", "skills", "prompts", "contexts", "stats", "name", "tree", "fork",
+     "branch", "stop", "thinking", "new", "theme", "compact", "logout", "system", "q", "board", "cost", "think",
+     "fresh", "perm", "prefs", "llama"]
+    builtin.contains(name)
+}
+
+priv fn extension_names(ready: std.json.Value, key: str) -> Vec<str> fails { Problem } {
+    let names: Vec<str> = []
+    for item in elements(field(ready, key))? {
+        let name = clean_text(item.as_str() ?? "")?
+        if name.is_empty() || name.split_whitespace().len() != 1 { continue }
+        if key == "commands" && terminal_builtin(name) { continue }
+        names.push(name.clone())
+    }
+    names
+}
+
+priv fn extension_start(mut pipe: std.sys.PipeChild, kind: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let ready = extension_message(mut pipe, object([("type", string(kind))]))?
+    let active = extension_names(ready, "extensions")?
+    put_line("extensions loaded: ${std.text.join(active, ", ")}")?
+    ready
+}
+
+priv fn show_extensions(ready: std.json.Value) needs { std.sys.Stdio } fails { Problem } {
+    let commands = ["/$cmd" for cmd in extension_names(ready, "commands")?]
+    put_line("Extension commands  ${std.text.join(commands, ", ")}")?
+    put_line("Extension tools  ${std.text.join(extension_names(ready, "tools")?, ", ")}")?
+    put_line("Use /tool NAME JSON or /reload.")?
+}
+
+priv fn extension_action(mut pipe: std.sys.PipeChild, ready: std.json.Value, command: str)
+    -> bool needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if command == "/extensions" { show_extensions(ready)?; return true }
+    let rest = command.strip_prefix("/") ?? ""
+    let pair = rest.split_once(" ") ?? std.text.Pair { before: rest.clone(), after: "" }
+    let name = pair.before.clone()
+    let args = string(pair.after.trim())
+    let kind = "command"
+    if name == "tool" {
+        let tool = pair.after.trim()
+        let fields = tool.split_once(" ") ?? std.text.Pair { before: tool.clone(), after: "{}" }
+        name = fields.before.clone()
+        args = parse(fields.after)?
+        if !args.is_object() || !extension_names(ready, "tools")?.contains(name) { fail problem("expected /tool NAME JSON") }
+        kind = "tool"
+    } else if !extension_names(ready, "commands")?.contains(name) { return false }
+    let result = extension_message(mut pipe, object([("type", string(kind)), ("name", string(name)), ("args", args)]))?
+    if has_key(result, "error") { fail problem(clean_text(text(result, "error"))?) }
+    let reply = field(result, "result")
+    if !reply.is_null() { put_line(clean_text(reply.as_str() ?? reply.encode())?)? }
+    true
+}
+
+priv fn extension_loop(mut pipe: std.sys.PipeChild, mut t: Terminal)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    let ready = extension_start(mut pipe, "session_start")?
+    let navigation: Vec<str> = ["j", "k", "G", "0"]
+    while terminal_read(t, mut input)? is .Some(value) {
+        let command = value.clone()
+        try {
+            if command == "/reload" { ready = extension_start(mut pipe, "reload")? }
+            if command.starts_with("/") {
+                if extension_action(mut pipe, ready, command)? { continue }
+                if command == "/help" { show_extensions(ready)? }
+            } else if !command.is_empty() && !navigation.contains(command) {
+                let msg = object([("type", string("input")), ("text", string(command))])
+                let hook = extension_message(mut pipe, msg)?
+                if flag(hook, "handled") { continue }
+                if field(hook, "text").as_str() is .Some(changed) { command = clean_text(changed)? }
+            }
+            terminal_line(mut t, mut input, command)?
+        } catch {
+            Problem { message } => put_line("Error: $message")?,
+        }
+    }
+    let _ = extension_message(mut pipe, object([("type", string("session_end"))]))?
+}
+
+priv fn spawn_extensions(paths: Vec<str>) -> std.sys.PipeChild needs { Runtime } fails { Problem } {
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-I", "-B", "${resources()?}/blood/extension_host.py"]
+    for path in paths {
+        if !exists(path) { fail problem("missing extension path $path") }
+        cmd.args.push(absolute(path)?)
+    }
+    cmd.stderr = .Inherit
+    let vars = child_environment()
+    cmd.env = .Some(["$key=${vars.lookup(key) ?? ""}" for key in vars.keys_view()])
+    let .Ok(pipe) = (try std.sys.spawn_stdin(cmd)) else { fail problem("Python 3 is required for Python extensions") }
+    pipe
+}
+
+priv fn close_extensions(move pipe: std.sys.PipeChild, ok: bool) needs { std.sys.Process } fails { Problem } {
+    if !ok { pipe.abort() }
+    else {
+        pipe.close_stdin()
+        let .Ok(out) = (try pipe.close()) else { fail problem("extension host did not close") }
+        if !succeeded(out) { fail problem("extension host failed") }
+    }
+}
+
+priv fn terminal_extensions(paths: Vec<str>, mut t: Terminal)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let pipe = spawn_extensions(paths)?
+    let result = try extension_loop(mut pipe, mut t)
+    close_extensions(move pipe, result.is_ok())?
+    result?
+}
+
+// Keep the explicitly loaded Python ABI in one host for the screen's lifetime.
+// Capture its returned text for the detail pane and preserve the input hooks.
+priv fn hooked_prompt(mut pipe: std.sys.PipeChild, mut ui: Screen, command: str)
+    -> str needs { std.sys.Process } fails { Problem } {
+    if command.starts_with("/") {
+        provide { std.sys.Stdio.Capture } {
+            if command == "/reload" { ui.plugins = extension_start(mut pipe, "reload")? }
+            if extension_action(mut pipe, ui.plugins, command)? {
+                let message = std.sys.Stdio.Capture.stdout_text() ?? ""
+                screen_detail(mut ui, "Extensions", message)
+                return ""
+            }
+        }
+    } else {
+        let msg = object([("type", string("input")), ("text", string(command))])
+        let hook = extension_message(mut pipe, msg)?
+        if flag(hook, "handled") { return "" }
+        if field(hook, "text").as_str() is .Some(changed) { return clean_text(changed)? }
+    }
+    command.clone()
+}

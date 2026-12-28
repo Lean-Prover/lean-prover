@@ -1,0 +1,155 @@
+namespace prover
+
+priv fn run_statement(task: std.json.Value, cached: std.json.Value, options: Options) -> std.json.Value needs { Runtime } {
+    let statement = text(task, "statement")
+    let proof = text(cached, "proof")
+    if !proof.is_empty() {
+        let args = object([("lean_code", string(proof)), ("statement", string(statement))])
+        if (try validate_proof(args)) is .Ok(verdict) {
+            if flag(verdict, "ok") {
+                return object([("status", string("verified")), ("proof", string(proof)), ("resumed", boolean(true)),
+                               ("check", field(verdict, "check"))])
+            }
+        }
+    }
+    let run = prove(statement, options, text(task, "id"))
+    merged(payload(run, options), object([("status", string(outcome(run)))]))
+}
+
+priv fn draft_file(p: Project, reference: Project, task: std.json.Value, path: str, prior: str, opts: Options)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let pin = text(task, "path_sha256")
+    let original = require_base(path, pin)?
+    let before = receipt(p, [path.clone()])?
+    let patch = Patch { path: path.clone(), original: original.clone(), source: prior.clone(), info: object([]) }
+    let resumed = false
+    if !prior.is_empty() && prior != original {
+        checked_pair(p, reference, mut patch, before, false)?
+        resumed = patch.ok
+    }
+    if !resumed { patch = fill_project(p, reference, Target { path: path.clone() }, opts, original)? }
+    let extra = std.json.object()
+    if !resumed {
+        for key in ["tokens", "model_calls", "model", "provider", "pricing_status", "cost_usd", "budget_stop"] {
+            extra.push(key, field(patch.info, key))
+        }
+    }
+    let changed = patch.source != original
+    if !changed || (!resumed && !flag(patch.info, "whole_file_verified")) {
+        let report = verify_pair(p, reference, path, patch.source, .Some(original.clone()), true, false, !changed)?
+        report.receipt = before.clone()
+        patch.check = encode(report)
+        patch.ok = report.ok
+    }
+    if digest(read(path)?) != pin || receipt(p, [path.clone()])?.encode() != before.encode() {
+        fail problem("source or project changed during queue task")
+    }
+    if changed {
+        extra.push("candidate", preview(patch))
+        extra.push("resumed", boolean(resumed))
+    }
+    if patch.ok && !opts.overlay.is_empty() {
+        if !flag(patch.check, "replayed") { fail problem("kernel replay required for ${text(task, "module")}") }
+        if flag(task, "producer") {
+            export_module(p, opts.overlay, patch.source, "")?
+            extra.push("module_source_sha256", string(digest(patch.source)))
+        }
+    }
+    extra.push("status", string(if patch.ok { "verified" } else { "unresolved" }))
+    extra.push("check", patch.check)
+    extra.finish()
+}
+
+priv fn run_file_task(task: std.json.Value, cached: std.json.Value, opts: Options, draft: bool)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let root = absolute(".")?
+    let path = project_file(root, text(task, "path"))?
+    let spec = if has_key(task, "against") { project_file(root, text(task, "against"))? } else { "" }
+    if draft {
+        if !spec.is_empty() { fail problem("use the original file as the specification for --fill") }
+        let prior = text(field(cached, "candidate"), "source")
+        let reference = open_project(path, opts.timeout)?
+        defer discard_dir(reference.dir)
+        if !opts.overlay.is_empty() {
+            let staged = queue_project(reference, task, opts.overlay)?
+            return draft_file(staged, reference, task, path, prior, opts)?
+        }
+        return draft_file(reference, reference, task, path, prior, opts)?
+    }
+    let report = check_file(path, spec, true, opts.timeout)?
+    if digest(read(path)?) != text(task, "path_sha256") || (!spec.is_empty() && digest(read(spec)?) != text(task, "against_sha256")) {
+        fail problem("source changed during project run")
+    }
+    object([("status", string(if report.ok { "verified" } else { "unresolved" })), ("check", encode(report))])
+}
+
+priv fn run_task(task: std.json.Value, cached: std.json.Value, initial: Options, draft: bool) -> std.json.Value needs { Runtime } {
+    let opts = Options { hint: text(task, "hint"), holdout: text(task, "split") == "evaluation", ..initial.clone() }
+    try {
+        if has_key(task, "path") { run_file_task(task, cached, opts, draft)? }
+        else { run_statement(task, cached, opts) }
+    } catch {
+        Problem { message } => object([("status", string("error")), ("error", string(message))])
+    }
+}
+
+priv fn project_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let input = cli.args[0]
+    let tasks = plan_project(input, has(cli, "decompose"))?
+    let extra = object([])
+    let planning = has(cli, "plan")
+    let out = opt(cli, "out", "prover-project.json")
+    if !out.ends_with(".json") { fail problem("expected a .json checkpoint") }
+    let cached = Map.new<str, std.json.Value>()
+    if exists(out) {
+        if absolute(out)? == absolute(input)? { fail problem("checkpoint would overwrite the manifest") }
+        if !has(cli, "resume") && !planning { fail problem("checkpoint exists. Choose --out FILE or --resume") }
+        if has(cli, "resume") {
+            for old in task_list(json_document(out)?, true)? { cached.insert(text(old, "id"), previous_task(old)) }
+        }
+    } else if has(cli, "resume") { fail problem("missing checkpoint $out") }
+    let draft = has(cli, "fill")
+    if has(cli, "check-merged") && (!draft || tasks.any({ task => !has_key(task, "path") || has_key(task, "against") })) {
+        fail problem("--check-merged requires --fill and file tasks without --against")
+    }
+    if has(cli, "use-model") && (!draft || has(cli, "no-model") || enabled("PROVER_NO_MODEL")) {
+        fail problem("--use-model requires --fill without --no-model")
+    }
+    if planning {
+        annotate_checkpoint(mut tasks, cached)
+        put_line(snapshot(tasks, start, false, extra, cli)?)?
+        return 0
+    }
+    let config = cli.clone()
+    if draft && !has(cli, "use-model") { config.options.insert("no-model", "1") }
+    let opts = Options { record: false, ..options(config)? }
+    if has(cli, "use-model") && opts.route.is_none() { fail problem("--use-model requires a configured model") }
+    let stage = if has(cli, "check-merged") && tasks.len() > 1 { stage_queue(mut tasks)? } else { QueueStage {} }
+    defer { if !stage.dir.is_empty() { discard_dir(stage.dir) } }
+    annotate_checkpoint(mut tasks, cached)
+    if !stage.dir.is_empty() { opts.overlay = "${stage.dir}/lib"; mkdir(opts.overlay)? }
+    extra = schedule(cli, out, opts, cached, start, stage, mut tasks)?
+    let success = !flag(extra, "paused") && !has_key(extra, "termination") && !tasks.any({ t => text(t, "status") != "verified" })
+    if success && has(cli, "check-merged") {
+        let review = try {
+            stage_current(stage)?
+            let review = review_batch(absolute(".")?, tasks, opts.timeout, true, false, "", "", true)?
+            if flag(review, "ok") && elements(field(review, "files"))?.any({ f => !flag(field(f, "check"), "replayed") }) {
+                fail problem("kernel replay unavailable for one or more modules")
+            }
+            review
+        } catch {
+            Problem { message } => object([("ok", boolean(false)), ("error", string(message))]),
+        }
+        success = flag(review, "ok")
+        extra = merged(extra, object([("merged", review)]))
+    }
+    let state = snapshot(tasks, start, success, extra, cli)?
+    write_mode(out, "$state\n", 384)?
+    if has(cli, "export-traces") && !flag(extra, "paused") && !has_key(extra, "termination") {
+        export_steps(tasks, opt(cli, "export-traces"), opts.timeout)?
+    }
+    put_line(state)?
+    if success { 0 } else { 1 }
+}

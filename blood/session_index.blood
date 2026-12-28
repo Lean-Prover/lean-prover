@@ -1,0 +1,74 @@
+// Use the same index and lock as the Python SessionManager. The JSONL transcript
+// remains authoritative, even when an older or damaged index cannot be updated.
+namespace prover
+
+priv fn session_id(path: str) -> str {
+    (std.path.file_name(path) ?? "").strip_suffix(".jsonl") ?? ""
+}
+
+priv fn session_events(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Problem } {
+    let records: Vec<std.json.Value> = []
+    for line in read(path)?.lines() {
+        if line.trim().is_empty() { continue }
+        let event = parse(line)?
+        if !event.is_object() { fail problem("expected a JSONL session") }
+        records.push(move event)
+    }
+    records
+}
+
+priv fn session_entry(path: str, events: Vec<std.json.Value>, now: std.json.Value) -> std.json.Value {
+    let problem_id = std.json.Value.Null
+    let last = std.json.Value.Null
+    for event in events {
+        if text(event, "event") == "start" { problem_id = field(event, "problem_id") }
+        if text(event, "event") == "result" { last = event.clone() }
+    }
+    let status = if last.is_null() { "stopped" } else if flag(last, "proved") { "proved" } else { "failed" }
+    object([("id", string(session_id(path))), ("path", string(path)), ("problem_id", problem_id),
+            ("model", string(text(last, "model"))), ("status", string(status)), ("proved", field(last, "proved")),
+            ("steps", field(last, "steps")), ("created_at", now.clone()), ("updated_at", now.clone())])
+}
+
+priv fn update_index(path: str, events: Vec<std.json.Value>, title: str = "") needs { Runtime } fails { Problem } {
+    let dir = sessions_dir()
+    let index = "$dir/index.jsonl"
+    let id = session_id(path)
+    if id.is_empty() || id == "index" || !exists(path) { fail problem("unknown session") }
+    try {
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/.index.lock"), .ReadWriteCreateNoFollow, 384)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Exclusive)?
+        let now = std.json.Value.from_f64(std.sys.Clock.wall().ns.to_f64()/1000000000.0)
+        let record = session_entry(path, events, now)
+        let output = ""
+        if exists(index) {
+            for line in read(index)?.lines() {
+                let entry = parse(line) ?? .Null
+                if text(entry, "id") == id { record = merged(record, entry) }
+                else { output.push("$line\n") }
+            }
+        }
+        if !title.is_empty() {
+            record = merged(record, object([("title", string(title)), ("updated_at", now)]))
+        }
+        output.push("${record.encode()}\n")
+        write_mode(index, output, 384)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the session index"),
+        _ => ?
+    }
+}
+
+priv fn session_titles(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let titles = Map.new<str, str>()
+    let index = "$dir/index.jsonl"
+    if exists(index) {
+        for line in (read(index) ?? "").lines() {
+            let record = parse(line) ?? .Null
+            let title = clean_text(text(record, "title")) ?? ""
+            if !title.is_empty() { titles.insert(text(record, "id"), title.replace("\n", " ")) }
+        }
+    }
+    titles
+}

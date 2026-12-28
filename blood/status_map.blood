@@ -1,0 +1,124 @@
+namespace prover
+
+priv struct MapNode { name: str, file: str, line: u64, state: str, uses: Vec<u64> = [] }
+
+// Collapse intermediate definitions but preserve distinct declarations with the same name.
+priv fn map_nodes(decls: Vec<Declaration>, owners: Vec<str>, files: Map<str, str>,
+                  users: Vec<Vec<u64>>, unfinished: Set<u64>, mut nodes: Vec<MapNode>) {
+    let shown = Map.new<u64, u64>()
+    let prereqs: Vec<Vec<u64>> = []
+    for i in 0..decls.len() {
+        prereqs.push([])
+        let d = decls[i]
+        if d.kind != "theorem" && !d.gap && d.kind != "axiom" { continue }
+        let state = if d.gap { "gap" } else if d.kind == "axiom" { "assumed" }
+                    else if unfinished.contains(i) { "waits" } else { "finished" }
+        shown.insert(i, nodes.len())
+        nodes.push(MapNode { name: d.name.clone(), file: files.lookup(owners[i]) ?? "", line: d.line, state })
+    }
+    for i in 0..users.len() {
+        for j in users[i] { prereqs[j].push(i) }
+    }
+    for i in 0..decls.len() {
+        let .Some(at) = shown.lookup(i) else { continue }
+        let pending = prereqs[i].clone()
+        let seen = Set.new<u64>()
+        seen.insert(i)
+        while !pending.is_empty() {
+            let k = pending.pop() ?? i
+            if !seen.insert(k) { continue }
+            if shown.lookup(k) is .Some(near) { nodes[at].uses.push(near) }
+            else { pending.append_copy(prereqs[k]) }
+        }
+        nodes[at].uses.sort()
+    }
+}
+
+priv fn status_map(status: Status, nodes: Vec<MapNode>) -> str {
+    let parts: Vec<str> = [r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Lean Prover · Dependency map</title>
+<style>
+*{box-sizing:border-box}body{background:#f7f8f5;color:#152d35;font:16px/1.55 system-ui;margin:0}
+main{max-width:78rem;margin:3rem auto;padding:0 4%}h1,h2,p{margin:.5rem 0}h1{letter-spacing:-.035em;line-height:1.2}
+h2,th{font-size:.85rem;text-align:left;font-weight:650}small,code{font:14px/1.6 monospace;overflow-wrap:anywhere}
+small{color:#52656b}progress{width:100%;accent-color:#146751}#graph{display:grid;grid-template-columns:repeat(3,1fr);gap:1.2rem;margin:2rem 0}
+#graph section{min-width:0}button,input,select{font:inherit;background:white;color:inherit;border-radius:.4rem;border:1px solid #bbc8c9;padding:.45rem .8rem}
+button{cursor:pointer;display:block;margin:.3rem 0;text-align:left;width:100%;overflow-wrap:anywhere}
+button:hover,button:focus-visible,a:focus-visible{outline:2px solid #197e88}button small{display:block}
+[data-state]{border-left:4px solid #29846b}[data-state=gap]{border-color:#b5492e}[data-state=waits]{border-color:#b08224}
+[data-state=assumed]{border-color:#6b59a3}#focus button{background:#172f36;color:white}#focus small{color:#dce9e9}
+table{border-collapse:collapse;width:100%}td,th{padding:.55rem .8rem;border-bottom:1px solid #dbe4e1;overflow-wrap:anywhere}
+a{color:#12576b}#list{overflow:auto}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1rem 0}
+@media(max-width:44rem){#graph{grid-template-columns:1fr}main{margin:1.4rem auto}td,th{padding:.5rem}}
+</style></head><body><main><small>LEAN PROVER</small><h1>Dependency map</h1>"#]
+    parts.push("<code>${html(status.root)}</code><p>${status.finished} of ${status.theorems} theorems finished · ${status.gaps.len()} gaps · ${status.assumed.len()} assumptions</p>")
+    parts.push("<progress aria-label=\"Finished proofs\" value=\"${status.finished}\" max=\"${std.num.max(1u64, status.theorems)}\"></progress>")
+    if !status.changed.is_empty() { parts.push("<p>Changed since build · ${html(std.text.join(status.changed, ", "))}</p>") }
+    if !status.missing.is_empty() { parts.push("<p>Unbuilt · ${html(std.text.join(status.missing, ", "))}</p>") }
+    parts.push(r#"<div id="graph" aria-live="polite"><section><h2>Uses</h2><div id="before"></div></section>
+<section><h2>Selected declaration</h2><div id="focus"></div></section><section><h2>Used by</h2><div id="after"></div></section></div>
+<form role="search"><label for="query">Find</label><input type="search" id="query" placeholder="Name or file">
+<select aria-label="State" id="state"><option value="">All states</option><option>gap</option><option>waits</option><option>assumed</option><option>finished</option></select><output id="amount"></output></form>
+<div id="list"><table><thead><tr><th>Declaration</th><th>State</th><th>Source</th><th>Uses</th><th>Used by</th></tr></thead><tbody>"#)
+    let totals = [0u64 for _ in nodes]
+    for node in nodes { for at in node.uses { totals[at] += 1 } }
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let place = "${html(node.file)}:${node.line}"
+        parts.push("<tr data-state=\"${node.state}\" data-uses='${std.json.encode(node.uses)}'><td><a href=\"#n$i\">${html(node.name)}</a></td><td>${node.state}</td><td><code>$place</code></td><td>${node.uses.len()}</td><td>${totals[i]}</td></tr>")
+    }
+    parts.push(r#"</tbody></table></div></main>
+<script>
+const byId=id=>document.getElementById(id), rows=Array.from(document.querySelectorAll('tbody tr'))
+const uses=rows.map(row=>JSON.parse(row.dataset.uses)), users=rows.map(()=>[])
+uses.forEach((links,i)=>links.forEach(j=>users[j].push(i)))
+function draw(id,indices){
+  const pane=byId(id)
+  pane.replaceChildren()
+  if(!indices.length)pane.textContent='None'
+  for(const i of indices){
+    const row=rows[i], button=document.createElement('button'), detail=document.createElement('small')
+    button.textContent=row.cells[0].textContent
+    button.dataset.state=row.dataset.state
+    detail.textContent=row.dataset.state+' · '+row.cells[2].textContent
+    button.append(detail)
+    button.onclick=()=>{location.hash='n'+i}
+    pane.append(button)
+  }
+}
+function select(){
+  if(!rows.length)return
+  let i=/^#n[0-9]+$/.test(location.hash)?Number(location.hash.slice(2)):-1
+  if(!rows[i])i=Math.max(0,rows.findIndex(row=>row.dataset.state==='gap'))
+  draw('before',uses[i]);draw('focus',[i]);draw('after',users[i])
+  byId('graph').scrollIntoView({block:'nearest'})
+}
+function filter(){
+  const q=byId('query').value.toLowerCase(), state=byId('state').value
+  let visible=0
+  for(const row of rows){
+    row.hidden=!!(state&&row.dataset.state!==state)||!row.textContent.toLowerCase().includes(q)
+    if(!row.hidden)visible++
+  }
+  byId('amount').value=visible+' of '+rows.length
+}
+document.querySelector('form').onsubmit=event=>event.preventDefault()
+byId('query').oninput=filter
+byId('state').onchange=filter
+window.onhashchange=select
+filter()
+select()
+</script></body></html>
+"#)
+    std.text.join(parts, "\n")
+}
+
+test "map escapes names and source paths before embedding them in the page" {
+    let danger = "<script>bad()</script>"
+    let node = MapNode { name: danger.clone(), file: "A&B.lean", line: 7, state: "gap" }
+    let page = status_map(Status { root: danger.clone() }, [node])
+    assert !page.contains(danger)
+    assert page.contains("A&amp;B.lean:7") && page.contains("&lt;script&gt;")
+}

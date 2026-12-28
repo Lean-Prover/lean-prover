@@ -1,0 +1,122 @@
+namespace prover
+
+priv fn chat_message(role: str, value: str) -> std.json.Value {
+    object([("role", string(role)), ("content", string(value))])
+}
+
+priv fn chat_data(cli: Cli, chat: str) -> u8 needs { Runtime } fails { Problem } {
+    let source = opt(cli, "sft", "benchmark/train_sft.jsonl")
+    let launcher = opt(cli, "launcher", "benchmark/finetune_lora.sh")
+    let template = "${resources()?}/benchmark/finetune_lora.sh"
+    let script = read(template)?
+    let copy = !exists(launcher) || absolute(launcher)? != absolute(template)?
+    let outputs: Vec<str> = [chat.clone()]
+    if copy { outputs.push(launcher.clone()) }
+    let held = evaluation_keys()?
+    let rows: Vec<std.json.Value> = []
+    for row in jsonl(read(source)?)? {
+        let stmt = text(row, "instruction")
+        let reply = text(row, "output")
+        if stmt.trim().is_empty() || held.contains(training_statement(stmt).key) || (try fidelity_options(reply, 120)).is_err() { continue }
+        let messages = array([chat_message("system", text(row, "system")), chat_message("user", stmt),
+                              chat_message("assistant", reply)])
+        rows.push(object([("messages", messages), ("id", field(row, "id")), ("fidelity", field(row, "fidelity"))]))
+    }
+    if rows.is_empty() { fail problem("no usable training examples in $source") }
+    prepare_outputs([source.clone(), template.clone()], outputs)?
+    write_rows(chat, rows)?
+    if copy { write_mode(launcher, script, 493)? }
+    put_line("finetune: ${rows.len()} chat examples -> $chat\nLoRA launcher -> $launcher (requires Python and CUDA)")?
+    0
+}
+
+// Only the search budget belongs above the theorem. Preserve all other tactics,
+// including nested indentation, and never substitute a different proof on failure.
+priv fn fidelity_options(output: str, timeout: u64) -> Options fails { Problem } {
+    let fence = "\x60\x60\x60"
+    let code = output.clone()
+    if (try output.split_once(fence)) is .Ok(pair) {
+        let .Ok(block) = (try pair.after.split_once(fence)) else { fail problem("incomplete code block") }
+        let .Ok(fragment) = (try block.before.split_once("\n")) else { fail problem("missing tactic block") }
+        let lang = fragment.before.trim()
+        if lang != "" && lang != "lean" && lang != "lean4" { fail problem("expected Lean code") }
+        code = fragment.after.clone()
+    }
+    let script = dedent(code)
+    let budget = 1000u64
+    if script.starts_with("set_option prover_search.budget ") {
+        let .Ok(pair) = (try script.split_once("\n")) else { fail problem("missing tactic") }
+        if pair.before.split_whitespace().len() != 3 { fail problem("invalid budget setting") }
+        budget = natural(pair.before.split_whitespace()[2], "search budget", 10000000)?
+        script = dedent(pair.after)
+    }
+    if script.is_empty() { fail problem("missing tactic") }
+    // Keep the tactic restriction shared with model replies. The single
+    // optional budget directive has already been parsed and removed.
+    let _ = extract_tactics(script)?
+    guard_source(script, true)?
+    let opts = baseline_options("prover_finish", timeout, budget, 3)?
+    if script.starts_with("prover_search") {
+        opts.preamble.push("set_option maxHeartbeats 0\n")
+    }
+    if budget != 1000 { opts.preamble.push("set_option prover_search.budget $budget\n") }
+    opts.tactic = script
+    opts
+}
+
+priv fn certify_row(row: std.json.Value, timeout: u64) -> Run needs { Runtime } fails { Problem } {
+    let messages = elements(field(row, "messages"))?
+    if messages.len() != 3 || text(messages[1], "role") != "user" || text(messages[2], "role") != "assistant" {
+        fail problem("expected a system, user and assistant message")
+    }
+    let stmt = text(messages[1], "content")
+    let opts = fidelity_options(text(messages[2], "content"), timeout)?
+    prove(stmt, opts, text(row, "id"))
+}
+
+priv fn finetune(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let chat = opt(cli, "chat", "benchmark/train_chat.jsonl")
+    if !has(cli, "fidelity") { return chat_data(cli, chat)? }
+    if has(cli, "prepare") { fail problem("choose --prepare or --fidelity") }
+    let out = opt(cli, "chat-out", "benchmark/train_chat_fidelity.jsonl")
+    let report = opt(cli, "report", "benchmark/fidelity_report.json")
+    let timeout = numeric(cli, "timeout", 120)?
+    let rows = jsonl(read(chat)?)?
+    if rows.is_empty() { fail problem("empty training file $chat") }
+    prepare_outputs([chat.clone()], [out.clone(), report.clone()])?
+    let certified: Vec<std.json.Value> = []
+    let failed: Vec<str> = []
+    let samples: Vec<str> = []
+    let errors = 0u64
+    for row in rows {
+        let error = ""
+        match try certify_row(row, timeout) {
+            .Ok(run) => {
+                if !run.proof.is_empty() { certified.push(row.clone()); continue }
+                if !run.error.is_empty() { errors += 1; error = run.error.clone() }
+                else { error = run.goals.clone() }
+            },
+            .Err(e) => { error = e.message.clone() },
+        }
+        failed.push(text(row, "id"))
+        if samples.len() < 3 { samples.push(error[0..error.floor_char_boundary(std.num.min(error.len(), 500))].clone()) }
+    }
+    let result = object([("total", number(rows.len())), ("certified", number(certified.len())),
+                         ("failed_ids", encode(failed)), ("sample_errors", encode(samples))])
+    write_mode(report, "${result.encode()}\n", 384)?
+    if errors == rows.len() { fail problem("all proof checks failed to run. See $report") }
+    write_rows(out, certified)?
+    put_line("fidelity: ${certified.len()}/${rows.len()} certified by Lean")?
+    0
+}
+
+test "check the training tactic unchanged" {
+    let opts = fidelity_options(tactic_block("first\n  | trivial\n  | simp"), 60)?
+    assert opts.tactic == "first\n  | trivial\n  | simp"
+    let bounded = fidelity_options(tactic_block("set_option prover_search.budget 7\nprover_search 2"), 20)?
+    assert bounded.preamble.contains("prover_search.budget 7")
+    assert bounded.tactic == "prover_search 2"
+    assert (try fidelity_options(tactic_block("sorry"), 10)).is_err()
+    assert (try fidelity_options(tactic_block("set_option maxHeartbeats 0\ntrivial"), 10)).is_err()
+    assert (try fidelity_options(tactic_block("set_option prover_search.budget 7\nset_option maxHeartbeats 0\ntrivial"), 10)).is_err()
+}

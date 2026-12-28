@@ -1,0 +1,33 @@
+namespace prover
+
+priv bundle Worker = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+priv fn prove_item(item: std.json.Value, opts: Options, signals: RunSignals) -> Run needs { Runtime } {
+    let statement = text(item, "statement")
+    let id = text(item, "id")
+    if !opts.tiered { return prove(statement, opts, id, signals) }
+    let selected = try { tier_settings(opts, text(item, "difficulty"))? } catch {
+        Problem { message } => return Run { statement: statement.clone(), refutation: .Null, error: message.clone() },
+    }
+    let run = prove(statement, selected, id, signals)
+    run.route_info = route_details(selected)
+    run
+}
+
+priv fn parallel_proof(item: std.json.Value, opts: Options, snapshot: std.sys.EnvMap, signals: RunSignals) -> Run needs { Worker } {
+    provide { std.sys.Env.Fixed(snapshot.clone()) } {
+        prove_item(item, opts, signals)
+    }
+}
+
+priv fn prove_group(items: Vec<std.json.Value>, opts: Options, workers: u64, signals: RunSignals = RunSignals {})
+    -> Vec<Run> needs { Runtime, std.tasks.Tasks } {
+    if workers == 1 { return [prove_item(row, opts, signals) for row in items] }
+    let snapshot = std.sys.Env.snapshot()
+    std.tasks.for_n_bounded(items.len(), workers, { i => parallel_proof(items[i], opts, snapshot, signals) })
+}
+
+priv fn parallelism(cli: Cli) -> u64 needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if has(cli, "parallel") { return numeric(cli, "parallel", 1, 16)? }
+    std.num.min(16u64, setting("workers", 1)?)
+}

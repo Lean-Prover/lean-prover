@@ -1,0 +1,143 @@
+namespace prover
+
+priv fn local_modules(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let modules: Vec<str> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if entry.name.starts_with(".") || entry.name == "lakefile.lean" { continue }
+        if entry.kind is .File && entry.name.ends_with(".lean") {
+            let stem = entry.name.strip_suffix(".lean") ?? ""
+            if simple_query(stem) && !modules.contains(stem) { modules.push(stem.clone()) }
+        } else if entry.kind is .Dir && simple_query(entry.name) && !modules.contains(entry.name) {
+            let children = std.sys.Fs.list("$root/${entry.name}") ?? []
+            if children.any({ c => c.kind is .File && c.name.ends_with(".lean") }) { modules.push(entry.name.clone()) }
+        }
+    }
+    modules.sort()
+    modules
+}
+
+priv fn related_proof(p: Project, item: Premise) -> std.json.Value needs { Runtime } fails { Problem } {
+    if item.module.is_empty() || item.start == 0 || item.end < item.start || item.end-item.start >= 60 { return .Null }
+    let file = "${module_path(item.module)?}.lean"
+    let candidates: Vec<str> = [file.clone(), "src/$file", "lean/$file"]
+    if file.starts_with("Mathlib/") { candidates.push(".lake/packages/mathlib/$file") }
+    let local = if (try item.name.rsplit_once(".")) is .Ok(pair) { pair.after.clone() } else { item.name.clone() }
+    for name in candidates {
+        if !exists("${p.root}/$name") { continue }
+        let file_path = project_file(p.root, name)?
+        let lines = bounded_read(file_path, 2097152)?.lines()
+        if lines.len() < item.end { continue }
+        let opened: Vec<str> = []
+        for line in lines.slice(0, item.start-1) {
+            if !line.starts_with("open ") { continue }
+            for word in line[5..line.len()].clone().split_whitespace() {
+                if !simple_query(word) || opened.len() >= 64 { break }
+                if !opened.contains(word) { opened.push(word.clone()) }
+            }
+        }
+        let source = std.text.join(lines.slice(item.start-1, item.end), "\n")
+        if source.len() > 8192 || !source.contains(local) || (try guard_source(source, true)).is_err() {
+            continue
+        }
+        return array([string(item.name), array([encode(opened), string("$source\n")])])
+    }
+    .Null
+}
+
+priv fn expand_definitions(mut session: LeanSession, p: Project, source: str, mut gap: Gap)
+    -> str needs { Runtime } fails { Problem } {
+    let own = gap.site.own.at(0) ?? .Null
+    let formulas = decode<Vec<str>>(field(own, "formulas")) ?? []
+    if formulas.is_empty() || formulas.len() > 64 || !formulas.all({ name => usable_lemma(name) }) { return "" }
+    if gap.site.goals[0].contains("∈") { formulas.push("Set.mem_setOf_eq") }
+    let unfold = "simp only [${std.text.join(formulas, ", ")}] at *"
+    guard_source(unfold, true)?
+    let opened = trial_in(mut session, p, source, gap, [unfold.clone()])?
+    if opened[0].tactic != unfold { fail problem("inconsistent definition unfolding") }
+    gap.solution = winner(opened)
+    gap.site.attempts.push(opened[0].clone())
+    if gap.solution.is_empty() && opened[0].goals.len() == 1 { return unfold }
+    ""
+}
+
+priv fn search_gap(mut session: LeanSession, p: Project, source: str, mut g: Gap, above: std.json.Value, jobs: u64, total: u64)
+    needs { Runtime } fails { Problem } {
+    let prefix = expand_definitions(mut session, p, source, mut g)?
+    if !g.solution.is_empty() { return }
+    // A missing optional index still leaves the local tactic search available.
+    lemma_index(mut session, p, source) ?? ()
+    let candidates = selected_names(session.listing, g, above)
+    let names = [it.name.clone() for it in candidates.likely if usable_lemma(it.name)]
+    let first = names.slice(0, std.num.min(names.len(), 8u64))
+    let shown = show_lemmas(mut session, p, source, first) ?? .Null
+    let related: Vec<std.json.Value> = []
+    for item in candidates.related {
+        if related.len() >= 40 { break }
+        let example = related_proof(p, item) ?? .Null
+        if !example.is_null() { related.push(move example) }
+    }
+    let goal = g.site.goals[0]
+    let scripts = goal_scripts(goal, first)
+    if !prefix.is_empty() {
+        let opened = g.site.attempts[g.site.attempts.len()-1].goals[0]
+        let tactics = hammers()
+        tactics.append_move(goal_scripts(opened, first))
+        let custom = ["$prefix\n$t" for t in tactics]
+        custom.append_move(move scripts)
+        scripts = move custom
+    }
+    let general = goal.contains(" : Type") || goal.contains(" : Sort")
+    let ix = number(g.index)
+    let options = object([("scripts", array([array([ix.clone(), encode(scripts)])])),
+                          ("premises", array([array([ix.clone(), encode(names)])])),
+                          ("related", array([array([ix.clone(), array(move related)])])),
+                          ("within", array([array([number(g.site.start), number(g.site.stop)])])),
+                          ("jobs", number(jobs)), ("seconds", number(20)),
+                          ("total", number(if general { total/4 } else { total })),
+                          ("search", number(if general { total*3/2 } else { total/3 }))])
+    let result = session_scan(mut session, p, Target { path: "proof" }, source, options)?
+    require_clean(result.messages)?
+    if result.sorries.len() <= g.index || result.sorries[g.index].start != g.site.start || result.sorries[g.index].stop != g.site.stop {
+        fail problem("Lean returned a different gap during search")
+    }
+    let attempts = result.sorries[g.index].attempts
+    g.solution = winner(attempts)
+    g.site.attempts.append_cloned(attempts)
+    if g.solution.is_empty() {
+        for name in first {
+            if g.lemmas.len() >= 6 { break }
+            if field(shown, name).as_str() is .Some(statement) { g.lemmas.push(excerpt(statement, 300)) }
+        }
+    }
+}
+
+// Lean tries inexpensive tactics at every chosen gap first. Only goals that
+// actually ran those tactics proceed to search, and then bounded splitting.
+priv fn deepen(mut session: LeanSession, p: Project, source: str, mut g: Gap, above: std.json.Value,
+               jobs: u64, total: u64, levels: u64, until: u64)
+    needs { Runtime } fails { Problem } {
+    if gap_status(g) != "open" || keys(g.site.times).is_empty() || g.site.goals.len() != 1 { return }
+    search_gap(mut session, p, source, mut g, above, jobs, total)?
+    if !g.solution.is_empty() || levels == 0 { return }
+    let goal = g.site.goals[0]
+    if goal.contains(" : Type") || goal.contains(" : Sort") { return }
+    let deadline = if until == 0 { std.sys.Clock.now()+180000000000 } else { until }
+    for sketch in outlines(goal) {
+        if std.sys.Clock.now() >= deadline { break }
+        let (plan, attempt) = check_sketch(mut session, p, source, g, sketch, jobs, levels-1, deadline)?
+        g.solution = winner([attempt.clone()])
+        g.site.attempts.push(attempt.clone())
+        if !g.solution.is_empty() { return }
+        if !plan.script.is_empty() && !closed_sketch(plan) && (g.sketch.is_empty() || holes(plan.script).len() < holes(g.sketch).len()) {
+            g.sketch = plan.script.clone()
+            remember_best(mut g, attempt, plan.goals.len())
+        }
+    }
+}
+
+priv fn automatic_gaps(mut session: LeanSession, p: Project, chosen: Target, source: str, result: Scan, jobs: u64)
+    -> Vec<Gap> needs { Runtime } fails { Problem } {
+    let gaps = select_gaps(chosen, source, result)
+    for g in mut gaps { deepen(mut session, p, source, mut g, result.theorems, jobs, 90, 2, 0)? }
+    gaps
+}

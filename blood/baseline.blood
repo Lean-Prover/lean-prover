@@ -1,0 +1,183 @@
+namespace prover
+
+priv fn baseline_options(tactic: str, timeout: u64, budget: u64, depth: u64)
+    -> Options fails { Problem } {
+    if tactic == "automation" { return Options { timeout } }
+    if tactic != "prover_finish" && tactic != "prover_search" { fail problem("unknown baseline tactic $tactic") }
+    let preamble = header().replace("import Mathlib\n", "import Mathlib\nimport ProverSupport\n")
+    let script = tactic.clone()
+    if tactic == "prover_search" {
+        preamble.push("set_option maxHeartbeats 0\n\n")
+        if budget != 1000 { preamble.push("set_option prover_search.budget $budget\n") }
+        script.push(" $depth")
+    }
+    Options { timeout, preamble, tactic: script }
+}
+
+priv fn baseline_items(data: std.json.Value) -> Vec<std.json.Value> fails { Problem } {
+    let items = if data.is_object() { field(data, "problems") } else { data.clone() }
+    let rows: Vec<std.json.Value> = []
+    let ids = Set.new<str>()
+    for item in elements(items)? {
+        let id = field(item, "id").as_str() ?? "p${rows.len()+1}"
+        let difficulty = field(item, "difficulty").as_str() ?? (field(item, "tier").as_str() ?? "unknown")
+        let statement = text(item, "statement")
+        if id.is_empty() || statement.trim().is_empty() || !ids.insert(id.clone()) {
+            fail problem("missing statement or duplicate problem id $id")
+        }
+        rows.push(object([("id", string(id)), ("difficulty", string(difficulty)), ("statement", string(statement))]))
+    }
+    rows
+}
+
+priv fn baseline_row(item: std.json.Value, run: Run) -> std.json.Value {
+    let summary = if !run.error.is_empty() { run.error.clone() }
+                  else if !run.proof.is_empty() { "" }
+                  else if run.refutation.is_object() { "false: ${text(run.refutation, "lean")}" }
+                  else { run.goals.clone() }
+    let info = object([("proved", boolean(!run.proof.is_empty())), ("seconds", std.json.Value.from_f64(run.seconds)),
+                       ("outcome", string(outcome(run))), ("output", string(summary))])
+    if !run.proof.is_empty() {
+        let sig = signature(run.statement) ?? ""
+        let script = if (try run.proof.split_once(sig)) is .Ok(pair) { pair.after.trim() } else { "" }
+        info = merged(info, object([("proof", string(run.proof)), ("tactic", string(script)), ("verification", string("lean"))]))
+    }
+    merged(item, info)
+}
+
+priv fn baseline_report(problems: Vec<std.json.Value>, entries: Map<str, std.json.Value>, tactic: str,
+                        seconds: f64, budget: u64, depth: u64) -> std.json.Value {
+    let solved: Vec<std.json.Value> = []
+    let unsolved: Vec<std.json.Value> = []
+    let counts = Map.new<str, u64>()
+    let success = Map.new<str, u64>()
+    let tiers: Vec<str> = []
+    for problem in problems {
+        let key = text(problem, "difficulty")
+        if !counts.contains(key) { tiers.push(key.clone()) }
+        let total = counts.lookup(key) ?? 0
+        counts.insert(key.clone(), total+1)
+        let .Some(item) = entries.lookup(text(problem, "id")) else { continue }
+        if flag(item, "proved") {
+            let n = success.lookup(key) ?? 0
+            success.insert(key.clone(), n+1)
+            solved.push(item.clone())
+        } else { unsolved.push(item.clone()) }
+    }
+    let stats = std.json.object()
+    for tier in tiers {
+        stats.push(tier, object([("solved", number(success.lookup(tier) ?? 0)), ("total", number(counts.lookup(tier) ?? 0))]))
+    }
+    let search = tactic == "prover_search"
+    object([("tactic", string(tactic)), ("total", number(entries.len())), ("solved", number(solved.len())),
+            ("seconds", std.json.Value.from_f64(seconds)), ("search_budget", if search { number(budget) } else { .Null }),
+            ("search_depth", if search { number(depth) } else { .Null }), ("tiers", stats.finish()),
+            ("solved_ids", array(move solved)), ("unsolved_ids", array(move unsolved))])
+}
+
+priv fn print_baseline(report: std.json.Value) needs { std.sys.Stdio } fails { Problem } {
+    if !field(report, "tiers").is_object() || text(report, "tactic").is_empty() { fail problem("invalid baseline report") }
+    put_line("${text(report, "tactic")}  solved ${count(report, "solved")}/${count(report, "total")}")?
+    let tiers = field(report, "tiers")
+    for tier in keys(tiers) {
+        let summary = field(tiers, tier)
+        put_line("  $tier  ${count(summary, "solved")}/${count(summary, "total")}")?
+    }
+    for key in ["solved_ids", "unsolved_ids"] {
+        let items = elements(field(report, key))?
+        put_line("$key  ${std.text.join([text(item, "id") for item in items], " ")}")?
+    }
+}
+
+priv fn prior_baseline(data: std.json.Value, items: Vec<std.json.Value>, tactic: str, budget: u64, depth: u64)
+    -> Map<str, std.json.Value> needs { Runtime } fails { Problem } {
+    if text(data, "tactic") != tactic || (tactic == "prover_search" &&
+       (count(data, "search_budget") != budget || count(data, "search_depth") != depth)) {
+        fail problem("baseline settings differ. Choose a different output file")
+    }
+    let statements = Map.new<str, str>()
+    for p in items { statements.insert(text(p, "id"), text(p, "statement")) }
+    let entries = Map.new<str, std.json.Value>()
+    for key in ["solved_ids", "unsolved_ids"] {
+        for item in elements(field(data, key))? {
+            let id = text(item, "id")
+            let .Some(statement) = statements.lookup(id) else { fail problem("other problems in baseline report: $id") }
+            if entries.contains(id) || flag(item, "proved") != (key == "solved_ids") {
+                fail problem("inconsistent baseline report for $id")
+            }
+            if text(item, "statement") != statement { continue }
+            if flag(item, "proved") {
+                let args = object([("statement", string(statement)), ("lean_code", field(item, "proof"))])
+                if !flag(validate_proof(args)?, "ok") { continue }
+            }
+            entries.insert(id.clone(), item.clone())
+        }
+    }
+    entries
+}
+
+priv fn baseline_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    if has(cli, "report-only") { print_baseline(json_document(opt(cli, "report-only"))?)?; return 0 }
+    let path = opt(cli, "problems", benchmark_path()?)
+    let problems = baseline_items(json_document(path)?)?
+    if problems.is_empty() { fail problem("no problems found") }
+    let tactic = opt(cli, "tactic", "automation")
+    let timeout = numeric(cli, "timeout", 120)?
+    let budget = numeric(cli, "search-budget", 1000, 10000000)?
+    let depth = numeric(cli, "search-depth", 3, 100)?
+    let start = numeric(cli, "start", 1, problems.len())?
+    let workers = numeric(cli, "parallel", 1, 16)?
+    let limit = numeric(cli, "limit", problems.len(), 1000000)?
+    let opts = baseline_options(tactic, timeout, budget, depth)?
+    let prefix = if tactic == "automation" { "automation" } else { "lean" }
+    let out = opt(cli, "out", "benchmark/${prefix}_baseline.json")
+    let results = opt(cli, "results")
+    if out == results || (exists(out) && absolute(out)? == absolute(path)?) ||
+       (exists(results) && absolute(results)? == absolute(path)?) { fail problem("use distinct input and output files") }
+    mkdir(parent(out))?
+    may_write(out)?
+    let old = if exists(out) { json_document(out)? } else { std.json.Value.Null }
+    let entries = if old.is_null() { Map.new<str, std.json.Value>() } else { prior_baseline(old, problems, tactic, budget, depth)? }
+    let remaining: Vec<std.json.Value> = []
+    for i in start-1..problems.len() {
+        if has(cli, "resume") && entries.contains(text(problems[i], "id")) { continue }
+        remaining.push(problems[i].clone())
+        if remaining.len() == limit { break }
+    }
+    let before = field(old, "seconds").as_f64() ?? 0.0
+    let began = std.sys.Clock.now()
+    let at = 0u64
+    let report = std.json.Value.Null
+    loop {
+        if at < remaining.len() {
+            let stop = std.num.min(at+workers, remaining.len())
+            let runs = prove_group(remaining.slice(at, stop), opts, workers)
+            for run in runs {
+                let item = remaining[at]
+                entries.insert(text(item, "id"), baseline_row(item, run))
+                at += 1
+            }
+        }
+        report = baseline_report(problems, entries, tactic, before+elapsed(began), budget, depth)
+        write_mode(out, "${report.encode()}\n", 384)?
+        if at == remaining.len() { break }
+    }
+    print_baseline(report)?
+    if !results.is_empty() {
+        let rows: Vec<std.json.Value> = []
+        for item in problems {
+            if entries.lookup(text(item, "id")) is .Some(entry) {
+                rows.push(merged(entry, object([("steps", number(0)), ("tokens", number(0))])))
+            }
+        }
+        let meta = object([("schema_version", number(1)), ("solver", string(tactic)), ("model", string("Lean")),
+                           ("max_steps", number(0)), ("complete", boolean(entries.len() == problems.len())),
+                           ("results", array(move rows))])
+        public_results(results, meta)?
+    }
+    if entries.len() == 0 { return 1 }
+    for item in problems {
+        if entries.lookup(text(item, "id")) is .Some(entry) && text(entry, "outcome") != "error" { return 0 }
+    }
+    2
+}

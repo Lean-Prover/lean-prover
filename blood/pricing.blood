@@ -1,0 +1,236 @@
+namespace prover
+
+@derive(Copy)
+priv struct Price { incoming: f64, outgoing: f64, cached: Option<f64> = .None }
+
+// Keep the repository estimates in agent/llm.py. Only recognize exact IDs
+// and date suffixes on GPT and Claude snapshots.
+priv fn snapshot_name(model: str) -> str {
+    if model.starts_with("gpt-") || model.starts_with("claude-") {
+        for format in ["0000-00-00", "00000000", "0000-0000", "000000-00"] {
+            if model.len() <= format.len() { continue }
+            let at = model.len() - format.len()
+            if model.byte(at-1) != 45 { continue }
+            let match_date = true
+            for i in 0..format.len() {
+                let b = model.byte(at+i)
+                if format.byte(i) == 45 { if b != 45 { match_date = false } }
+                else if !std.text.is_ascii_digit(b) { match_date = false }
+            }
+            if match_date { return model[0..at-1].clone() }
+        }
+    }
+    model.clone()
+}
+
+priv fn price_table(model: str) -> Option<Price> {
+    let price = match snapshot_name(model) {
+        "claude-fable-5-2" => Price { incoming: 8.0, outgoing: 40.0, cached: .Some(0.2) },
+        "claude-fable-5-1" => Price { incoming: 10.0, outgoing: 50.0, cached: .Some(0.25) },
+        "claude-fable-5" => Price { incoming: 10.0, outgoing: 50.0 },
+        "claude-opus-5-6" | "claude-opus-5-5" => Price { incoming: 4.0, outgoing: 20.0, cached: .Some(0.2) },
+        "claude-opus-5" | "claude-opus-4" => Price { incoming: 5.0, outgoing: 25.0 },
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => Price { incoming: 2.0, outgoing: 10.0, cached: .Some(0.1) },
+        "claude-sonnet-5" => Price { incoming: 2.0, outgoing: 10.0 },
+        "claude-sonnet-4" => Price { incoming: 3.0, outgoing: 15.0 },
+        "claude-haiku-5-5" => Price { incoming: 0.1, outgoing: 0.5 },
+        "claude-haiku-4-5" => Price { incoming: 1.0, outgoing: 5.0 },
+        "gpt-4o" => Price { incoming: 5.0, outgoing: 15.0 },
+        "gpt-4o-mini" => Price { incoming: 0.15, outgoing: 0.6 },
+        "gpt-4-turbo" => Price { incoming: 10.0, outgoing: 30.0 },
+        "gpt-3.5-turbo" => Price { incoming: 0.5, outgoing: 1.5 },
+        "qwen/qwen3-8b" | "qwen/qwen3-8b-max-free" | "qwen/qwen3-235b" | "qwen/qwen3-max-free" |
+        "Qwen/Qwen3-8B" | "Qwen/Qwen3-27B" | "Qwen/Qwen3-235B" | "Qwen/Qwen3.8-27B" => Price { incoming: 0.0, outgoing: 0.0 },
+        _ => return .None,
+    }
+    .Some(price)
+}
+
+priv fn model_price(name: str, model: str, base: str) -> Option<Price> needs { std.sys.Fs, std.sys.Env } {
+    if model.is_empty() { return .None }
+    let data = config_object("${configuration()}/models.json") ?? .Null
+    for profile in (elements(field(data, "profiles")) ?? []) {
+        if text(profile, "name") != model { continue }
+        let provider = text(profile, "provider")
+        if !provider.is_empty() && provider != name { continue }
+        let url = text(profile, "base_url")
+        if !url.is_empty() && url != base && "$url/v1" != base { continue }
+        let .Some(incoming) = field(profile, "cost_in").as_f64() else { return price_table(model) }
+        let .Some(outgoing) = field(profile, "cost_out").as_f64() else { return price_table(model) }
+        if !(incoming >= 0.0 && incoming <= 1000000000.0 && outgoing >= 0.0 && outgoing <= 1000000000.0) {
+            return .None
+        }
+        return .Some(Price { incoming, outgoing })
+    }
+    price_table(model)
+}
+
+priv fn dollar_limit(cli: Cli) -> Option<f64> fails { Problem } {
+    if !has(cli, "cost-budget-usd") { return .None }
+    let amount = std.num.parse_f64(opt(cli, "cost-budget-usd")) ?? -1.0
+    if !amount.is_finite() || amount < 0.0 || amount > 1000000000.0 { fail problem("invalid --cost-budget-usd") }
+    .Some(amount)
+}
+
+priv fn price_state(budget: Budget) -> str {
+    if budget.calls == 0 { "not_used" } else if !budget.usage_known { "unknown_usage" }
+    else if !budget.price_known { "unknown_price" } else { "estimated" }
+}
+
+priv fn price_total(budget: Budget) -> std.json.Value {
+    if budget.price_known && budget.usage_known { std.json.Value.from_f64(budget.cost) } else { .Null }
+}
+
+priv fn charge(r: Route, before: Budget, mut budget: Budget) {
+    let input = budget.input-before.input
+    let output = budget.output-before.output
+    if input + output == 0 { budget.usage_known = false }
+    if r.price is .Some(rate) {
+        let cached = budget.cached - before.cached
+        let stored = budget.stored - before.stored
+        let read_price = rate.cached ?? rate.incoming/10.0
+        let paid = (input-cached).to_f64() + stored.to_f64()/4.0
+        budget.cost += (paid*rate.incoming + cached.to_f64()*read_price + output.to_f64()*rate.outgoing)/1000000.0
+    } else { budget.price_known = false }
+}
+
+@derive(Copy)
+priv enum Stop { None, Calls, Tokens, Price, Cost, Usage, Time }
+
+priv fn stop_reason(stop: Stop) -> str {
+    match stop {
+        .None => "", .Time => "time_budget", .Usage => "usage_unknown", .Calls => "max_model_calls",
+        .Tokens => "token_budget", .Price => "unknown_price", .Cost => "cost_budget",
+    }
+}
+
+@derive(Copy)
+priv struct Allowance { stop: Stop = .None, ceiling: Option<u64> = .None }
+
+// Requests are metered between calls. Reserving input uses one token per
+// prompt byte plus a margin for protocol framing. Providers report actual usage.
+priv fn allowance(opts: Options, r: Route, budget: Budget, prompt: str, instructions: str = "")
+    -> Allowance needs { std.sys.Clock } {
+    if opts.deadline > 0 && std.sys.Clock.now() >= opts.deadline { return Allowance { stop: .Time } }
+    if opts.max_calls is .Some(n) && budget.calls >= n { return Allowance { stop: .Calls } }
+    if (opts.cost_limit.is_some() || opts.token_limit.is_some()) && !budget.usage_known { return Allowance { stop: .Usage } }
+    let reserved = 0u64
+    if opts.reserve_input {
+        let header = if instructions.is_empty() { proof_instructions() } else { instructions.clone() }
+        reserved = prompt.len() + header.len() + 32
+    }
+    let ceiling: Option<u64> = .None
+    if opts.token_limit is .Some(n) {
+        let used = budget.input + budget.output + reserved
+        if used >= n { return Allowance { stop: .Tokens } }
+        ceiling = .Some(n-used)
+    }
+    if opts.cost_limit is .Some(limit) {
+        if budget.cost >= limit*(1.0-1.0e-12) { return Allowance { stop: .Cost } }
+        let .Some(rate) = r.price else { return Allowance { stop: .Price } }
+        let balance = (limit-budget.cost)*1000000.0 - reserved.to_f64()*1.25*rate.incoming
+        if balance < rate.outgoing || balance <= 0.0 { return Allowance { stop: .Cost } }
+        if rate.outgoing > 0.0 {
+            let amount = (balance / rate.outgoing).floor()
+            if amount <= 1000000000.0 {
+                ceiling = .Some(std.num.min(ceiling ?? 1000000000, amount.to_u64()))
+            }
+        }
+    }
+    Allowance { ceiling }
+}
+
+test "model allowance reserves input, prices an exact response and stops on missing usage" {
+    provide { std.sys.Host } {
+        let opts = Options { cost_limit: .Some(0.00001), token_limit: .Some(50) }
+        let r = Route { name: "openai", model: "a", base: "", prefix: "", local: false }
+        let usage = Budget {}
+        assert allowance(opts, r, usage, "").stop is .Price
+        r.price = .Some(Price { incoming: 1.0, outgoing: 2.0 })
+        assert allowance(opts, r, usage, "").ceiling == .Some(5)
+        opts.reserve_input = true
+        assert allowance(opts, r, usage, "hello").stop is .Tokens
+        opts.reserve_input = false
+        usage.calls = 1
+        usage.input = 6
+        usage.output = 2
+        charge(r, Budget {}, mut usage)
+        assert allowance(opts, r, usage, "").stop is .Cost
+        usage.usage_known = false
+        assert allowance(opts, r, usage, "").stop is .Usage
+    }
+}
+
+// Aggregate historical prices as recorded. A missing price must not turn
+// into a zero estimate when a report contains both free and paid requests.
+priv struct UsageTotals {
+    calls: u64 = 0, input: u64 = 0, output: u64 = 0, tokens: u64 = 0,
+    price: f64 = 0.0, status: str = "not_used",
+}
+
+priv fn add_usage(mut totals: UsageTotals, row: std.json.Value) {
+    let input = count(row, "prompt_tokens")
+    let output = count(row, "completion_tokens")
+    let tokens = field(row, "tokens").as_u64() ?? input.saturating_add(output)
+    totals.input = totals.input.saturating_add(input)
+    totals.output = totals.output.saturating_add(output)
+    totals.tokens = totals.tokens.saturating_add(tokens)
+    let cost = field(row, "cost_usd").as_f64()
+    let inferred: u64 = if tokens != 0 || (cost ?? 0.0) != 0.0 || text(row, "event") == "llm_response" ||
+                           (has_key(row, "cost_usd") && cost.is_none()) { 1 } else { 0 }
+    let calls = field(row, "model_calls").as_u64() ?? inferred
+    let status = text(row, "pricing_status")
+    if status == "not_used" || (calls == 0 && status.is_empty()) { return }
+    totals.calls = totals.calls.saturating_add(calls)
+    if status.is_empty() {
+        status = if cost.is_none() { "unknown_usage" } else if cost == .Some(0.0) { "unknown_price" } else { "estimated" }
+    }
+    if status == "estimated" {
+        let sum = totals.price + (cost ?? 0.0)
+        if (cost ?? -1.0) < 0.0 || !sum.is_finite() { status = "unknown_price" }
+        else { totals.price = sum }
+    } else if status != "unknown_usage" && status != "unknown_price" { status = "partial" }
+    if totals.status == "not_used" { totals.status = move status }
+    else if totals.status != status { totals.status = "partial" }
+}
+
+priv fn aggregate_price(totals: UsageTotals) -> std.json.Value {
+    if totals.status == "estimated" || totals.status == "not_used" { std.json.Value.from_f64(totals.price) }
+    else { .Null }
+}
+
+priv fn cost_text(amount: std.json.Value) -> str {
+    let .Some(value) = amount.as_f64() else { return "unknown" }
+    let digits: u64 = if value > 0.0 && value < 0.000001 { 9 } else { 6 }
+    "USD ${std.text.fmt_f64_fixed(value, digits)}"
+}
+
+test "aggregate only complete prices, including zero-cost and legacy session records" {
+    let totals = UsageTotals {}
+    add_usage(mut totals, parse(r#"{"pricing_status":"not_used","model_calls":0,"cost_usd":0}"#)?)
+    assert totals.status == "not_used" && aggregate_price(totals).as_f64() == .Some(0.0)
+    let paid = parse(r#"{"event":"llm_response","prompt_tokens":3,"completion_tokens":2,"cost_usd":0.00001}"#)?
+    add_usage(mut totals, paid)
+    add_usage(mut totals, paid)
+    assert totals.calls == 2 && totals.tokens == 10 && totals.status == "estimated"
+    assert cost_text(aggregate_price(totals)) == "USD 0.000020"
+    add_usage(mut totals, parse(r#"{"tokens":7,"cost_usd":0}"#)?)
+    assert totals.calls == 3 && totals.tokens == 17 && totals.status == "partial"
+    assert cost_text(aggregate_price(totals)) == "unknown"
+}
+
+test "estimates include cache reads and writes with dated models and no alias guesses" {
+    let price = price_table("claude-opus-5-6-20260101")
+    assert price.is_some() && price_table("gateway/claude-opus-5-6").is_none()
+    assert price_table("gpt-4o-mini-2024-10-31").is_some() && price_table("gpt-4o-bad").is_none()
+    let r = Route { name: "anthropic", prefix: "", model: "", base: "", local: false, price }
+    let measured = Budget {}
+    let counts = parse(r#"{"input_tokens":100,"output_tokens":30,"cache_creation_input_tokens":4,"cache_read_input_tokens":10}"#)?
+    add_tokens("anthropic", counts, mut measured)?
+    charge(r, Budget {}, mut measured)
+    assert measured.input == 114 && measured.output == 30 && measured.cost == 0.001022
+    let other = Budget {}
+    add_tokens("openai", parse(r#"{"prompt_tokens":20,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":12}}"#)?, mut other)?
+    assert other.input == 20 && other.cached == 12
+    assert (try add_tokens("responses", parse(r#"{"input_tokens":2,"cached_input_tokens":5}"#)?, mut other)).is_err()
+}

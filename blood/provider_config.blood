@@ -1,0 +1,193 @@
+// Provider files are user configuration. Project defaults may never supply a
+// destination or an API key. Only public_route is used in reports.
+namespace prover
+
+priv fn presets() -> Vec<str> {
+    ["openai", "anthropic", "ollama", "lmstudio", "vllm", "llama.cpp", "responses",
+     "qwen-local", "openrouter", "particle", "openai-codex", "claude-cli", "github-copilot"]
+}
+
+priv fn wire_name(r: Route) -> str {
+    if r.wire.is_empty() { r.name.clone() } else { r.wire.clone() }
+}
+
+priv fn provider_entries() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let override = env("PROVER_PROVIDERS_PATH")
+    let file = if override.is_empty() { "${configuration()}/providers.json" } else { override.clone() }
+    let legacy = !exists(file) && override.is_empty()
+    let data = config_object(if legacy { "${configuration()}/models.json" } else { file.clone() })?
+    let profiles = !has_key(data, "providers")
+    let rows = data.get(if profiles { "profiles" } else { "providers" }) ?? array([])
+    let entries: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    for entry in elements(rows)? {
+        let name = text(entry, "name")
+        if name.is_empty() || (profiles && (!text(entry, "provider").is_empty() || presets().contains(name))) { continue }
+        if !safe_header_value(name) || !seen.insert(name.clone()) { fail problem("invalid or repeated provider name") }
+        entries.push(entry.clone())
+    }
+    entries
+}
+
+priv fn selected_model(cli: Cli) -> (str, str, std.json.Value) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let store = config_object("${configuration()}/models.json")?
+    let model = if has(cli, "models") { model_list(opt(cli, "models"))?[0].clone() }
+                else { opt(cli, "model", std.sys.Env.var_non_empty("PROVER_MODEL") ?? text(store, "active")) }
+    let name = opt(cli, "provider", env("PROVER_PROVIDER"))
+    if name.is_empty() { name = text(config_object("${configuration()}/settings.json") ?? .Null, "provider") }
+    if !model.is_empty() && name.is_empty() {
+        for profile in elements(store.get("profiles") ?? array([]))? {
+            if text(profile, "name") != model { continue }
+            name = text(profile, "provider")
+            if name.is_empty() && (!text(profile, "base_url").is_empty() || !text(profile, "api_key").is_empty()) {
+                return (model.clone(), model.clone(), profile.clone())
+            }
+            break
+        }
+    }
+    if name.is_empty() && !model.is_empty() {
+        let entries = provider_entries()?
+        if entries.any({ row => text(row, "name") == model }) || (presets().contains(model) && !client_provider(model)) {
+            name = model.clone()
+        } else {
+            let family = if model.lower().starts_with("claude") { "anthropic" }
+                         else if model.lower().starts_with("glm") { "particle" }
+                         else if model.lower().starts_with("gpt") { "openai" } else { "" }
+            if !family.is_empty() {
+                for row in entries {
+                    if text(row, "name") == family || text(row, "kind") == family {
+                        name = text(row, "name")
+                        break
+                    }
+                }
+                if name.is_empty() && env("OPENAI_BASE_URL").is_empty() { name = family.clone() }
+            }
+        }
+    }
+    if name.is_empty() { name = "openai" }
+    (model, name, .Null)
+}
+
+priv fn route(cli: Cli) -> Option<Route> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if has(cli, "no-model") || enabled("PROVER_NO_MODEL") { return .None }
+    let (model, name, profile) = selected_model(cli)?
+    if model.is_empty() {
+        if has(cli, "provider") { fail problem("specify --model ID with --provider") }
+        return .None
+    }
+    let offline = has(cli, "offline") || enabled("PROVER_OFFLINE")
+    .Some(provider_route(name, model, offline, profile)?)
+}
+
+priv fn origin_of(url: str) -> str {
+    if (try url.split_once("://")) is .Ok(pair) {
+        return "${pair.before}://${pair.after.split("/").get(0) ?? ""}"
+    }
+    ""
+}
+
+priv fn normalized_base(url: str, wire: str, offline: bool) -> str fails { Problem } {
+    let base = url.clone()
+    while base.ends_with("/") { base = base[0..base.len()-1].clone() }
+    for suffix in ["/chat/completions", "/responses"] {
+        if base.ends_with(suffix) { base = base[0..base.len()-suffix.len()].clone(); break }
+    }
+    let local = local_url(base)
+    if !local && offline { fail problem("offline mode only permits a loopback model endpoint") }
+    for i in 0..base.len() { if base.byte(i) <= 32 || base.byte(i) == 127 { fail problem("invalid provider URL") } }
+    if (!local && !base.starts_with("https://")) || base.contains("@") || base.contains("\\") ||
+       base.contains("?") || base.contains("#") || base.contains("\"") || origin_of(base).ends_with("://") {
+        fail problem("expected a secure provider URL or a loopback endpoint")
+    }
+    if !base.ends_with("/v1") && (base == origin_of(base) || wire == "anthropic") { base.push("/v1") }
+    base
+}
+
+priv fn provider_route(name: str, model: str, offline: bool, profile: std.json.Value = .Null)
+    -> Route needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let custom = profile.clone()
+    if !custom.is_object() {
+        for entry in provider_entries()? {
+            if text(entry, "name") == name { custom = entry.clone(); break }
+        }
+    }
+    let prefix = ""
+    let wire = name.clone()
+    let url = ""
+    if custom.is_object() {
+        wire = match text(custom, "kind") {
+            "" | "openai_compatible" => "openai",
+            "openai_responses" => "responses", "anthropic" => "anthropic",
+            "openai_codex" => "openai-codex",
+            _ => fail problem("unsupported provider kind for $name"),
+        }
+        url = text(custom, "base_url")
+        if url.is_empty() {
+            url = if wire == "anthropic" { "https://api.anthropic.com/v1" }
+                  else { std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? "https://api.openai.com/v1" }
+        }
+    } else if !client_provider(name) {
+        let (key, fallback) = match name {
+            "openai" | "responses" => ("OPENAI", "https://api.openai.com/v1"),
+            "anthropic" => ("ANTHROPIC", "https://api.anthropic.com/v1"),
+            "ollama" => ("OLLAMA", "http://127.0.0.1:11434/v1"),
+            "lmstudio" => ("LMSTUDIO", "http://127.0.0.1:1234/v1"),
+            "llama.cpp" => ("LLAMA", "http://127.0.0.1:8080/v1"),
+            "vllm" => ("VLLM", "http://127.0.0.1:8000/v1"),
+            "qwen-local" => ("OPENAI", "http://127.0.0.1:8000/v1"),
+            "openrouter" => ("OPENROUTER", "https://openrouter.ai/api/v1"),
+            "particle" => ("PARTICLE", "https://api.particle.ai/v1"),
+            _ => fail problem("unsupported provider $name"),
+        }
+        prefix = key.clone()
+        url = if name == "llama.cpp" { llama_endpoint()? }
+              else { std.sys.Env.var_non_empty("${prefix}_BASE_URL") ?? fallback.clone() }
+        if name == "qwen-local" && env("OPENAI_BASE_URL").is_empty() { prefix = "" }
+    }
+    if client_provider(wire) {
+        if offline { fail problem("offline mode prevents provider client requests") }
+        let program = client_program(wire)?
+        let price = model_price(name, model, "")
+        return Route { name: name.clone(), model: model.clone(), base: "cli://$program", prefix, local: false, wire, price }
+    }
+    let base = normalized_base(url, wire, offline)?
+    let local = local_url(base)
+    let price = model_price(name, model, base)
+    Route { name: name.clone(), model: model.clone(), prefix, base, local, price, wire, custom }
+}
+
+priv fn safe_header_value(value: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn extra_headers(custom: std.json.Value) -> str fails { Problem } {
+    let headers = custom.get("headers") ?? object([])
+    if !headers.is_object() || headers.len() > 64 { fail problem("expected a provider headers object") }
+    let reserved: Vec<str> = ["authorization", "x-api-key", "proxy-authorization", "host", "content-length",
+                              "content-type", "transfer-encoding", "connection", "expect", "anthropic-version"]
+    let config = ""
+    for key in keys(headers) {
+        if key.is_empty() || reserved.contains(key.lower()) { fail problem("reserved provider header") }
+        for i in 0..key.len() {
+            let b = key.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 {
+                fail problem("invalid provider header name")
+            }
+        }
+        let value = text(headers, key)
+        if !field(headers, key).is_str() || !safe_header_value(value) { fail problem("invalid provider header value") }
+        config.push("header = ${std.json.encode("$key: $value")}\n")
+    }
+    config
+}
+
+test "configured model endpoints and headers are normalized without exposing private paths" {
+    assert normalized_base("http://localhost:8000/chat/completions/", "openai", true)? == "http://localhost:8000/v1"
+    assert normalized_base("https://api.example.com/tenant/v2/responses", "responses", false)? == "https://api.example.com/tenant/v2"
+    assert normalized_base("https://api.anthropic.com", "anthropic", false)? == "https://api.anthropic.com/v1"
+    assert (try normalized_base("https://other.example.org/v1", "openai", true)).is_err()
+    assert (try normalized_base("https://user@other.example.org", "openai", false)).is_err()
+    assert (try extra_headers(parse(r#"{"headers":{"Host":"example.org"}}"#)?)).is_err()
+    assert (try extra_headers(parse(r#"{"headers":{"X-Test":"a\nb"}}"#)?)).is_err()
+}

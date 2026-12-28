@@ -1,0 +1,110 @@
+namespace prover
+
+@derive(std.Json)
+priv struct TacticStep { start: u64, stop: u64, goals: Vec<str>, premises: Vec<std.json.Value> }
+@derive(std.Json)
+priv struct Trace { decl: str, start: u64, stop: u64, steps: Vec<TacticStep>, left: Vec<str> }
+@derive(std.Json)
+priv struct Row { line: u64, code: str, goals: Vec<str>, errors: Vec<str> = [], premises: Vec<std.json.Value> = [] }
+@derive(std.Json)
+priv struct Proof { name: str, line: u64, rows: Vec<Row>, sorry: bool, finished: bool }
+
+priv fn proof_rows(source: str, trace: Trace, messages: Vec<Message>) -> Proof fails { Problem } {
+    validate_range(source, trace.start, trace.stop)?
+    let first = 1 + source[0..trace.start].count("\n")
+    let last = 1 + source[0..trace.stop].count("\n")
+    let cuts: Vec<u64> = [first]
+    let goals: Vec<Vec<str>> = []
+    let step_lines: Vec<u64> = []
+    for step in trace.steps {
+        validate_range(source, step.start, step.stop)?
+        let here = 1 + source[0..step.start].count("\n")
+        if here > last || here < first { fail problem("tactic outside declaration") }
+        step_lines.push(here)
+        if here > cuts[cuts.len()-1] { cuts.push(here); goals.push(step.goals.clone()) }
+    }
+    cuts.push(last+1)
+    goals.push(trace.left.clone())
+    let lines = source.split("\n")
+    let rows: Vec<Row> = []
+    let sorry = false
+    let errors = false
+    for i in 0..goals.len() {
+        let line = cuts[i]
+        let code = std.text.join(lines.slice(line-1, cuts[i+1]-1), "\n").trim_end()
+        let row = Row { line, code, goals: goals[i].clone() }
+        for m in messages {
+            if m.line < line || m.line >= cuts[i+1] { continue }
+            if m.severity == "error" { row.errors.push(m.text.clone()); errors = true }
+            if m.text.contains("declaration uses") && m.text.contains("sorry") { sorry = true }
+        }
+        if goals.len() == 1 && !trace.steps.is_empty() && !errors {
+            let (start, _) = line_range(source, first)?
+            let offset = trace.steps[0].start - start
+            if offset < row.code.len() && row.code.is_char_boundary(offset) && row.code[0..offset].trim_end().ends_with(" by") {
+                rows.push(Row { line, code: row.code[0..offset].trim_end(), goals: trace.steps[0].goals.clone() })
+                row.code = row.code[offset..row.code.len()].clone()
+            }
+        }
+        let seen = Set.new<str>()
+        for k in 0..trace.steps.len() {
+            if step_lines[k] != line { continue }
+            for premise in trace.steps[k].premises {
+                if seen.insert(premise.encode()) { row.premises.push(premise.clone()) }
+            }
+        }
+        rows.push(move row)
+    }
+    Proof { name: trace.decl.strip_prefix("_") ?? trace.decl.clone(), line: first, rows, sorry,
+            finished: !sorry && !errors && trace.left.is_empty() }
+}
+
+priv fn steps(chosen: Target, timeout: u64) -> Vec<Proof> needs { Runtime } fails { Problem } {
+    let source = require_base(chosen.path, "")?
+    let p = open_project(chosen.path, timeout)?
+    defer discard_dir(p.dir)
+    traced_steps(p, chosen, source)?
+}
+
+priv fn traced_steps(p: Project, chosen: Target, source: str) -> Vec<Proof> needs { Runtime } fails { Problem } {
+    let answer = tool(p, request_for(p, "steps", chosen, source)?)?
+    let traces = decode<Vec<Trace>>(field(answer, "proofs"))?
+    let messages = decode<Vec<Message>>(field(answer, "messages"))?
+    if traces.is_empty() { require_clean(messages)?; fail problem("no proof written with tactics in ${chosen.path}") }
+    let proofs: Vec<Proof> = []
+    for trace in traces { proofs.push(proof_rows(source, trace, messages)?) }
+    proofs
+}
+
+priv fn steps_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let proofs = steps(target(cli.args[0])?, numeric(cli, "timeout", 600)?)?
+    if has(cli, "json") { put_line(std.json.encode(proofs))? }
+    else {
+        print_steps(proofs)?
+    }
+    if proofs.any({ proof => !proof.finished }) { 1 } else { 0 }
+}
+
+test "one-line tactic proof splits at a byte position after Unicode" {
+    let source = "theorem α : True := by trivial"
+    let step = TacticStep { start: source.find("trivial")?, stop: source.len(), goals: ["⊢ True"], premises: [] }
+    let trace = Trace { decl: "α", start: 0, stop: source.len(), steps: [step], left: [] }
+    let proof = proof_rows(source, trace, [])?
+    assert proof.finished && proof.rows.len() == 2
+    assert proof.rows[0].code == "theorem α : True := by"
+    assert proof.rows[1].code == "trivial"
+}
+
+priv fn print_steps(proofs: Vec<Proof>) needs { std.sys.Stdio } fails { Problem } {
+    for proof in proofs {
+        for row in proof.rows {
+            put_line(row.code)?
+            for error in row.errors { put_line("      ! $error")? }
+            if row.goals.is_empty() && row.errors.is_empty() { put_line("      | no goals")? }
+            for goal in row.goals {
+                for line in goal.lines() { put_line("      | $line")? }
+            }
+        }
+        if proof.sorry { put_line("      ! Not finished. A step is sorry.")? }
+    }
+}

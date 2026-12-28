@@ -1,0 +1,143 @@
+// A worker belongs to one proof or fill. It never crosses projects, sees
+// compiled audit modules or survives a change to the project's import path.
+namespace prover
+
+priv linear struct LeanSession {
+    child: Option<std.sys.PipeChild> = .None, disabled: bool = false,
+    requests: u64 = 0, indexed: bool = false, listing: str = "",
+    cache: LemmaCache = LemmaCache {},
+}
+
+priv fn close_helper(move session: LeanSession) needs { std.sys.Process } {
+    let LeanSession { child, .. } = move session
+    if move child is .Some(pipe) { pipe.abort() }
+}
+
+priv fn stop_helper(mut session: LeanSession) needs { std.sys.Process } {
+    if session.child.take() is .Some(child) { child.abort() }
+    session.requests = 0
+}
+
+priv fn helper_exchange(mut pipe: std.sys.PipeChild, query: str, seconds: u64)
+    -> bool needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    let deadline = std.sys.Clock.now() + seconds * 1000000000
+    let incoming = std.bytes.Bytes.new()
+    try {
+        pipe.write_all(query)?
+        let start = 0u64
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail problem("Lean timed out after $seconds seconds") }
+            let n = pipe.read_within(mut incoming, deadline-now)?
+            if n == 0 || incoming.len() > 1048576 { return false }
+            for i in incoming.len()-n..incoming.len() {
+                if incoming.byte(i) == 10 {
+                    if (incoming.to_str_range(start, i) ?? "").trim() == "answered" { return true }
+                    start = i+1
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail problem("Lean timed out after $seconds seconds"),
+        std.sys.IoError { .. } => false,
+        _ => ?
+    }
+}
+
+priv fn call_helper(mut session: LeanSession, p: Project, request: std.json.Value)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let kind = text(request, "command")
+    if session.disabled || env("PROVER_LEAN_SERVER") == "0" ||
+        (kind != "scan" && kind != "names" && kind != "signatures") ||
+        p.dir.contains("\n") || p.dir.contains("\t") || p.dir.contains("\r") {
+        return tool(p, request)?
+    }
+    for _ in 0..2 {
+        if session.requests >= 100 { stop_helper(mut session) }
+        let (input, output) = tool_paths(p, request)?
+        let pipe = if session.child.take() is .Some(existing) { move existing } else {
+            let cmd = process_command(p.root, p.vars, p.lean, ["--run", p.helper.clone(), "--serve"], p.timeout, helper_search(p))?
+            cmd.stderr = .Null
+            let .Ok(started) = (try std.sys.spawn_stdin(cmd)) else { session.disabled = true; break }
+            move started
+        }
+        let answer = match try helper_exchange(mut pipe, "$input\t$output\n", p.timeout) {
+            .Err(e) => { pipe.abort(); fail problem(e.message) },
+            .Ok(ok) => ok,
+        }
+        if !answer || !exists(output) {
+            pipe.abort()
+            session.disabled = true
+            if !unfinished_attempts(text(request, "log")).is_empty() { fail problem("Lean stopped during a tactic") }
+            break
+        }
+        if std.mem.replace(mut session.child, .Some(move pipe)) is .Some(old) { old.abort() }
+        session.requests += 1
+        match try tool_reply(output) {
+            .Ok(value) => return value.clone(),
+            .Err(e) => {
+                if e.message != "Lean: other imports" { fail problem(e.message) }
+                stop_helper(mut session)
+                session.indexed = false
+                session.listing = ""
+                session.cache = LemmaCache {}
+            },
+        }
+    }
+    tool(p, request)?
+}
+
+priv struct PendingAttempt { index: u64, tactic: str }
+
+priv fn unfinished_attempts(path: str) -> Vec<PendingAttempt> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let running: Vec<PendingAttempt> = []
+    for line in (read(path) ?? "").lines() {
+        let entry = elements(parse(line) ?? .Null) ?? []
+        if entry.len() != 3 { continue }
+        let .Some(id) = entry[1].as_u64() else { continue }
+        let .Some(tactic) = entry[2].as_str() else { continue }
+        let op = entry[0].as_str() ?? ""
+        if op == "start" { running.push(PendingAttempt { index: id, tactic: tactic.clone() }) }
+        if op == "end" {
+            for i in 0..running.len() {
+                if running[i].index == id && running[i].tactic == tactic {
+                    if (try running.remove(i)).is_err() { return [] }
+                    break
+                }
+            }
+        }
+    }
+    running
+}
+
+// A tactic can terminate Lean before it reports an error. Only retry when
+// the helper's own log identifies an unfinished tactic. Bound the retries.
+priv fn session_scan(mut session: LeanSession, p: Project, chosen: Target, source: str, options: std.json.Value)
+    -> Scan needs { Runtime } fails { Problem } {
+    let req = merged(request_for(p, "scan", chosen, source)?, options)
+    let log = "${p.dir}/attempts.jsonl"
+    let skip: Vec<std.json.Value> = []
+    loop {
+        save(log, "")?
+        let request = merged(req, object([("log", string(log)), ("skip", array(skip.clone()))]))
+        match try call_helper(mut session, p, request) {
+            .Ok(answer) => return decode_scan(answer, source)?,
+            .Err(e) => {
+                let running = unfinished_attempts(log)
+                if running.is_empty() || skip.len() >= 8 || e.message.contains("timed out") ||
+                   (!e.message.starts_with("Lean did not answer") && !e.message.starts_with("Lean stopped during")) {
+                    fail problem(e.message)
+                }
+                let first = if skip.is_empty() { running.len()-1 } else { 0u64 }
+                for i in first..running.len() {
+                    if skip.len() == 8 { break }
+                    let x = running[i]
+                    let pair = array([number(x.index), array([string(x.tactic)])])
+                    if skip.contains(pair) { fail problem(e.message) }
+                    skip.push(move pair)
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,116 @@
+// The HTTP service has a narrower tool catalog than the local stdio protocol.
+namespace prover
+
+priv struct Gateway { root: str, stamp: str, host: str, auth: str, allowed: Vec<str> }
+
+priv fn gateway_tools() -> Vec<str> { ["check_file", "proof_steps", "diagnostics", "find_lemmas"] }
+
+priv fn gateway_catalog(server: Gateway) -> std.json.Value {
+    let tools: Vec<std.json.Value> = []
+    for spec in catalog() {
+        if !server.allowed.contains(spec.name) { continue }
+        let t = spec.clone()
+        if !t.required.contains("path") { t.required.push("path") }
+        t.optional = t.optional.filter({ s => s != "source" && s != "path" })
+        if t.name == "find_lemmas" { t.description = "Search saved imports by one Lean name." }
+        let defn = definition(t)
+        if t.name == "find_lemmas" {
+            let schema = field(defn, "inputSchema")
+            let props = field(schema, "properties")
+            let query = merged(field(props, "query"), object([("pattern", string("^[\\w.?!']+$")), ("maxLength", number(256))]))
+            let restricted = merged(schema, object([("properties", merged(props, object([("query", query)])))]))
+            defn = merged(defn, object([("inputSchema", restricted)]))
+        }
+        tools.push(move defn)
+    }
+    object([("schema_version", string("1")), ("server", server_info()), ("tools", array(move tools))])
+}
+
+priv fn gateway_stamp(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = try { std.sys.Fs.lstat(root)? } catch { std.sys.IoError { .. } => fail problem("missing project") }
+    if !(dir.kind is .Dir) || absolute(root)? != root { fail problem("project directory changed") }
+    let stamp = "${dir.dev} ${dir.inode}\n"
+    for name in [".lake", ".lake/prover", "tmp"] {
+        if (try std.sys.Fs.lstat("$root/$name")) is .Ok(st) && !(st.kind is .Dir) {
+            fail problem("unsafe project scratch directory")
+        }
+    }
+    for name in ["lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"] {
+        let path = "$root/$name"
+        if (try std.sys.Fs.lstat(path)).is_ok() { stamp.push("$name ${digest(bounded_read(path, 2097152)?)}\n") }
+    }
+    digest(stamp)
+}
+
+priv fn gateway(dir: str, token: str, port: u64, tools: Vec<str>) -> Gateway needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if token.len() < 32 || token.len() > 256 { fail problem("set PROVER_SERVICE_TOKEN to 32 to 256 random printable ASCII characters") }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 { fail problem("invalid service token") }
+    }
+    let root = absolute(dir)?
+    if root == "/" || root == env("HOME") || (!exists("$root/lakefile.lean") && !exists("$root/lakefile.toml")) {
+        fail problem("serve requires a dedicated Lake project directory")
+    }
+    let allowed: Vec<str> = []
+    for name in tools {
+        if !gateway_tools().contains(name) { fail problem("tool unavailable over HTTP: $name") }
+        if !allowed.contains(name) { allowed.push(name.clone()) }
+    }
+    if allowed.is_empty() { allowed = gateway_tools() }
+    allowed.sort()
+    let stamp = gateway_stamp(root)?
+    Gateway { root, stamp, host: "127.0.0.1:$port", auth: "Bearer $token", allowed }
+}
+
+priv fn simple_query(query: str) -> bool {
+    if query.is_empty() || query.char_count() > 256 { return false }
+    let i = 0u64
+    while i < query.len() {
+        let d = std.text.decode_char(query, i)
+        if !std.text.is_alphanumeric(d.c) && !"_'.?!".contains(query[i..i+d.len]) { return false }
+        i += d.len
+    }
+    true
+}
+
+priv fn gateway_sources(server: Gateway, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if !server.allowed.contains(name) || has_key(args, "source") || !has_key(args, "path") {
+        fail problem("expected a read-only tool and saved project file")
+    }
+    let _ = validate_arguments(name, args)?
+    if env("PROVER_SANDBOX") != "strict" || gateway_stamp(server.root)? != server.stamp { fail problem("project configuration changed") }
+    if name == "find_lemmas" && !simple_query(text(args, "query")) { fail problem("expected a Lean name") }
+    let hashes = std.json.object()
+    for key in ["path", "against"] {
+        if !has_key(args, key) { continue }
+        let file = text(args, key)
+        if std.path.is_abs(file) || !file.ends_with(".lean") || file.split("/").any({ p => p.is_empty() || p.starts_with(".") }) {
+            fail problem("expected a project-relative Lean file")
+        }
+        let path = within_workspace(server.root, file)?
+        if path != "${server.root}/$file" || lake_root(path)? != server.root { fail problem("expected a regular file in the pinned project") }
+        may_read(server.root, path)?
+        hashes.push(key, string(digest(bounded_read(path, 2097152)?)))
+    }
+    checked_args(name, args, server.root)?
+    hashes.finish()
+}
+
+priv fn gateway_auth(server: Gateway, req: HttpRequest) -> Option<HttpResponse> {
+    if req.headers.contains("origin") || (req.headers.lookup("host") ?? "") != server.host {
+        return .Some(http_error(403, "invalid origin or host"))
+    }
+    let auth = req.headers.lookup("authorization") ?? ""
+    if !std.crypto.ct_eq(auth, server.auth) { return .Some(http_error(401, "bearer token required")) }
+    if req.size > 131072 { return .Some(http_error(413, "request too large")) }
+    .None
+}
+
+priv fn gateway_probe(server: Gateway) needs { Runtime } fails { Problem } {
+    if env("PROVER_SANDBOX") != "strict" { fail problem("serve requires PROVER_SANDBOX=strict and Bubblewrap") }
+    let script = r#"test ! -w . && test -w .lake && test -w /tmp && test -z "$PROVER_SERVICE_TOKEN" && test -f /proc/net/dev && ! grep -Ev "^(Inter| face| *lo:)" /proc/net/dev | grep -q :"#
+    let probe = run_process(server.root, child_environment(), "/bin/sh", ["-ec", script], 10)?
+    if !succeeded(probe) { fail problem("strict sandbox probe failed. Check Bubblewrap and user namespaces") }
+    let check = run_process(server.root, child_environment(), "lake", ["env", "lean", "--version"], 45)?
+    if !succeeded(check) { fail problem("Lean failed in the strict sandbox. Check the pinned toolchain and project build") }
+}

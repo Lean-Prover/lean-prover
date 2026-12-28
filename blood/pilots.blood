@@ -1,0 +1,71 @@
+namespace prover
+
+priv fn pilot_check(source: str, timeout: u64, theorem: str) -> str needs { Runtime } fails { Problem } {
+    let p = open_project("", timeout)?
+    defer discard_dir(p.dir)
+    let report = verify(p, "Pilot.lean", source, .None)?
+    if !report.ok { return report.findings[0].text.clone() }
+    if !theorem.is_empty() && !report.theorems.any({ c => c.name == theorem }) { return "missing theorem $theorem" }
+    ""
+}
+
+priv fn verify_function(cli: Cli, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    if !has(cli, "spec") { fail problem("expected --spec EXPRESSION") }
+    let draft = contract_draft(read(cli.args[0])?, opt(cli, "spec"))?
+    let witness = has_key(draft, "inputs")
+    let name = if witness { "pilotCounterexample" } else { "pilotContract" }
+    let error = pilot_check(text(draft, "lean"), timeout, name)?
+    if !error.is_empty() {
+        return merged(draft, object([("ok", boolean(false)), ("status", string("unverified")),
+                                     ("diagnostics", string(error))]), ["inputs", "expected", "actual"])
+    }
+    let status = if witness { "counterexample" } else { "verified translation" }
+    merged(draft, object([("ok", boolean(!witness)), ("status", string(status))]))
+}
+
+priv fn suggest_tactics(model: std.json.Value, statement: str) -> std.json.Value fails { Problem } {
+    let goal = arithmetic_goal(statement)?
+    object([("ok", boolean(true)), ("status", string("suggestions")), ("verified", boolean(false)),
+            ("tactics", encode(ranked_tactics(model, goal)?))])
+}
+
+priv fn ranking_request(model: std.json.Value, line: std.bytes.Bytes) -> std.json.Value fails { Problem } {
+    if line.len() > 8192 { fail problem("request exceeds 8192 bytes") }
+    let request = parse(line.to_str() ?? "")?
+    if !field(request, "statement").is_str() { fail problem("expected a statement") }
+    suggest_tactics(model, text(request, "statement"))?
+}
+
+priv fn run_pilot(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let timeout = numeric(cli, "timeout", 120)?
+    let result = std.json.Value.Null
+    if cli.command == "verify-function" {
+        result = verify_function(cli, timeout)?
+    } else if cli.args[0] == "train" && cli.args.len() == 2 {
+        result = train_ranker(cli.args[1], opt(cli, "out"), timeout)?
+    } else if cli.args[0] == "suggest" && cli.args.len() == 3 {
+        result = suggest_tactics(json_document(cli.args[1])?, cli.args[2])?
+    } else if cli.args[0] == "serve" && cli.args.len() == 2 {
+        let model = json_document(cli.args[1])?
+        ranked_tactics(model, "")?
+        let input = Input { chunk: std.bytes.Bytes.new() }
+        loop {
+            let .Some(line) = next_line(mut input, 8192)? else { return 0 }
+            let answer = try { ranking_request(model, line)? } catch {
+                Problem { message } => object([("ok", boolean(false)), ("error", string(message))]),
+            }
+            put_line(answer.encode())?
+        }
+    } else { fail problem("expected tactic-ranker train CORPUS --out FILE, suggest FILE THEOREM or serve FILE") }
+    put_line(result.encode())?
+    if flag(result, "ok") { 0 } else { 1 }
+}
+
+priv fn pilot_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    try { run_pilot(cli)? } catch {
+        Problem { message } => {
+            put_line(object([("ok", boolean(false)), ("status", string("invalid input")), ("error", string(message))]).encode())?
+            2
+        }
+    }
+}

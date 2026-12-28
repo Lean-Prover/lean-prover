@@ -1,0 +1,48 @@
+// The Lean comparison and name lookup programs match benchmark/import_standard.py.
+// They run inside the selected Lean project during an explicit --verify pass.
+namespace prover
+
+priv fn lookup_program() -> str {
+    r#"run_cmd do
+  for word in [WORDS] do
+    let found ← Lean.resolveGlobalName word
+    Lean.logInfo s!"means {found.map fun (name, fields) => fields.foldl Lean.Name.str name}"
+"#
+}
+
+priv fn equality_program() -> str {
+    r#"open Lean Meta in
+run_meta do
+  let env ← getEnv
+  let swap (n : Name) : Name :=      -- some helpers, such as `match_1`, serve both and exist once
+    let other := n.replacePrefix `Original `Imported
+    if env.contains other then other else n
+  let some (theorem_, _) := env.constants.map₂.toList.find? fun (n, _) =>
+    (`Original).isPrefixOf n && n.componentsRev.head? == some `NAME | throwError "there is no NAME"
+  let mut todo := [theorem_]
+  let mut seen : NameSet := {}
+  while !todo.isEmpty do
+    let n := todo.head!
+    todo := todo.tail!
+    if seen.contains n then continue
+    seen := seen.insert n
+    let a ← getConstInfo n
+    let b ← getConstInfo (swap n)
+    let mut pairs := [(a.type, b.type)]
+    match a, b with
+    | .defnInfo x, .defnInfo y => pairs := (x.value, y.value) :: pairs
+    | .inductInfo x, .inductInfo y =>
+      unless x.ctors.map swap == y.ctors do throwError "{n} has other constructors"
+      todo := x.ctors ++ todo
+    | _, _ => pure ()
+    for (x, y) in pairs do
+      let renamed ← Core.transform x (post := fun e => return .done <| match e with
+        | .const c us => .const (swap c) us
+        | .proj s i e => .proj (swap s) i e
+        | e => e)
+      let y := y.instantiateLevelParams b.levelParams (a.levelParams.map mkLevelParam)
+      unless renamed == y || (← isDefEq renamed y) do throwError "{n}:{indentExpr x}
+is now{indentExpr y}"
+      todo := x.getUsedConstants.toList.filter (`Original).isPrefixOf ++ todo
+"#
+}

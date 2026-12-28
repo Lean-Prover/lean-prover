@@ -1,0 +1,118 @@
+namespace prover
+
+// Lexicographic order lets the leading square consume all of its cross
+// terms before moving on to the next variable.
+priv fn higher_powers(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() > b.len()
+}
+
+priv fn leading_term(p: Vec<Monomial>) -> Monomial fails { Problem } {
+    if p.is_empty() { fail problem("missing leading term") }
+    let at = 0u64
+    for i in 1..p.len() { if higher_powers(p[i].powers, p[at].powers) { at = i } }
+    p[at].clone()
+}
+
+priv fn monomial_difference(left: Vec<str>, right: Vec<str>) -> Vec<str> fails { Problem } {
+    let rest: Vec<str> = []
+    let i = 0u64
+    for name in left {
+        if i < right.len() && name == right[i] { i += 1 }
+        else { rest.push(name.clone()) }
+    }
+    if i != right.len() { fail problem("independent monomials") }
+    rest
+}
+
+priv fn integer_form(p: Vec<Monomial>) -> Vec<Monomial> fails { Problem } {
+    let scale = whole_q(1)
+    for t in p {
+        let needed = mul_q(scale, t.coeff)?.bottom
+        if needed != std.bigint.BigInt.one() {
+            scale = mul_q(scale, Fraction { top: needed.clone(), bottom: std.bigint.BigInt.one() })?
+        }
+    }
+    mul_poly(p, constant_poly(scale))?
+}
+
+priv struct SquareForm { body: Vec<Monomial>, size: Fraction }
+priv struct Squares { forms: Vec<SquareForm>, rest: Fraction }
+
+priv fn complete_squares(p: Vec<Monomial>) -> Squares fails { Problem } {
+    if p.len() > 80 { fail problem("large square expansion") }
+    let forms: Vec<SquareForm> = []
+    let rest = p.clone()
+    let fuel = 64u64
+    while !rest.is_empty() {
+        let lead = leading_term(rest)?
+        if lead.powers.is_empty() { break }
+        if !lead.coeff.top.is_pos() || lead.powers.len()%2 != 0 || forms.len() >= 10 {
+            fail problem("expected a positive square")
+        }
+        let first: Vec<str> = []
+        for i in 0..lead.powers.len()/2 {
+            if lead.powers[2*i] != lead.powers[2*i+1] { fail problem("not a monomial square") }
+            first.push(lead.powers[2*i].clone())
+        }
+        let form: Vec<Monomial> = [Monomial { powers: first.clone(), coeff: whole_q(1) }]
+        poly_term(mut rest, lead.powers, minus_q(lead.coeff))?
+        let twice = mul_q(whole_q(2), lead.coeff)?
+        while !rest.is_empty() {
+            if fuel == 0 { fail problem("square expansion budget") }
+            fuel -= 1
+            let term = leading_term(rest)?
+            let .Ok(tail) = (try monomial_difference(term.powers, first)) else { break }
+            if !higher_powers(first, tail) { fail problem("nondecreasing square term") }
+            let extra: Vec<Monomial> = [Monomial { powers: tail, coeff: div_q(term.coeff, twice)? }]
+            rest = add_poly(rest, mul_poly(form, extra)?, minus_q(twice))?
+            rest = add_poly(rest, mul_poly(extra, extra)?, minus_q(lead.coeff))?
+            form = add_poly(form, extra, whole_q(1))?
+        }
+        forms.push(SquareForm { body: form, size: lead.coeff.clone() })
+    }
+    if forms.is_empty() { fail problem("no nonconstant squares") }
+    Squares { forms, rest: poly_constant(rest)? }
+}
+
+priv fn square_hints(p: Vec<Monomial>, strict: bool) -> str fails { Problem } {
+    let result = complete_squares(p)?
+    if result.rest.top.is_neg() || (strict && result.rest.top.is_zero()) { fail problem("insufficient lower bound") }
+    let hints: Vec<str> = []
+    for form in result.forms {
+        let shown = show_poly(integer_form(form.body)?)
+        hints.push("sq_nonneg ($shown)")
+    }
+    "nlinarith [${std.text.join(hints, ", ")}]"
+}
+
+test "positive squares reconstruct the original coefficient and every residual term" {
+    try {
+        for expr in ["x ^ 2 - 6 * x + 9", "a ^ 2 + b ^ 2 + c ^ 2 - a * b - b * c - c * a",
+                     "2 * x ^ 2 + 2 * x * y + y ^ 2 - 4 * x + 7", "9 * (x ^ 2 * s ^ 2) + 4 - 12 * (x * s)",
+                     "3 * (x + y) ^ 4", "(x - y) ^ 6", "(x + y + 1) ^ 4", "2 * (x ^ 2 + 3 * x * y - y ^ 2 + 2) ^ 2",
+                     "(x + y) ^ 4 - 3", "(x + y) ^ 4 + 7"] {
+            let p = polynomial(expr)?
+            let parts = complete_squares(p)?
+            let rest = p.clone()
+            for f in parts.forms {
+                assert f.size.top.is_pos()
+                rest = add_poly(rest, mul_poly(f.body, f.body)?, minus_q(f.size))?
+            }
+            assert poly_constant(rest)? == parts.rest
+        }
+        assert square_hints(polynomial("9 * x ^ 2 * s ^ 2 - 12 * x * s + 4")?, false)? == "nlinarith [sq_nonneg (3 * s * x - 2)]"
+        assert complete_squares(polynomial("(x + y) ^ 4 - 3")?)?.rest == whole_q(-3)
+    } catch { _ => assert false }
+}
+
+test "negative residuals and indefinite forms do not justify a bound" {
+    for expr in ["x * y", "x ^ 2 - y ^ 2", "x ^ 2 + y", "x ^ 3", "5", "x ^ 4 - 3 * x",
+                 "(x + y) ^ 4 - 1", "-(x + y) ^ 4"] {
+        let p = polynomial(expr) ?? []
+        assert !p.is_empty()
+        assert (try square_hints(p, false)).is_err()
+    }
+}

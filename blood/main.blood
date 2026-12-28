@@ -1,0 +1,65 @@
+namespace prover
+
+priv fn dispatch(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    if cli.command.starts_with("bench ") { return data_command(cli)? }
+    match cli.command {
+        "help" => put_line(command_help(cli.args.get(0) ?? "")?)?,
+        "version" => put_line("lean-prover ${version_string()}")?,
+        "login" => return login_command(cli)?,
+        "update" => return update_command(cli)?,
+        "inbox" | "reply" => return inbox_command(cli)?,
+        "chat" | "code" => return chat_command(cli)?,
+        "prove" | "ask" => return prove_command(cli)?,
+        "sessions" | "usage" => return sessions_command(cli)?,
+        "fill" | "shorten" | "review" | "format" => return edit_command(cli)?,
+        "steps" => return steps_command(cli)?,
+        "status" => return status_command(cli)?,
+        "project" => return project_command(cli)?,
+        "rename" => return rename_command(cli)?,
+        "export" => export_session(cli)?,
+        "init" => init_project(cli)?,
+        "formalize" => return formalize_command(cli)?,
+        "local" => return local_command(cli)?,
+        "providers" => return providers_command(cli)?,
+        "doctor" => return doctor(cli)?,
+        "compare-search" => return compare_command(cli)?,
+        "lean-baseline" => return baseline_command(cli)?,
+        "synth-data" => return synth_data(cli)?,
+        "rl-data" => return rollouts(cli)?,
+        "search" => return model_search(cli)?,
+        "synth-lean" => return synth_lean(cli)?,
+        "datagen" => return datagen(cli)?,
+        "finetune" => return finetune(cli)?,
+        "leaderboard" => return leaderboard_command(cli)?,
+        "bench" => return bench_command(cli)?,
+        "codemode" | "call" | "capabilities" | "mcp" | "rpc" => return agent_command(cli)?,
+        "acp" => acp(cli)?,
+        "connect" => return connect(cli)?,
+        "tactic-ranker" | "verify-function" => return pilot_command(cli)?,
+        "check" => return check_command(cli)?,
+        "disprove" => return disprove_command(cli)?,
+        _ => fail problem("unsupported command ${cli.command}"),
+    }
+    0
+}
+
+pub fn main() -> u8 needs { Runtime, std.sys.Net } {
+    std.sys.Process.ignore_sigpipe()
+    let argv = std.os.args()
+    if argv.is_empty() && std.sys.Stdio.is_tty(0) { argv.push("tui") }
+    try {
+        let cli = parse_cli(argv)?
+        provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+            if cli.command == "serve" { serve_command(cli)? }
+            else if cli.command == "tui" {
+                provide { std.sys.Tty.Live, std.sys.Signals.Live } { terminal(cli)? }
+                0
+            } else { dispatch(cli)? }
+        }
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("prover: $message")
+            2
+        }
+    }
+}

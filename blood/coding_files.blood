@@ -1,0 +1,151 @@
+namespace prover
+
+// Resolve one segment at a time, including nonexistent parents of a new file.
+// An absent leaf is valid for write only. Never follow a link into another tree.
+priv fn coding_path(root: str, path: str, create: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if path.is_empty() || path.contains("\x00") || path.ends_with("/") || root == "/" {
+        fail problem("expected a file in a project directory")
+    }
+    let relative = if std.path.is_abs(path) { path.strip_prefix("$root/") ?? "" } else { path.clone() }
+    if relative.is_empty() { fail problem("path outside workspace") }
+    let resolved = root.clone()
+    let hidden: Vec<str> = [".git", ".prover", ".aws", ".ssh", ".gnupg", ".codex", ".netrc", ".env"]
+    for part in relative.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { fail problem("path outside workspace") }
+        if hidden.contains(part) || part.starts_with(".env.") { fail problem("private configuration path") }
+        resolved = std.path.join(resolved, part)
+        try {
+            let st = std.sys.Fs.lstat(resolved)?
+            if !(st.kind is .File) && !(st.kind is .Dir) { fail problem("expected a path without symlinks") }
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                if !create { fail problem("file not found in workspace") }
+            },
+            std.sys.IoError { .. } => fail problem("cannot inspect project path"),
+            _ => ?
+        }
+    }
+    if resolved == root { fail problem("expected a file in the workspace") }
+    for private_dir in [configuration(), sessions_dir()] {
+        let base = if exists(private_dir) { absolute(private_dir)? }
+                   else if std.path.is_abs(private_dir) { std.path.normalize(private_dir) }
+                   else { std.path.normalize(std.path.join(absolute(".")?, private_dir)) }
+        if resolved == base || resolved.starts_with("$base/") { fail problem("private configuration path") }
+    }
+    resolved
+}
+
+priv fn coding_text(content: str, offset: u64) -> std.json.Value {
+    let start = 0u64
+    for _ in 0..offset {
+        let .Ok(end) = (try content.find_from("\n", start)) else { start = content.len(); break }
+        start = end + 1
+    }
+    let stop = std.num.min(content.len(), start+51200)
+    let cursor = start
+    for line in 0..2000 {
+        let .Ok(end) = (try content.find_from("\n", cursor)) else { break }
+        if end >= stop { break }
+        cursor = end+1
+        if line == 1999 { stop = cursor }
+    }
+    let body = content[start..content.floor_char_boundary(stop)].clone()
+    object([("content", string(body)), ("truncated", boolean(stop < content.len()))])
+}
+
+priv fn coding_read(root: str, args: std.json.Value, images: bool = false) -> std.json.Value needs { Runtime } fails { Problem } {
+    let path = coding_path(root, text(args, "path"), false)?
+    authorize("read", object([("path", string(path))]), root)?
+    if has_key(args, "offset") && field(args, "offset").as_u64().is_none() { fail problem("offset must be a nonnegative integer") }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 52428800)? } catch {
+        std.sys.IoError { .. } => fail problem("expected a regular file of up to 50 MiB at $path"),
+    }
+    let kind = image_kind(bytes)
+    if !kind.is_empty() { return image_read(path, bytes, kind, images) }
+    let .Ok(content) = (try bytes.to_str()) else { fail problem("expected UTF-8 in $path") }
+    if content.contains("\x00") { fail problem("binary file, text omitted") }
+    let body = coding_text(content, count(args, "offset"))
+    merged(body, object([("path", string(path)), ("base_sha256", string(digest(content)))]))
+}
+
+// Each edit must match exactly once in the original file, including matches
+// that overlap. Apply the entire batch in one pass, preserving line endings.
+priv fn coding_edit(original: str, args: std.json.Value) -> str fails { Problem } {
+    let ending = "\n"
+    if original.contains("\r\n") && !original.replace("\r\n", "").contains("\n") { ending = "\r\n" }
+    else if original.contains("\r") && !original.contains("\n") { ending = "\r" }
+    let content = if ending == "\n" { original.clone() } else { original.replace(ending, "\n") }
+    let entries: Vec<std.json.Value> = if has_key(args, "edits") { elements(field(args, "edits"))? } else { [args.clone()] }
+    if entries.is_empty() || entries.len() > 128 { fail problem("expected between 1 and 128 edits") }
+    let changes: Vec<Edit> = []
+    for entry in entries {
+        if !field(entry, "old_string").is_str() || !field(entry, "new_string").is_str() {
+            fail problem("each edit needs old_string and new_string")
+        }
+        let old = text(entry, "old_string").replace(ending, "\n")
+        let new = text(entry, "new_string").replace(ending, "\n")
+        if old.is_empty() { fail problem("old_string cannot be empty") }
+        let .Ok(start) = (try content.find(old)) else { fail problem("old_string not found") }
+        if (content.rfind(old) ?? content.len()) != start { fail problem("old_string occurs multiple times") }
+        changes.push(Edit { start, stop: start+old.len(), replacement: new })
+    }
+    let updated = splice(content, move changes)?
+    if ending == "\n" { updated } else { updated.replace("\n", ending) }
+}
+
+priv fn coding_write(root: str, name: str, args: std.json.Value, interactive: bool) -> std.json.Value needs { Runtime } fails { Problem } {
+    let path = coding_path(root, text(args, "path"), name == "write")?
+    let existing = exists(path)
+    let request = merged(args, object([("path", string(path))]))
+    if existing { may_read(root, path)? }
+    let before = if existing { bounded_read(path, 52428800)? } else { "" }
+    if has_key(args, "base_sha256") && text(args, "base_sha256") != digest(before) {
+        fail problem("file changed since it was read")
+    }
+    let after = if name == "edit" { coding_edit(before, args)? } else {
+        if !field(args, "content").is_str() { fail problem("write needs text content") }
+        text(args, "content")
+    }
+    if before.contains("\x00") || after.contains("\x00") || after.len() > 52428800 {
+        fail problem("expected a text file of at most 50 MiB")
+    }
+    coding_grant(root, name, request, interactive)?
+    if coding_path(root, path, true)? != path { fail problem("project path changed") }
+    mkdir(parent(path))?
+    if absolute(parent(path))? != parent(path) { fail problem("parent directory changed") }
+    may_write(path)?
+    try {
+        let dir = std.sys.Fs.open(parent(path), .Read)?
+        defer std.sys.Fs.close_quiet(move dir)
+        std.sys.Fs.lock(dir, .Exclusive)?
+        if coding_path(root, path, true)? != path || existing != exists(path) ||
+           (existing && bounded_read(path, 52428800)? != before) { fail problem("file changed before writing") }
+        if existing { replace_source(path, after)? } else { write_mode(path, after, 384)? }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock project directory for writing"),
+        _ => ?
+    }
+    let info = if name == "edit" { diff(path, before, after) } else { "Wrote ${after.len()} bytes to $path" }
+    merged(coding_text(info, 0), object([("written", boolean(true)), ("path", string(path)),
+        ("sha256", string(digest(after))), ("verified", boolean(false))]))
+}
+
+test "coding edits preserve existing line endings and reject ambiguous changes" {
+    let edits = parse(r#"{"edits":[{"old_string":"β\nc","new_string":"δ\ne"},{"old_string":"a","new_string":"α"}]}"#)?
+    assert coding_edit("a\r\nβ\r\nc\r\n", edits)? == "α\r\nδ\r\ne\r\n"
+    let single = parse(r#"{"old_string":"aa","new_string":""}"#)?
+    assert (try coding_edit("aaa", single)).is_err()
+    assert coding_edit("baac", single)? == "bc"
+    let bad = parse(r#"{"edits":[{"old_string":"abc","new_string":""},{"old_string":"bc","new_string":"x"}]}"#)?
+    assert (try coding_edit("abc", bad)).is_err()
+}
+
+test "coding read offsets and truncation stop at complete UTF-8 characters" {
+    assert text(coding_text("a\nb\nc", 1), "content") == "b\nc"
+    assert text(coding_text("a\nb\nc", 100), "content") == ""
+    let prefix = "a".repeat(51199)
+    let long = coding_text("${prefix}α", 0)
+    assert flag(long, "truncated") && text(long, "content").len() == 51199
+    assert text(coding_text("a\n".repeat(2001), 0), "content").len() == 4000
+}

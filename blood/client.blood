@@ -1,0 +1,110 @@
+// A provider client gets a prompt on stdin, an empty working directory and
+// its own configuration. Never resolve a shell command from the model name.
+namespace prover
+
+priv fn client_flags(program: str, model: str) -> Vec<str> fails { Problem } {
+    if model.is_empty() || model.starts_with("-") || model.len() > 512 || model.split_whitespace().len() != 1 {
+        fail problem("invalid client model ID")
+    }
+    if program == "codex" {
+        return ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+                "--sandbox", "read-only", "--no-subagents", "--no-read-memories",
+                "--web-search", "disabled", "--disable", "shell_tool", "--json", "--model", model.clone(), "-"]
+    }
+    if program == "claude" {
+        return ["-p", "--tools", "", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
+                "--no-session-persistence", "--setting-sources", "", "--output-format", "json", "--model", model.clone()]
+    }
+    ["--silent", "--no-custom-instructions", "--disable-builtin-mcps", "--available-tools=",
+     "--deny-tool=shell", "--deny-tool=write", "--deny-tool=read", "--model=$model"]
+}
+
+priv fn client_output(program: str, body: str, mut budget: Budget) -> str fails { Problem } {
+    if body.trim().is_empty() { fail problem("empty reply from $program") }
+    if program == "copilot" { return body.trim() }
+    let answer = ""
+    let usage = std.json.Value.Null
+    if program == "codex" {
+        for line in body.lines() {
+            if line.trim().is_empty() { continue }
+            let event = parse(line) ?? .Null
+            match text(event, "type") {
+                "item.completed" => {
+                    let item = field(event, "item")
+                    if text(item, "type") == "agent_message" { answer = text(item, "text") }
+                },
+                "turn.completed" => { usage = field(event, "usage") },
+                "error" | "turn.failed" => fail problem("codex did not complete the turn"),
+                _ => {},
+            }
+        }
+    } else {
+        let result = parse(body) ?? .Null
+        if flag(result, "is_error") { fail problem("claude did not complete the turn") }
+        answer = text(result, "result")
+        usage = field(result, "usage")
+    }
+    if answer.trim().is_empty() { fail problem("no answer from $program") }
+    add_tokens(program, usage, mut budget)?
+    answer.trim()
+}
+
+priv fn client_completion(r: Route, prompt: str, instructions: str, timeout: u64, mut budget: Budget)
+    -> str needs { Runtime } fails { Problem } {
+    if enabled("PROVER_OFFLINE") || enabled("PROVER_NO_MODEL") { fail problem("client requests disabled") }
+    let program = client_program(wire_name(r))?
+    let cmd = std.sys.command(client_path(program)?)
+    cmd.args = client_flags(program, r.model)?
+    cmd.timeout_ns = std.num.min(timeout, 600u64) * 1000000000
+    let dir = scratch(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+    defer discard_dir(dir)
+    cmd.cwd = dir.clone()
+    cmd.stderr = .Null
+    let entries: Vec<str> = []
+    for key in client_keys(program, false) {
+        if std.sys.Env.var(key) is .Some(value) { entries.push("$key=$value") }
+    }
+    cmd.env = .Some(move entries)
+    let header = if instructions.is_empty() { proof_instructions() } else { instructions.clone() }
+    let message = "$header\nRespond directly without using tools.\n\n$prompt\n"
+    let before = budget
+    budget.calls += 1
+    errdefer { budget.usage_known = false }
+    let body = try {
+        let pipe = std.sys.spawn_stdin(cmd)?
+        let sent = try pipe.write_all(message)
+        pipe.close_stdin()
+        let output = std.bytes.Bytes.new()
+        let end = std.sys.Clock.now() + cmd.timeout_ns
+        while output.len() < 4194304 {
+            let now = std.sys.Clock.now()
+            if now >= end { break }
+            if (pipe.read_within(mut output, end-now) ?? 0) == 0 { break }
+        }
+        if sent.is_err() || output.len() >= 4194304 || std.sys.Clock.now() >= end {
+            pipe.abort()
+            fail problem("$program timed out or exceeded the response limit")
+        }
+        let result = pipe.close()?
+        if !succeeded(result) { fail problem("$program request failed. Check client sign-in and version") }
+        output.to_str() ?? ""
+    } catch {
+        std.sys.IoError { .. } => fail problem("failed to run $program"),
+        _ => ?
+    }
+    let answer = client_output(program, body, mut budget)?
+    charge(r, before, mut budget)
+    answer
+}
+
+test "client streams distinguish progress from final text and reject failed turns" {
+    let b = Budget {}
+    let transcript = r#"{"type":"item.completed","item":{"type":"reasoning","text":"progress"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"by trivial"}}
+{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":2}}"#
+    assert client_output("codex", transcript, mut b)? == "by trivial"
+    assert b.input == 9 && b.output == 2
+    assert (try client_output("codex", "$transcript\n{\"type\":\"turn.failed\"}", mut b)).is_err()
+    assert (try client_output("claude", "{\"is_error\":true,\"result\":\"failed\"}", mut b)).is_err()
+    assert (try client_flags("copilot", "--help")).is_err()
+}

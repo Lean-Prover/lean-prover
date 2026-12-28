@@ -1,0 +1,173 @@
+namespace prover
+
+priv struct QueueWork { index: u64, task: std.json.Value, cached: std.json.Value, opts: Options }
+
+priv fn queue_worker(work: QueueWork, draft: bool, vars: std.sys.EnvMap) -> std.json.Value needs { Worker } {
+    provide { std.sys.Env.Fixed(vars.clone()) } {
+        run_task(work.task, work.cached, work.opts, draft)
+    }
+}
+
+priv fn queue_group(group: Vec<QueueWork>, draft: bool) -> Vec<std.json.Value> needs { Runtime, std.tasks.Tasks } {
+    if group.len() == 1 { return [run_task(group[0].task, group[0].cached, group[0].opts, draft)] }
+    let vars = std.sys.Env.snapshot()
+    std.tasks.for_n_bounded(group.len(), group.len(), { i => queue_worker(group[i], draft, vars) })
+}
+
+priv fn check_destinations(cli: Cli, path: str) needs { Runtime } fails { Problem } {
+    let files: Vec<str> = [path.clone()]
+    let input = cli.args[0]
+    let control = opt(cli, "control")
+    for key in ["events", "export-traces"] {
+        let file = opt(cli, key)
+        if file.is_empty() { continue }
+        let append = key == "events" && has(cli, "resume")
+        if !file.ends_with(".jsonl") || (exists(file) && !append) { fail problem("use a new .jsonl file for --$key") }
+        files.push(file.clone())
+    }
+    if !control.is_empty() && (files.contains(control) || control == input) { fail problem("use a separate control file") }
+    prepare_outputs([input.clone(), control.clone()], files)?
+    let log = opt(cli, "events")
+    if !log.is_empty() && !exists(log) { create_private(log, "")? }
+}
+
+priv fn schedule(cli: Cli, path: str, initial: Options, cached: Map<str, std.json.Value>, start: u64, stage: QueueStage,
+                 mut tasks: Vec<std.json.Value>) -> std.json.Value needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let ids = Set.new<str>()
+    let deps: Vec<Vec<str>> = []
+    for task in tasks {
+        ids.insert(text(task, "id"))
+        deps.push(decode<Vec<str>>(field(task, "depends_on"))?)
+    }
+    let skipped = Set.new<str>()
+    for id in repeated(cli, "skip") {
+        if !ids.contains(id) { fail problem("unknown skipped task $id") }
+        skipped.insert(id.clone())
+    }
+    let deadline = start + numeric(cli, "seconds", 3600)?*1000000000
+    let control = opt(cli, "control")
+    let log = opt(cli, "events")
+    let paused = project_controls(control, ids, mut skipped)?
+    let limit = optional_limit(cli, "max-model-calls")?
+    let threshold = optional_limit(cli, "token-budget")?
+    let spending = dollar_limit(cli)?
+    if has(cli, "reserve-input") && threshold.is_none() && spending.is_none() {
+        fail problem("--reserve-input requires --token-budget or --cost-budget-usd")
+    }
+    let workers = numeric(cli, "workers", 1, 16)?
+    // Serializing model work under a global cap prevents workers from each
+    // spending the entire remaining budget before the next checkpoint.
+    let metered = limit.is_some() || threshold.is_some() || spending.is_some()
+    if metered && initial.route.is_some() { workers = 1 }
+    let calls = 0u64
+    let tokens = 0u64
+    let unknown = false
+    let cost = 0.0
+    let unpriced = false
+    let denied = ""
+    let done = Map.new<str, str>()
+    let hashes = Map.new<str, str>()
+    let reason = ""
+    check_destinations(cli, path)?
+    loop {
+        if std.sys.Clock.now() >= deadline { reason = "time_budget"; break }
+        let work: Vec<QueueWork> = []
+        for i in 0..tasks.len() {
+            let state = text(tasks[i], "status")
+            if state != "ready" && state != "blocked" { continue }
+            let id = text(tasks[i], "id")
+            if skipped.contains(id) {
+                tasks[i] = merged(tasks[i], object([("status", string("cancelled"))]))
+                event_log(log, tasks[i], start)?
+                continue
+            }
+            if paused || deps[i].any({ d => !done.contains(d) }) { continue }
+            let task = tasks[i].clone()
+            if !stage.dir.is_empty() {
+                task = merged(task, object([("staged_imports", stage_inputs(task, hashes)?)]))
+            }
+            let old = cached.lookup(id) ?? .Null
+            if text(old, "revision") != text(task, "revision") || text(task, "split") == "evaluation" { old = .Null }
+            let opts = Options { max_calls: remaining(limit, calls), token_limit: remaining(threshold, tokens),
+                                 reserve_input: has(cli, "reserve-input"), deadline, ..initial.clone() }
+            if spending is .Some(amount) {
+                opts.cost_limit = .Some(if amount <= cost*(1.0+1.0e-12) { 0.0 } else { amount-cost })
+            }
+            if unknown { opts.max_calls = .Some(0) }
+            if has_key(task, "parts") {
+                opts.tactic = combined_tactic(task, done)?
+                old = .Null
+            }
+            tasks[i] = merged(task, object([("status", string("running"))]))
+            event_log(log, tasks[i], start)?
+            work.push(QueueWork { index: i, task, cached: old, opts })
+            if work.len() == workers { break }
+        }
+        if work.is_empty() { break }
+        write_mode(path, "${snapshot(tasks, start, false, object([]), cli)?}\n", 384)?
+        stage_current(stage)?
+        let results = queue_group(work, has(cli, "fill"))
+        stage_current(stage)?
+        paused = project_controls(control, ids, mut skipped)?
+        for j in 0..work.len() {
+            let i = work[j].index
+            let task = work[j].task
+            let id = text(task, "id")
+            let result = results[j].clone()
+            let spent = count(result, "model_calls")
+            let paid = count(result, "tokens")
+            calls += spent
+            tokens += paid
+            if spent > 0 {
+                if field(result, "cost_usd").as_f64() is .Some(amount) { cost += amount }
+                else { unpriced = true }
+            }
+            if denied.is_empty() { denied = text(result, "budget_stop") }
+            if metered && initial.route.is_some() && (
+                ((threshold.is_some() || spending.is_some()) && spent > 0 &&
+                    (paid == 0 || text(result, "pricing_status") == "unknown_usage")) ||
+                (spending.is_some() && unpriced) || (text(result, "status") == "error" && has_key(task, "path"))) {
+                unknown = true
+            }
+            if skipped.contains(id) || std.sys.Clock.now() >= deadline {
+                result = merged(result, object([("status", string("cancelled"))]), ["candidate", "proof"])
+            }
+            if text(result, "status") == "verified" {
+                let body = if has_key(task, "statement") { training_statement(text(result, "proof")).tactic } else { "" }
+                done.insert(id.clone(), body.clone())
+                if has_key(result, "module_source_sha256") { hashes.insert(id.clone(), text(result, "module_source_sha256")) }
+            }
+            if text(result, "status") == "cancelled" {
+                tasks[i] = merged(task, result)
+            } else {
+                tasks[i] = merged(task, result, ["unverified_cache"])
+            }
+            event_log(log, tasks[i], start)?
+        }
+        write_mode(path, "${snapshot(tasks, start, false, object([]), cli)?}\n", 384)?
+    }
+    for i in 0..tasks.len() {
+        let state = text(tasks[i], "status")
+        if state != "ready" && state != "blocked" { continue }
+        let next = if reason == "time_budget" { "cancelled" } else if paused { "paused" } else { "blocked" }
+        tasks[i] = merged(tasks[i], object([("status", string(next))]))
+        event_log(log, tasks[i], start)?
+    }
+    let info = std.json.object()
+    info.push("paused", boolean(paused))
+    if metered {
+        let unresolved = done.len() != tasks.len() && reason.is_empty()
+        if unresolved {
+            if unknown { reason = "usage_unknown" }
+            else if remaining(limit, calls) == .Some(0) { reason = "max_model_calls" }
+            else if remaining(threshold, tokens) == .Some(0) { reason = "token_budget" }
+            else if !denied.is_empty() { reason = denied }
+            else if spending is .Some(amount) && cost >= amount*(1.0-1.0e-12) { reason = "cost_budget" }
+        }
+        info.push("budget", object([("model_calls", number(calls)), ("tokens", number(tokens)),
+                                   ("cost_usd", if unknown || unpriced { .Null } else { std.json.Value.from_f64(cost) }),
+                                   ("termination", optional_string(reason))]))
+    }
+    if !reason.is_empty() { info.push("termination", string(reason)) }
+    info.finish()
+}

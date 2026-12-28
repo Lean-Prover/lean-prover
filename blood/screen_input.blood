@@ -1,0 +1,220 @@
+namespace prover
+
+// A read can split UTF-8 and escape sequences, or contain several keystrokes.
+// Bracketed paste is always text. It never triggers a proof or slash command.
+priv struct Key { name: str, value: str = "" }
+priv struct Keys { buf: std.bytes.Bytes, pos: u64 = 0, paste: bool = false, pasted: str = "", overflow: bool = false }
+
+priv fn special_key(seq: str) -> str {
+    match seq {
+        "[A" | "OA" => "Up", "[B" | "OB" => "Down", "[C" | "OC" => "Right", "[D" | "OD" => "Left",
+        "[H" | "OH" | "[1~" | "[7~" => "Home", "[F" | "OF" | "[4~" | "[8~" => "End",
+        "[3~" => "Delete", "[5~" => "PageUp", "[6~" => "PageDown",
+        "[200~" => "PasteBegin", "[201~" => "PasteEnd", _ => "Ignore",
+    }
+}
+
+priv fn read_key(mut keys: Keys, timeout: bool) -> Option<Key> {
+    let end = keys.buf.len()
+    let start = keys.pos
+    if start == end { return .None }
+    let b = keys.buf.byte(start)
+    if b == 27 {
+        if end == start+1 && !timeout { return .None }
+        if end == start+1 || (keys.buf.byte(start+1) != 91 && keys.buf.byte(start+1) != 79) {
+            keys.pos += 1
+            return .Some(Key { name: "Escape" })
+        }
+        let at = start+2
+        while at < end && at < start+64 {
+            let c = keys.buf.byte(at)
+            at += 1
+            if c >= 64 && c <= 126 {
+                keys.pos = at
+                let seq = keys.buf.to_str_range(start+1, at) ?? ""
+                if seq.starts_with("[<") { return .Some(Key { name: "Mouse", value: seq.clone() }) }
+                return .Some(Key { name: special_key(seq) })
+            }
+        }
+        if at == start+64 || timeout {
+            keys.pos = at
+            return .Some(Key { name: "Ignore" })
+        }
+        return .None
+    }
+    if b < 32 || b == 127 {
+        keys.pos += 1
+        let name = match b {
+            0 | 9 => "Tab", 1 => "Ctrl-A", 3 => "Ctrl-C", 4 => "Ctrl-D", 5 => "Ctrl-E",
+            8 | 127 => "Backspace", 10 => "Ctrl-J", 11 => "Ctrl-K", 13 => "Enter",
+            15 => "Ctrl-O", 18 => "Ctrl-R", 21 => "Ctrl-U", _ => "Ignore",
+        }
+        return .Some(Key { name })
+    }
+    let size = if b < 194 || b >= 245 { 1u64 } else if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+    if start+size > end && !timeout { return .None }
+    if start+size <= end {
+        if (try keys.buf.to_str_range(start, start+size)) is .Ok(ch) {
+            keys.pos += size
+            if (try clean_text(ch)).is_err() { return .Some(Key { name: "Ignore" }) }
+            return .Some(Key { name: "Text", value: ch.clone() })
+        }
+    }
+    keys.pos += 1
+    .Some(Key { name: "Ignore" })
+}
+
+priv fn screen_key(mut keys: Keys, timeout: bool) -> Option<Key> {
+    while read_key(mut keys, timeout) is .Some(key) {
+        if key.name == "PasteBegin" { keys.paste = true; continue }
+        if !keys.paste { return .Some(key.clone()) }
+        if key.name == "PasteEnd" {
+            keys.paste = false
+            let text = keys.pasted.clone()
+            keys.pasted = ""
+            let name = if keys.overflow { "TooLong" } else { "Paste" }
+            keys.overflow = false
+            return .Some(Key { name, value: text })
+        }
+        if keys.pasted.len() > 262144 { keys.overflow = true; continue }
+        if key.name == "Text" { keys.pasted.push(key.value) }
+        else if key.name == "Enter" || key.name == "Ctrl-J" { keys.pasted.push("\n") }
+        else if key.name == "Tab" { keys.pasted.push("    ") }
+    }
+    .None
+}
+
+priv fn screen_compact(mut keys: Keys) {
+    if keys.pos == keys.buf.len() { keys.buf.clear() }
+    else if keys.pos > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(keys.buf.view_of()[keys.pos..keys.buf.len()])
+        keys.buf = move rest
+    }
+    keys.pos = 0
+}
+
+priv fn input_line(mut ui: Screen, s: str) {
+    ui.line = s.clone()
+    ui.cursor = s.len()
+}
+
+priv fn edit_screen(mut ui: Screen, focus: Focus, value: str = "") {
+    ui.focus = focus
+    input_line(mut ui, value)
+    ui.recall = ui.history.len()
+    ui.saved = ""
+    ui.notice = ""
+}
+
+priv fn insert_at_cursor(mut ui: Screen, value: str) {
+    if value.len()+ui.line.len() > 262144 { ui.notice = "Input too long"; return }
+    let before = ui.line[0..ui.cursor].clone()
+    let after = ui.line[ui.cursor..ui.line.len()].clone()
+    ui.line = "$before$value$after"
+    ui.cursor += value.len()
+}
+
+priv fn recall_input(mut ui: Screen, up: bool) {
+    if ui.recall == ui.history.len() { ui.saved = ui.line.clone() }
+    if up && ui.recall > 0 { ui.recall -= 1 }
+    if !up && ui.recall < ui.history.len() { ui.recall += 1 }
+    let line = ui.history.get(ui.recall) ?? ui.saved.clone()
+    input_line(mut ui, line)
+}
+
+priv fn screen_complete(mut ui: Screen) {
+    let names: Vec<str> = []
+    for part in terminal_help().split_whitespace() {
+        let label = part.replace(",", "")
+        if label.starts_with("/") && label.starts_with(ui.line) && !names.contains(label) { names.push(label.clone()) }
+    }
+    for cmd in extension_names(ui.plugins, "commands") ?? [] {
+        if "/$cmd".starts_with(ui.line) { names.push("/$cmd") }
+    }
+    if names.is_empty() { ui.notice = "No command completion"; return }
+    if names.len() == 1 {
+        input_line(mut ui, "${names[0]} ")
+        ui.notice = ""
+        return
+    }
+    let n = 0u64
+    while n < names[0].len() && names.all({ s => s.len() > n && s.byte(n) == names[0].byte(n) }) { n += 1 }
+    input_line(mut ui, names[0][0..n].clone())
+    screen_detail(mut ui, "Commands", std.text.join(names, "\n"))
+}
+
+priv fn edit_key(mut ui: Screen, key: Key) {
+    let at = ui.cursor
+    let prev = if at == 0 { 0u64 } else { std.text.prev_grapheme(ui.line, at) }
+    let next = if at == ui.line.len() { at } else { std.text.next_grapheme(ui.line, at) }
+    match key.name {
+        "Text" | "Paste" => {
+            let value = if ui.focus == .Custom { key.value.clone() } else { key.value.replace("\n", " ") }
+            insert_at_cursor(mut ui, value)
+        },
+        "Ctrl-J" => { if ui.focus == .Custom { insert_at_cursor(mut ui, "\n") } },
+        "Left" => { ui.cursor = prev },
+        "Right" => { ui.cursor = next },
+        "Home" | "Ctrl-A" => { ui.cursor = 0 },
+        "End" | "Ctrl-E" => { ui.cursor = ui.line.len() },
+        "Ctrl-U" => input_line(mut ui, ""),
+        "Delete" | "Backspace" => {
+            let from = if key.name == "Delete" { at } else { prev }
+            let to = if key.name == "Delete" { next } else { at }
+            ui.line = "${ui.line[0..from]}${ui.line[to..ui.line.len()]}"
+            ui.cursor = from
+        },
+        "Up" | "Down" => { if ui.focus == .Prompt { recall_input(mut ui, key.name == "Up") } },
+        "Tab" => { if ui.focus == .Prompt { screen_complete(mut ui) } },
+        _ => {},
+    }
+}
+
+test "decode split Unicode, arrow keys, escape and bracketed paste" {
+    let keys = Keys { buf: std.bytes.Bytes.new() }
+    keys.buf.push_byte(206)
+    assert screen_key(mut keys, false).is_none()
+    keys.buf.push_byte(187)
+    keys.buf.push_str("\x1b[")
+    let lambda = screen_key(mut keys, false) ?? Key { name: "None" }
+    assert lambda.value == "λ"
+    assert screen_key(mut keys, false).is_none()
+    screen_compact(mut keys)
+    keys.buf.push_str("B\x1b[200~q\r/quit\x1b[20")
+    assert (screen_key(mut keys, false) ?? Key { name: "None" }).name == "Down"
+    assert screen_key(mut keys, false).is_none()
+    screen_compact(mut keys)
+    keys.buf.push_str("1~\x1b")
+    let paste = screen_key(mut keys, false) ?? Key { name: "None" }
+    assert paste.name == "Paste" && paste.value == "q\n/quit"
+    assert screen_key(mut keys, false).is_none()
+    assert (screen_key(mut keys, true) ?? Key { name: "None" }).name == "Escape"
+}
+
+test "terminal cells clip on grapheme boundaries and reject control characters" {
+    assert std.text.str_width(cell("ℕ∧集合", 5)) == 5
+    assert cell_clip("集合", 3) == "集…"
+    assert cell_clip("éλ⊢", 2) == "é…"
+    assert screen_text("x\x1b[H") == "[hidden unsafe terminal text]"
+    let rows = screen_lines("∧集λ\n\n  ok", 3)
+    assert rows == ["∧集", "λ", "", "  o", "k"]
+}
+
+test "terminal editing keeps the cursor aligned and history restores a draft" {
+    let ui = Screen { rows: 13, cols: 60, color: false, outcomes: Map.new<str, str>(), results: Map.new<str, str>() }
+    ui.history = ["/model", "/settings"]
+    edit_screen(mut ui, .Prompt, "é集λ")
+    edit_key(mut ui, Key { name: "Left" })
+    edit_key(mut ui, Key { name: "Backspace" })
+    assert ui.line == "éλ"
+    edit_key(mut ui, Key { name: "Backspace" })
+    assert ui.line == "λ" && ui.cursor == 0
+    edit_key(mut ui, Key { name: "Up" })
+    assert ui.line == "/settings"
+    edit_key(mut ui, Key { name: "Down" })
+    assert ui.line == "λ"
+    input_line(mut ui, "/work")
+    screen_complete(mut ui)
+    assert ui.line == "/workers "
+}

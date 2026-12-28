@@ -1,0 +1,193 @@
+// In the Python index, similarly stated results and likely proof premises
+// are two different lists. Keep them separate for proof search and combine
+// them only for the public find_lemmas response.
+namespace prover
+
+priv struct EarlierLemma { item: Premise, terms: Vec<str> }
+priv struct Selection { likely: Vec<Premise> = [], related: Vec<Premise> = [] }
+priv struct MatchScore { position: u64, item: Premise, weight: f64, order: u64 }
+
+priv fn earlier_lemmas(above: std.json.Value, before: u64, current: str) -> Vec<EarlierLemma> {
+    let found: Vec<EarlierLemma> = []
+    for row in elements(above) ?? [] {
+        let fields = elements(row) ?? []
+        if fields.len() < 5 { continue }
+        // ProverTool.stated encodes the byte offset as a decimal string.
+        let stop = fields[1].as_u64()
+        if stop.is_none() { stop = try std.num.parse_u64(fields[1].as_str() ?? "") }
+        let .Some(end) = stop else { continue }
+        if end > before { continue }
+        let name = fields[0].as_str() ?? ""
+        if !usable_lemma(name) || name == current { continue }
+        let terms = counted_terms((fields[2].as_str() ?? "").split_whitespace(),
+                                  (fields[3].as_str() ?? "").split_whitespace())
+        let item = Premise { name, score: 0, cited: fields[4].as_str() ?? "" }
+        found.push(EarlierLemma { item, terms })
+    }
+    found
+}
+
+// The imported corpus supplies the frequency estimates. Declarations earlier
+// in this file can participate without changing those estimates.
+priv fn similarity_matches(listing: str, wanted: Vec<str>, statements: bool, local: Vec<EarlierLemma>) -> Vec<NameMatch> {
+    if wanted.is_empty() { return [] }
+    let data = match_terms(listing, wanted, statements)
+    let weights = term_weights(data, true)
+    let avg = average_size(data)
+    score_names(mut data.hits, avg, weights, 400)
+    let best = if data.hits.is_empty() { 0.0 } else { data.hits[0].score }
+    for i in 0..local.len() {
+        let have = if statements { local[i].terms.clone() } else { lemma_words(local[i].item.name) }
+        let shared = 0.0
+        for j in 0..weights.words.len() {
+            if have.contains(weights.words[j]) { shared += weights.values[j] }
+        }
+        if shared <= 0.0 { continue }
+        let score = shared*2.2/(1.3+0.9*have.len().to_f64()/avg)
+        if score > best { best = score }
+        data.hits.push(NameMatch { pos: listing.len()+i, module: "", terms: [], size: have.len(), score })
+    }
+    if best > 0.0 { for h in mut data.hits { h.score = h.score/best } }
+    data.hits
+}
+
+priv fn combine_matches(listing: str, group: Vec<NameMatch>, local: Vec<EarlierLemma>, by_name: bool,
+                        mut known: Map<u64,u64>, mut scores: Vec<MatchScore>, mut signs: Map<str,f64>) {
+    for hit in group {
+        let k = if known.lookup(hit.pos) is .Some(previous) { previous } else {
+            let item = if hit.pos >= listing.len() { local[hit.pos-listing.len()].item.clone() }
+                       else { listed_premise(listing, hit.pos, hit.module) }
+            let n = scores.len()
+            scores.push(MatchScore { position: hit.pos, item, order: n, weight: 0.0 })
+            known.insert(hit.pos, n)
+            n
+        }
+        // The related-proof list discounts the name signal. Ranking useful
+        // premises, on the other hand, gives name evidence its full weight.
+        let name = scores[k].item.name
+        scores[k].weight += if by_name { hit.score/2.0 } else { hit.score }
+        let signal = if by_name { 3.0*hit.score } else { 2.6*hit.score }
+        signs.insert(name.clone(), (signs.lookup(name) ?? 0.0)+signal)
+    }
+}
+
+priv fn related_lemmas(listing: str, q: PremiseQuery, local: Vec<EarlierLemma>, mut signs: Map<str,f64>) -> Vec<Premise> {
+    let known = Map.new<u64,u64>()
+    let scores: Vec<MatchScore> = []
+    let said = similarity_matches(listing, counted_terms(q.says, q.given), true, local)
+    combine_matches(listing, said, local, false, mut known, mut scores, mut signs)
+    let called = similarity_matches(listing, lemma_words(q.name), false, local)
+    combine_matches(listing, called, local, true, mut known, mut scores, mut signs)
+    if scores.is_empty() { return [] }
+    scores.sort_by { a,b =>
+        if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { a.order.cmp(b.order) }
+    }
+    let result: Vec<Premise> = []
+    let votes = Map.new<str,f64>()
+    for i in 0..std.num.min(scores.len(), 60u64) {
+        let row = scores[i]
+        if row.position < listing.len() && result.len() < 40 { result.push(row.item.clone()) }
+        let v = row.weight/scores[0].weight
+        for dep in row.item.cited.split_whitespace() {
+            let prior = votes.lookup(dep) ?? 0.0
+            votes.insert(dep.clone(), prior+v*v)
+        }
+    }
+    for key in votes.keys_view() {
+        let weight = 1.6*std.f64.ln(1.0+(votes.lookup(key) ?? 0.0))
+        signs.insert(key.clone(), (signs.lookup(key) ?? 0.0)+weight)
+    }
+    result
+}
+
+// A second pass counts incoming citations only for candidates. This also
+// recovers provenance for a premise reached solely through another proof.
+priv fn likely_lemmas(listing: str, signs: Map<str,f64>, local: Vec<EarlierLemma>, limit: u64) -> Vec<Premise> {
+    let ranked: Vec<MatchScore> = []
+    let cited = Map.new<str,u64>()
+    let module = ""
+    let pos = 0u64
+    while !signs.is_empty() && pos < listing.len() {
+        let start = pos
+        let end = listing.find_from("\n", start) ?? listing.len()
+        pos = end+1
+        let row = listing[start..end].clone()
+        if row.starts_with("> ") { module = row[2..row.len()].clone(); continue }
+        let parts = row.split("\t")
+        if parts.is_empty() || !indexed_lemma(parts[0]) { continue }
+        if signs.lookup(parts[0]) is .Some(weight) {
+            let item = listed_premise(listing, start, module)
+            ranked.push(MatchScore { position: start, item, weight, order: start })
+        }
+        for dep in (parts.get(3) ?? "").split_whitespace() {
+            if !signs.contains(dep) { continue }
+            let prior = cited.lookup(dep) ?? 0
+            cited.insert(dep.clone(), prior+1)
+        }
+    }
+    for row in mut ranked {
+        let n = cited.lookup(row.item.name) ?? 0
+        row.weight += 0.44*std.f64.ln(1.0+n.to_f64())
+    }
+    for i in 0..local.len() {
+        let weight = (signs.lookup(local[i].item.name) ?? 0.0)+1.3
+        let order = listing.len()+i
+        ranked.push(MatchScore { position: order, item: local[i].item.clone(), weight, order })
+    }
+    ranked.sort_by { a,b =>
+        if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { a.order.cmp(b.order) }
+    }
+    if ranked.len() > limit { ranked.truncate(limit) }
+    [row.item.clone() for row in ranked]
+}
+
+priv fn add_distinct(mut out: Vec<Premise>, item: Premise, limit: u64) {
+    if out.len() >= limit || out.any({ known => known.name == item.name }) { return }
+    out.push(item.clone())
+}
+
+priv fn named_like(listing: str, words: Vec<str>, hypotheses: Vec<str>, limit: u64) -> Vec<Premise> {
+    let plain: Vec<str> = ["eq", "ne", "le", "lt", "add", "sub", "mul", "div", "pow", "sq", "and", "or", "not",
+                 "iff", "exists", "zero", "one", "two", "three", "four"]
+    let all = words.clone()
+    all.append_cloned(hypotheses)
+    let cap = if !all.all({ word => plain.contains(word) }) { limit }
+              else if words.len() > 2 { std.num.min(3u64, limit) } else { 0u64 }
+    if cap == 0 { return [] }
+    let first = if hypotheses.is_empty() { [] } else { rank_words(listing, all, cap) }
+    let second = rank_words(listing, words, cap)
+    let found: Vec<Premise> = []
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i < first.len() { add_distinct(mut found, first[i], cap) }
+        if i < second.len() { add_distinct(mut found, second[i], cap) }
+    }
+    found
+}
+
+priv fn nearby(listing: str, q: PremiseQuery, above: std.json.Value, before: u64, limit: u64) -> Selection {
+    let selected = Selection {}
+    let likely: Vec<Premise> = []
+    if q.parsed {
+        let local = earlier_lemmas(above, before, q.name)
+        let signs = Map.new<str,f64>()
+        selected.related = related_lemmas(listing, q, local, mut signs)
+        likely = likely_lemmas(listing, signs, local, limit)
+    }
+    let n = if limit > 2 { std.num.min(limit-2, likely.len()) } else { 0u64 }
+    for i in 0..n { add_distinct(mut selected.likely, likely[i], limit) }
+    let named = named_like(listing, q.words, q.hypotheses, limit)
+    for item in named { add_distinct(mut selected.likely, item, limit) }
+    for item in likely { add_distinct(mut selected.likely, item, limit) }
+    selected
+}
+
+test "name suggestions alternate between goals with and without local hypotheses" {
+    let (said, given) = goal_vocabulary("a : α\nl : List α\nh✝ : Other\n⊢ a ∈ a :: l")
+    assert said == ["mem"] && given == ["list"]
+    let rows = "> Core\nmem\nList.mem\nmem_left\n"
+    let found = named_like(rows, said, given, 2)
+    assert found.len() == 2 && found[0].name == "List.mem" && found[1].name == "mem"
+    let (terms, assumptions) = goal_vocabulary("s : Set ℕ\n⊢ {x | x ∈ s} ⊆ s")
+    assert terms == ["mem", "subset"] && assumptions == ["set"]
+    assert without_set_binders("n + |m|") == "n + |m|"
+}

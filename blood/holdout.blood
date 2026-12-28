@@ -1,0 +1,165 @@
+namespace prover
+
+priv fn gap_source(source: str, pin: std.json.Value) -> str fails { Problem } {
+    if digest(source) != text(pin, "source_sha256") { fail problem("benchmark source changed") }
+    let declarations = elements(field(pin, "declarations"))?
+    let .Some(last) = field(pin, "header_through").as_u64() else { fail problem("missing evaluation statements") }
+    let n = source.lines().len()
+    if last >= n || declarations.is_empty() { fail problem("missing evaluation statements") }
+    let (through, _) = line_range(source, last+1)?
+    let out = source[0..through].clone()
+    for decl in declarations {
+        let start = count(decl, "start")
+        let end = count(decl, "end")
+        if start <= last || end < start || end > n { fail problem("invalid declaration range") }
+        let (a, _) = line_range(source, start)?
+        let (_, b) = line_range(source, end)?
+        let name = text(decl, "name")
+        let .Ok(pair) = (try source[a..b].split_once(":=")) else { fail problem("missing theorem body") }
+        if name.is_empty() || !pair.before.starts_with("theorem $name ") {
+            fail problem("declaration does not match the pinned header")
+        }
+        out.push("${pair.before}:= by sorry\n\n")
+        last = end
+    }
+    out
+}
+
+priv fn holdout_status(row: std.json.Value, report: std.json.Value, declarations: Vec<std.json.Value>) -> str fails { Problem } {
+    if field(report, "model_calls").as_u64() != .Some(0) { fail problem("holdout isolation check failed") }
+    let evaluation = field(report, "evaluation")
+    for key in ["retrieval", "reuse_proofs", "corpus_growth"] {
+        if field(evaluation, key).as_bool() != .Some(false) { fail problem("holdout isolation check failed") }
+    }
+    let audit = field(row, "check")
+    if !flag(report, "complete") || !flag(audit, "ok") || !flag(audit, "replayed") { return "unresolved" }
+    let expected = [text(d, "name") for d in declarations]
+    let actual: Vec<str> = []
+    for entry in elements(field(audit, "theorems"))? {
+        let parts = text(entry, "name").split(".")
+        actual.push(parts[parts.len()-1].clone())
+    }
+    let gaps = elements(field(field(row, "candidate"), "gaps"))?
+    if actual != expected || expected.len() != gaps.len() || gaps.any({ g => text(g, "status") != "filled" }) {
+        fail problem("replay did not cover the selected declarations")
+    }
+    "verified"
+}
+
+priv fn holdout_environment() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let machine = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "aarch64", .None => "unknown",
+    }
+    let os = match std.os.target() {
+        .Linux => "Linux", .MacOs => "Darwin", .Windows => "Windows", .Wasm => "Wasm",
+    }
+    let n = (read("/proc/cpuinfo") ?? "").count("processor\t")
+    object([("os", string(os)), ("machine", string(machine)), ("cpu_count", if n > 0 { number(n) } else { .Null }),
+            ("lean_num_threads", optional_string(env("LEAN_NUM_THREADS"))), ("solver", string("blood/${version_string()}"))])
+}
+
+priv fn check_holdout_pin(root: str, pin: std.json.Value) needs { Runtime } fails { Problem } {
+    let expected = text(pin, "toolchain")
+    if expected.is_empty() || read("$root/lean-toolchain")?.trim() != expected { fail problem("toolchain changed") }
+    let rev = run_process(root, child_environment(), "git", ["rev-parse", "HEAD"], 15)?
+    if !succeeded(rev) || rev.stdout.trim().is_empty() || rev.stdout.trim() != text(pin, "revision") {
+        fail problem("different project revision")
+    }
+}
+
+priv fn holdout_trial(cli: Cli, pin: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let seconds = numeric(cli, "seconds", 600)?
+    let root = absolute(cli.args[0])?
+    if !trusted_project(root)? { fail problem("holdout requires a trusted project") }
+    check_holdout_pin(root, pin)?
+    let module = text(pin, "module")
+    for part in module.split(".") {
+        if part.is_empty() { fail problem("invalid module name") }
+        let offset = 0u64
+        while offset < part.len() {
+            let ch = std.text.decode_char(part, offset)
+            if !std.text.is_alphanumeric(ch.c) && ch.c != 95 { fail problem("invalid module name") }
+            offset += ch.len
+        }
+    }
+    let path = "$root/${module.replace(".", "/")}.lean"
+    if project_file(root, path)? != path { fail problem("expected a regular project source") }
+    let original = read(path)?
+    let source = gap_source(original, pin)?
+    let base = "$root/.lake/prover"
+    mkdir(base)?
+    if absolute(base)? != base { fail problem("unexpected build directory") }
+    let work = scratch(base)?
+    defer discard_dir(work)
+    let file = "$work/Holdout.lean"
+    save(file, source)?
+    let p = open_project(file, seconds)?
+    defer discard_dir(p.dir)
+    let request = request_for(p, "names", Target { path: file.clone() }, source)?
+    let imports = decode<Vec<str>>(field(tool(p, request)?, "modules"))?
+    if imports.contains(module) { fail problem("evaluation imports its original module") }
+    let hash = digest(source)
+    let task = object([("id", string(module)), ("path", string(file)), ("path_sha256", string(hash)), ("split", string("evaluation"))])
+    let start = std.sys.Clock.now()
+    let options = Options { holdout: true, offline: true, timeout: seconds, deadline: start+seconds*1000000000, max_calls: .Some(0) }
+    let row = merged(task, draft_file(p, p, task, file, "", options)?)
+    check_holdout_pin(root, pin)?
+    if read(path)? != original || read(file)? != source || count(row, "model_calls") != 0 { fail problem("holdout isolation check failed") }
+    let stopped = std.sys.Clock.now() >= options.deadline
+    let extra = object([("termination", if stopped { string("seconds") } else { std.json.Value.Null })])
+    let settings = cli.clone()
+    settings.options.insert("seconds", "$seconds")
+    let report = parse(snapshot([row.clone()], start, !stopped, extra, settings)?)?
+    let status = holdout_status(row, report, elements(field(pin, "declarations"))?)?
+    let audit = field(row, "check")
+    let proofs: Vec<std.json.Value> = []
+    for gap in elements(field(row, "candidate").get("gaps") ?? array([]))? {
+        let info = std.json.object()
+        for key in ["line", "declaration", "status", "proof", "attempts"] {
+            if has_key(gap, key) { info.push(key, field(gap, key)) }
+        }
+        proofs.push(info.finish())
+    }
+    object([("status", string(status)), ("environment", holdout_environment()), ("tactics", encode(hammers())),
+            ("gap_sha256", string(hash)), ("original_module_imported", boolean(false)), ("imports_checked", number(imports.len())),
+            ("model_calls", field(report, "model_calls")), ("wall_seconds", field(report, "wall_seconds")),
+            ("evaluation", field(report, "evaluation")), ("replayed", field(audit, "replayed")),
+            ("theorems", field(audit, "theorems")), ("findings", field(audit, "findings")),
+            ("termination", field(report, "termination")), ("proofs", array(move proofs))])
+}
+
+priv fn run_holdout(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let pin = object([])
+    let answer = try {
+        let path = if has(cli, "pin") { opt(cli, "pin") } else { "${resources()?}/benchmark/projects/batteries.json" }
+        pin = json_document(path)?
+        holdout_trial(cli, pin)?
+    } catch {
+        Problem { message } => object([("status", string("setup_failed")), ("error", string(message))]),
+    }
+    put_line(merged(object([("pin", pin)]), answer).encode())?
+    match text(answer, "status") { "verified" => 0, "unresolved" => 1, _ => 2 }
+}
+
+test "holdout copies only headers from the exact pinned revision" {
+    let body = "import Example\ntheorem first : True := by trivial\ntheorem next : True :=\n  first\n#check next\n"
+    let config = parse(r#"{"header_through":1,"declarations":[{"name":"first","start":2,"end":2},{"name":"next","start":3,"end":4}]}"#)?
+    let pin = merged(config, object([("source_sha256", string(digest(body)))]))
+    assert gap_source(body, pin)? == "import Example\ntheorem first : True := by sorry\n\ntheorem next : True := by sorry\n\n"
+    assert (try gap_source("$body ", pin)).is_err()
+    assert (try gap_source(body, merged(pin, object([("header_through", number(2))])))).is_err()
+}
+
+test "holdout requires coverage, kernel replay and no model or corpus usage" {
+    let report = parse(r#"{"complete":true,"model_calls":0,"evaluation":{"retrieval":false,"reuse_proofs":false,"corpus_growth":false}}"#)?
+    let row = parse(r#"{"check":{"ok":true,"replayed":true,"theorems":[{"name":"Test.first"}]},"candidate":{"gaps":[{"status":"filled"}]}}"#)?
+    let decls: Vec<std.json.Value> = [object([("name", string("first"))])]
+    assert holdout_status(row, report, decls)? == "verified"
+    assert holdout_status(row, merged(report, object([("complete", boolean(false))])), decls)? == "unresolved"
+    assert (try holdout_status(row, report, [])).is_err()
+    assert (try holdout_status(row, merged(report, object([("model_calls", number(1))])), decls)).is_err()
+    for key in ["retrieval", "reuse_proofs", "corpus_growth"] {
+        let changed = merged(field(report, "evaluation"), object([(key.clone(), boolean(true))]))
+        assert (try holdout_status(row, merged(report, object([("evaluation", changed)])), decls)).is_err()
+    }
+}

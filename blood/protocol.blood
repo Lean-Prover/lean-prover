@@ -1,0 +1,167 @@
+// Newline-delimited MCP and native RPC share one tool dispatcher.
+namespace prover
+
+priv fn call_tool(root: str, name: str, args: std.json.Value, access: Options = Options {}, signals: RunSignals = RunSignals {},
+                  writer: McpWriter = McpWriter {})
+    -> std.json.Value needs { Runtime } {
+    let start = std.sys.Clock.now()
+    let result = try { operate(name, args, root, access, signals, writer)? } catch {
+        Problem { message } => object([("error", string(message))]),
+    }
+    tool_response(name, result, start, "")
+}
+
+priv fn tool_response(name: str, result: std.json.Value, start: u64, request_id: str)
+    -> std.json.Value needs { std.sys.Clock } {
+    let ok = !has_key(result, "error") && (name != "validate_proof" || flag(result, "ok"))
+    let reply = std.json.object()
+    reply.push("schema_version", string("1"))
+    reply.push("id", string(if request_id.is_empty() { "$start" } else { request_id.clone() }))
+    reply.push("tool", string(name))
+    reply.push("ok", boolean(ok))
+    reply.push("elapsed_ms", number((std.sys.Clock.now()-start)/1000000))
+    reply.push("result", result)
+    if !ok {
+        reply.push("error", if has_key(result, "error") { field(result, "error") } else { field(result, "reason") })
+    }
+    reply.finish()
+}
+
+priv fn protocol_id(msg: std.json.Value) -> std.json.Value {
+    let id = field(msg, "id")
+    if id.is_number() || id.is_str() { id } else { .Null }
+}
+
+priv fn rpc_error(id: std.json.Value, message: str) -> std.json.Value {
+    object([("id", id.clone()), ("success", boolean(false)), ("error", string(message))])
+}
+
+priv fn rpc(root: str, msg: std.json.Value, access: Options = Options {}) -> std.json.Value needs { Runtime } fails { Problem } {
+    if !msg.is_object() { return rpc_error(.Null, "frame must be a JSON object") }
+    let id = protocol_id(msg)
+    let kind = text(msg, "type")
+    let params = msg.get("params") ?? object([])
+    if !params.is_object() { return rpc_error(id, "params must be a JSON object") }
+    let reply = object([("id", id.clone()), ("success", boolean(true))])
+    match kind {
+        "get_state" => {
+            let state = object([("version", string("0.1.0")), ("sessions_dir", string(sessions_dir())),
+                                ("sessions", encode(session_ids()?))])
+            merged(reply, object([("state", state)]))
+        },
+        "capabilities" => merged(reply, capabilities(access.route.is_some(), access.direct, access.record, access.default_model)),
+        "tools/list" => merged(reply, object([("schemas", field(capabilities(access.route.is_some(), access.direct, access.record, access.default_model), "tools")),
+                                            ("tools", encode([t.name.clone() for t in catalog()]))])),
+        "tools/call" | "prove" => {
+            let name = if kind == "prove" { "prove_theorem" } else { text(params, "name") }
+            if name.is_empty() { return rpc_error(id, "expected params.name and params.arguments") }
+            let args = if kind == "prove" { merged(params, object([]), ["problem_id"]) }
+                       else { params.get("arguments") ?? object([]) }
+            let answer = call_tool(root, name, args, access)
+            let content = if kind == "prove" { field(answer, "result") } else { answer.clone() }
+            merged(content, object([("id", id.clone()), ("success", field(answer, "ok"))]))
+        },
+        _ => rpc_error(id, "unknown type: $kind"),
+    }
+}
+
+priv fn mcp_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let body = object([("code", std.json.Value.from_i64(code)), ("message", string(message))])
+    object([("jsonrpc", string("2.0")), ("id", id.clone()), ("error", body)])
+}
+
+priv fn mcp_one(root: str, msg: std.json.Value, access: Options = Options {}, signals: RunSignals = RunSignals {},
+                  writer: McpWriter = McpWriter {})
+    -> std.json.Value needs { Runtime } {
+    if !msg.is_object() { return mcp_error(.Null, -32600, "a message must be a JSON object") }
+    let id = protocol_id(msg)
+    let method = text(msg, "method")
+    if method.is_empty() { return mcp_error(id, -32600, "missing method") }
+    if !has_key(msg, "id") || method.starts_with("notifications/") { return .Null }
+    let params = if field(msg, "params").is_null() { object([]) } else { field(msg, "params") }
+    if !params.is_object() { return mcp_error(id, -32602, "params must be an object") }
+    let result = match method {
+        "initialize" => {
+            let requested = text(params, "protocolVersion")
+            let version = if requested == "2025-06-18" || requested == "2025-11-25" { requested.clone() } else { "2025-03-26" }
+            let tools = object([("listChanged", boolean(false))])
+            object([("protocolVersion", string(version)), ("serverInfo", server_info()),
+                    ("capabilities", object([("tools", tools)]))])
+        },
+        "ping" => object([]),
+        "tools/list" => object([("tools", field(capabilities(access.route.is_some(), access.direct, access.record, access.default_model), "tools"))]),
+        "tools/call" => {
+            let args = if field(params, "arguments").is_null() { object([]) } else { field(params, "arguments") }
+            if !args.is_object() || !field(params, "name").is_str() {
+                return mcp_error(id, -32602, "expected a tool name and arguments object")
+            }
+            let opts = access.clone()
+            opts.progress_token = field(field(params, "_meta"), "progressToken")
+            let answer = call_tool(root, text(params, "name"), args, opts, signals, writer)
+            let data = field(answer, "result")
+            let content = object([("type", string("text")), ("text", string(data.encode()))])
+            object([("content", array([content])), ("structuredContent", data), ("isError", boolean(!flag(answer, "ok")))])
+        },
+        _ => return mcp_error(id, -32601, "method not found: $method"),
+    }
+    object([("jsonrpc", string("2.0")), ("id", id), ("result", result)])
+}
+
+priv fn rpc_reply(root: str, line: std.bytes.Bytes, access: Options) -> std.json.Value needs { Runtime } {
+    if line.len() > 4194304 { return rpc_error(.Null, "frame too large") }
+    let raw = line.to_str() ?? "{"
+    if raw.trim().is_empty() { return .Null }
+    let .Ok(msg) = (try std.json.decode_value_bytes(raw, 64)) else { return rpc_error(.Null, "parse error") }
+    try { rpc(root, msg, access)? } catch { Problem { message } => rpc_error(protocol_id(msg), message) }
+}
+
+priv fn serve_rpc(root: str, access: Options) needs { Runtime } fails { Problem } {
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    while next_line(mut input)? is .Some(line) {
+        let reply = rpc_reply(root, line, access)
+        if !reply.is_null() { put_line(reply.encode())? }
+    }
+}
+
+priv fn agent_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    if cli.command == "capabilities" {
+        if has(cli, "json") { put_line(capabilities(true, true, true, true).encode())? }
+        else { for t in catalog() { put_line("${t.name}  ${t.description}")? } }
+        return 0
+    }
+    // An inherited provider configuration cannot turn on model calls in an agent server.
+    let access = Options { offline: has(cli, "offline") || enabled("PROVER_OFFLINE") }
+    if has(cli, "model") || has(cli, "provider") || has(cli, "use-model") {
+        if has(cli, "no-model") { fail problem("choose --no-model or a model route") }
+        access = options(cli)?
+        if access.route.is_none() { fail problem("model access needs an enabled model route") }
+    }
+    access.direct = cli.command == "call" || cli.command == "rpc" || cli.command == "mcp"
+    access.record = access.direct && !enabled("PROVER_NO_SESSIONS")
+    access.default_model = access.direct && has(cli, "use-model")
+    let root = absolute(opt(cli, "workspace", "."))?
+    let stat = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => fail problem("invalid workspace") }
+    if !(stat.kind is .Dir) { fail problem("workspace must be a directory") }
+    if cli.command == "codemode" {
+        let file = cli.args.get(0) ?? "-"
+        let script = if file == "-" { stdin_text()? } else { read(file)? }
+        let result = call_tool(root, "code_mode", object([("script", string(script))]), access)
+        put_line(result.encode())?
+        return if flag(result, "ok") { 0 } else { 2 }
+    }
+    if cli.command == "call" {
+        let data = cli.args.get(1) ?? "-"
+        if data == "-" { data = if std.sys.Stdio.is_tty(0) { "{}" } else { stdin_text()? } }
+        if data.is_empty() { data = "{}" }
+        let result = try {
+            call_tool(root, cli.args[0], parse(data)?, access)
+        } catch {
+            Problem { message } => object([("ok", boolean(false)), ("error", string(message))]),
+        }
+        put_line(result.encode())?
+        return if flag(result, "ok") { 0 } else { 2 }
+    }
+    if cli.command == "mcp" { serve_mcp(root, access)? }
+    else { serve_rpc(root, access)? }
+    0
+}

@@ -1,0 +1,212 @@
+// Plan from source without running Lake. Review uses the actual build graph separately.
+namespace prover
+
+priv fn dependency_order(names: Vec<str>, deps: Vec<Vec<str>>) -> Vec<u64> fails { Problem } {
+    let ids = Map.new<str, u64>()
+    let edges: Vec<Vec<u64>> = []
+    let counts: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.trim().is_empty() || ids.contains(name) { fail problem("missing or duplicate task name: $name") }
+        ids.insert(name.clone(), i)
+        edges.push([])
+        counts.push(deps[i].len())
+    }
+    // graphlib registers a node the first time it is named, even when the
+    // first reference is from another task that depends on it.
+    let discovered = Set.new<u64>()
+    for i in 0..names.len() {
+        if discovered.insert(i) && counts[i] == 0 { order.push(i) }
+        for dep in deps[i] {
+            let .Some(index) = ids.lookup(dep) else { fail problem("unknown dependency $dep in ${names[i]}") }
+            if discovered.insert(index) && counts[index] == 0 { order.push(index) }
+            edges[index].push(i)
+        }
+    }
+    let head = 0u64
+    while head < order.len() {
+        let index = order[head]
+        head += 1
+        for user in edges[index] {
+            counts[user] -= 1
+            if counts[user] == 0 { order.push(user) }
+        }
+    }
+    if order.len() != names.len() { fail problem("dependency cycle in project") }
+    order
+}
+
+priv fn aliases(paths: Vec<str>) -> Map<str, u64> {
+    let names = Map.new<str, u64>()
+    for i in 0..paths.len() {
+        let relative = paths[i].strip_suffix(".lean") ?? paths[i].clone()
+        loop {
+            let name = relative.replace("/", ".")
+            let value = if names.contains(name) { paths.len() } else { i }
+            names.insert(move name, value)
+            let .Ok(pair) = try relative.split_once("/") else { break }
+            relative = pair.after.clone()
+        }
+    }
+    names
+}
+
+priv fn import_names(source: str) -> Vec<str> {
+    let imports: Vec<str> = []
+    let active = false
+    let end = 0u64
+    for t in tokens(source) {
+        if source[end..t.start].contains("\n") { active = false }
+        let word = t.word
+        if word == "import" { active = true }
+        else if word == "module" || word == "prelude" || word == "private" || word == "public" || word == "meta" {}
+        else if !active { break }
+        else if word == "." && !imports.is_empty() { imports[imports.len()-1].push(".") }
+        else if !imports.is_empty() && imports[imports.len()-1].ends_with(".") { imports[imports.len()-1].push(word) }
+        else { imports.push(word.replace("«", "").replace("»", "")) }
+        end = t.stop
+    }
+    imports
+}
+
+priv fn may_read(root: str, path: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if permission(policy()?, "read", object([("path", string(path))]), root) == "deny" {
+        fail problem("permission denied for reading $path")
+    }
+}
+
+priv fn project_file(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let path = within_workspace(root, name)?
+    if !path.ends_with(".lean") || path.ends_with("/lakefile.lean") {
+        fail problem("expected a Lean source file in the workspace")
+    }
+    may_read(root, path)?
+    path
+}
+
+priv fn folder_tasks(root: str, folder: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let ids = sources(folder, ".lean", true)?
+    if ids.len() > 10000 { fail problem("too many project files") }
+    let paths = [std.path.relative(root, "$folder/$id") for id in ids]
+    let names = aliases(paths)
+    let items: Vec<std.json.Value> = []
+    for i in 0..ids.len() {
+        let deps: Vec<str> = []
+        let path = project_file(root, paths[i])?
+        for m in import_names(read(path)?) {
+            if names.lookup(m) is .Some(dep) {
+                if dep < ids.len() && !deps.contains(ids[dep]) { deps.push(ids[dep].clone()) }
+            }
+        }
+        deps.sort()
+        items.push(object([("id", string(ids[i])), ("path", string(paths[i])), ("depends_on", encode(deps))]))
+    }
+    items
+}
+
+priv fn task_list(data: std.json.Value, checkpoint: bool) -> Vec<std.json.Value> fails { Problem } {
+    if checkpoint && text(data, "schema_version") != "1" { fail problem("unsupported project checkpoint") }
+    let rows = elements(if data.is_object() { field(data, "tasks") } else { data.clone() })?
+    if rows.is_empty() || rows.len() > 10000 { fail problem("expected between 1 and 10000 tasks") }
+    let ids = Set.new<str>()
+    for row in rows {
+        let id = text(row, "id")
+        if id.trim().is_empty() || !ids.insert(id.clone()) { fail problem("missing or duplicate task ID: $id") }
+        if has_key(row, "depends_on") { let _ = decode<Vec<str>>(field(row, "depends_on"))? }
+    }
+    rows
+}
+
+priv fn json_document(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail problem("cannot stat $path") }
+    if !(stat.kind is .File) || stat.len > 67108864 { fail problem("expected a JSON file up to 64 MiB") }
+    parse(read(path)?)?
+}
+
+priv fn plan_project(input: str, decompose: bool = false) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let root = absolute(".")?
+    let path = within_workspace(root, input)?
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail problem("cannot open $path") }
+    let entries = if stat.kind is .Dir { folder_tasks(root, path)? } else { task_list(json_document(path)?, false)? }
+    if entries.is_empty() { fail problem("no Lean files in $input") }
+    if decompose && !entries.any({ entry => has_key(entry, "statement") }) { fail problem("--decompose requires statements") }
+    let splits = Map.new<str, str>()
+    let tasks: Vec<std.json.Value> = []
+    for entry in entries {
+        let id = text(entry, "id")
+        if has_key(entry, "path") == has_key(entry, "statement") ||
+            (has_key(entry, "against") && !has_key(entry, "path")) { fail problem("expected a path or a statement for $id") }
+        let split = if has_key(entry, "split") { text(entry, "split") } else { "private" }
+        if split != "private" && split != "evaluation" && split != "train" { fail problem("invalid split for $id") }
+        let row = std.json.object()
+        row.push("id", string(id))
+        row.push("depends_on", entry.get("depends_on") ?? array([]))
+        row.push("split", string(split))
+        let groups: Vec<str> = []
+        for key in ["path", "against", "statement", "hint", "passage"] {
+            if !has_key(entry, key) { continue }
+            let value = text(entry, key)
+            if value.trim().is_empty() { fail problem("invalid $key for $id") }
+            row.push(key, string(value))
+            if key == "hint" || key == "passage" { continue }
+            let hash = if key == "statement" { digest(value.trim()) } else {
+                let file = project_file(root, value)?
+                let project = lake_root(file)?
+                if !project.is_empty() { groups.push(move project) }
+                digest(read(file)?)
+            }
+            let pin = "${key}_sha256"
+            if has_key(entry, pin) && text(entry, pin) != hash { fail problem("pinned $key changed for $id") }
+            row.push(pin, string(hash))
+            groups.push(move hash)
+        }
+        if split != "private" {
+            for group in groups {
+                if splits.get_view(group) is .Some(other) && other != split { fail problem("training and evaluation inputs overlap") }
+                splits.insert(group.clone(), split.clone())
+            }
+        }
+        let task = row.finish()
+        if decompose && has_key(entry, "statement") {
+            let parts = conjuncts(text(task, "statement"))
+            if !parts.is_empty() {
+                let ids: Vec<str> = []
+                for j in 0..parts.len() {
+                    let sub = "$id/part-${j+1}"
+                    let details = object([("id", string(sub)), ("parent", string(id)), ("statement", string(parts[j])),
+                                          ("statement_sha256", string(digest(parts[j])))])
+                    let helper = merged(task, details, ["passage"])
+                    tasks.push(move helper)
+                    ids.push(move sub)
+                }
+                task = merged(task, object([("depends_on", encode(ids)), ("parts", encode(ids))]))
+            }
+        }
+        if tasks.len() >= 10000 { fail problem("too many project tasks") }
+        tasks.push(move task)
+    }
+    // Order the complete graph, including expanded parts, before computing
+    // revisions. Independent work can run ahead of a pending parent theorem.
+    let names = [text(t, "id") for t in tasks]
+    let deps: Vec<Vec<str>> = []
+    for task in tasks { deps.push(decode<Vec<str>>(field(task, "depends_on"))?) }
+    let ordered: Vec<std.json.Value> = []
+    let revisions = Map.new<str, str>()
+    for i in dependency_order(names, deps)? {
+        ordered.push(revision_task(tasks[i], deps[i], mut revisions))
+    }
+    ordered
+}
+
+test "derive deterministic order and reject cyclic and missing imports" {
+    let ids: Vec<str> = ["leaf", "root", "other"]
+    let deps: Vec<Vec<str>> = [["root"], [], []]
+    assert dependency_order(ids, deps)? == [1u64, 2u64, 0u64]
+    assert dependency_order(["last", "independent", "first"], [["first"], [], []])? == [2u64, 1u64, 0u64]
+    assert (try dependency_order(["a", "b"], [["b"], ["a"]])).is_err()
+    assert (try dependency_order(["a"], [["unknown"]])).is_err()
+    assert import_names("/- import Ghost -/\nmodule\npublic import A.B C -- import D\nimport E\n\ndef k := \"import F\"") == ["A.B", "C", "E"]
+    let names = aliases(["A/Foo.lean", "B/Foo.lean"])
+    assert names.lookup("Foo") == .Some(2) && names.lookup("B.Foo") == .Some(1)
+}

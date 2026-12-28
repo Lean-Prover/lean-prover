@@ -1,0 +1,242 @@
+namespace prover
+
+priv struct Project {
+    root: str,
+    helper: str,
+    helper_dir: str = "",
+    lean: str,
+    vars: Map<str, str>,
+    setup: LakeSetup,
+    dir: str,
+    timeout: u64,
+}
+
+priv fn parent(path: str) -> str {
+    let dir = std.path.parent(path) ?? ""
+    if dir.is_empty() { "." } else { dir }
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail problem("cannot create directory $path"),
+    }
+}
+
+priv fn scratch(base: str) -> str needs { std.sys.Fs } fails { Problem } {
+    mkdir(base)?
+    let (pid, seed) = std.sys.Fs.temp_seed("prover")
+    let dir = "$base/run-$pid-$seed"
+    try { std.sys.Fs.create_dir_mode(dir, 448)? } catch {
+        std.sys.IoError { .. } => fail problem("cannot create private directory $dir"),
+    }
+    dir
+}
+
+priv fn discard_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(dir)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("prover: cannot remove $dir ($kind)"),
+    }
+}
+
+// Locate the checked-in Lean tool relative to the executable, never a client's workspace.
+priv fn resources() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let root = env("PROVER_ROOT")
+    if !root.is_empty() { return absolute(root)? }
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = parent(exe)
+    for _ in 0..5 {
+        if exists("$dir/agent/leantools/ProverTool.lean") { return dir }
+        dir = parent(dir)
+    }
+    fail problem("set PROVER_ROOT to the lean-prover checkout")
+}
+
+priv fn bundled() -> str needs { Runtime } fails { Problem } {
+    let path = env("PROVER_LEAN_DIR")
+    if !path.is_empty() { return absolute(path)? }
+    absolute("${resources()?}/lean")?
+}
+
+priv fn lake_root(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = absolute(path)?
+    while !dir.is_empty() {
+        if exists("$dir/lakefile.toml") || exists("$dir/lakefile.lean") { return dir }
+        if dir == "/" || dir == "." { break }
+        let up = parent(dir)
+        if up == dir { break }
+        dir = move up
+    }
+    ""
+}
+
+priv fn child_keys() -> Vec<str> {
+    ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+     "TEMP", "TMP", "TMPDIR", "ELAN_HOME", "ELAN_TOOLCHAIN", "ELAN_RECURSION_COUNT",
+     "LEAN", "LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_AR", "LEAN_CC",
+     "LEAN_NUM_THREADS", "LAKE", "LAKE_HOME", "LAKE_PKG_URL_MAP", "LD_LIBRARY_PATH",
+     "DYLD_LIBRARY_PATH"]
+}
+
+priv fn child_environment() -> Map<str, str> needs { std.sys.Env } {
+    let vars = Map.new<str, str>()
+    for key in child_keys() {
+        if std.sys.Env.var(key) is .Some(value) { vars.insert(key.clone(), value.clone()) }
+    }
+    vars
+}
+
+priv fn succeeded(out: std.sys.Output) -> bool {
+    out.status is .Code { code: 0 } && !out.timed_out
+}
+
+priv fn detail(out: std.sys.Output) -> str {
+    let msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+    if msg.is_empty() { return "process exited (${out.status})" }
+    msg[0..msg.floor_char_boundary(std.num.min(msg.len(), 1800))].clone()
+}
+
+priv fn process_command(root: str, vars: Map<str, str>, program: str, args: Vec<str>, timeout: u64,
+                        extra: str = "") -> std.sys.Command needs { Runtime } fails { Problem } {
+    let sandbox = env("PROVER_SANDBOX").trim().lower()
+    let cmd = std.sys.command(program)
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.timeout_ns = timeout * 1000000000
+    let entries: Vec<str> = []
+    for key in vars.keys_view() {
+        if key != "LEAN_PATH" || extra.is_empty() {
+            entries.push("$key=${vars.lookup(key) ?? ""}")
+        }
+    }
+    if !extra.is_empty() {
+        let original = vars.lookup("LEAN_PATH") ?? ""
+        entries.push(if original.is_empty() { "LEAN_PATH=$extra" } else { "LEAN_PATH=$extra:$original" })
+    }
+    cmd.env = .Some(move entries)
+    if !sandbox.is_empty() && sandbox != "off" && sandbox != "none" && sandbox != "0" {
+        if sandbox != "strict" && sandbox != "bwrap" && sandbox != "auto" {
+            fail problem("unsupported PROVER_SANDBOX mode: $sandbox")
+        }
+        if root == "/" || root == env("HOME") { fail problem("sandbox needs a project directory") }
+        let elan = std.sys.Env.var_non_empty("ELAN_HOME") ?? "${env("HOME")}/.elan"
+        let flags: Vec<str> = ["--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+                     "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+        for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache", elan,
+                    "${resources()?}/agent/leantools", root.clone()] {
+            if exists(dir) { flags.append_move(["--ro-bind", dir.clone(), dir.clone()]) }
+        }
+        let build = "$root/.lake"
+        mkdir(build)?
+        if absolute(build)? != build { fail problem("sandbox refuses symlink $build") }
+        flags.append_move(["--bind", build.clone(), build.clone(), "--chdir", root.clone(), "--", program.clone()])
+        flags.append_cloned(args)
+        cmd.program = "bwrap"
+        cmd.args = move flags
+    }
+    cmd
+}
+
+priv fn run_process(root: str, vars: Map<str, str>, program: str, args: Vec<str>, timeout: u64,
+                    extra: str = "") -> std.sys.Output needs { Runtime } fails { Problem } {
+    let cmd = process_command(root, vars, program, args, timeout, extra)?
+    let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail problem("cannot start ${cmd.program} in $root"),
+    }
+    if output.timed_out { fail problem("$program timed out after $timeout seconds") }
+    output
+}
+
+priv fn open_project(file: str, timeout: u64 = 600) -> Project needs { Runtime } fails { Problem } {
+    let base = bundled()?
+    let root = if file.is_empty() { base.clone() } else { lake_root(file)? }
+    if root.is_empty() { root = base.clone() }
+    let helper = absolute("${resources()?}/agent/leantools/ProverTool.lean")?
+    let vars = child_environment()
+    let lake = run_process(root, vars, "lake", ["env"], timeout)?
+    if !succeeded(lake) { fail problem("lake env failed in $root: ${lake.stderr.trim()}") }
+    let allowed = child_keys()
+    let found = false
+    for row in lake.stdout.lines() {
+        if (try row.split_once("=")) is .Ok(pair) {
+            if allowed.contains(pair.before) {
+                vars.insert(pair.before.clone(), pair.after.clone())
+                if pair.before == "LEAN" { found = true }
+            }
+        }
+    }
+    let lean = vars.lookup("LEAN") ?? ""
+    if !found || lean.is_empty() { fail problem("lake env did not report LEAN in $root") }
+    let setup = lake_setup(file, root, base, timeout, false)?
+    let dir = scratch("$root/.lake/prover")?
+    let project = Project { root, helper, lean, vars, setup, dir, timeout }
+    errdefer discard_dir(project.dir)
+    cached_helper(mut project)?
+    project
+}
+
+priv fn lake_setup(file: str, root: str, base: str, timeout: u64, named: bool)
+    -> LakeSetup needs { Runtime } fails { Problem } {
+    let setup = read_setup(r#"{"isModule":false,"importArts":{},"dynlibs":[],"plugins":[],"options":{}}"#)?
+    if file.ends_with(".lean") && (named || root != base) {
+        let output = run_process(root, child_environment(), "lake", ["setup-file", absolute(file)?, "--no-build"], timeout)?
+        if !succeeded(output) { fail problem("run lake build in $root first: ${detail(output)}") }
+        setup = setup_json(output.stdout)?
+    }
+    setup
+}
+
+priv fn tool_paths(p: Project, request: std.json.Value) -> (str, str) needs { std.sys.Fs } fails { Problem } {
+    let input = "${p.dir}/request.json"
+    let output = "${p.dir}/response.json"
+    save(input, request.encode())?
+    if exists(output) {
+        try { std.sys.Fs.remove(output)? } catch {
+            std.sys.IoError { .. } => fail problem("cannot clear old Lean response"),
+        }
+    }
+    (input, output)
+}
+
+priv fn tool_reply(output: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let answer = parse(read(output)?)?
+    if !answer.is_object() { fail problem("invalid Lean response") }
+    if answer.get_view("error").is_some() { fail problem("Lean: ${text(answer, "error")}") }
+    answer
+}
+
+priv fn tool(p: Project, request: std.json.Value, extra: str = "") -> std.json.Value needs { Runtime } fails { Problem } {
+    let (input, output) = tool_paths(p, request)?
+    let result = run_process(p.root, p.vars, p.lean, ["--run", p.helper.clone(), input, output.clone()], p.timeout, helper_search(p, extra))?
+    if !succeeded(result) || !exists(output) { fail problem("Lean did not answer: ${detail(result)}") }
+    tool_reply(output)?
+}
+
+test "host process receives only the selected environment and literal arguments" {
+    provide { std.sys.Host } {
+        let vars = Map.new<str, str>()
+        vars.insert("INPUT", "abc=123")
+        let out = run_process("/", vars, "/usr/bin/env", [], 5)?
+        assert succeeded(out)
+        assert out.stdout.trim() == "INPUT=abc=123"
+    }
+}
+
+priv fn setup_json(output: str) -> LakeSetup fails { Problem } {
+    let start = 0u64
+    while start < output.len() {
+        if output.byte(start) == 123 {
+            let stop = output.rfind("}") ?? start
+            if stop > start { return read_setup(output[start..stop+1])? }
+            break
+        }
+        start = (output.find_from("\n", start) ?? output.len()) + 1
+    }
+    fail problem("expected JSON from lake setup-file")
+}
+
+test "parse compact and multiline Lake setup after an informational message" {
+    let setup = setup_json("Lake: ready\n{\n  \"options\": {},\n  \"name\": \"Example\"\n}\n")?
+    assert text(setup.meta, "name") == "Example"
+    assert field(setup_json("{\"options\":{}}")?.meta, "options").is_object()
+    assert (try setup_json("incomplete\n{")).is_err()
+}

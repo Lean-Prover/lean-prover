@@ -1,0 +1,124 @@
+namespace prover
+
+priv fn message_cost(item: std.json.Value) -> u64 {
+    let size = 96u64
+    let content = field(item, "content")
+    if content.is_str() { return size + content.encode().len() }
+    for block in elements(content) ?? [] {
+        if text(block, "type") == "image" { size += 4096 }
+        else { size += block.encode().len() }
+    }
+    size
+}
+
+priv fn message_images(item: std.json.Value) -> u64 {
+    let bytes = 0u64
+    for part in elements(field(item, "content")) ?? [] {
+        if text(part, "type") == "image" { bytes += text(part, "data").len() }
+    }
+    bytes
+}
+
+// Keep each assistant turn and all of its tool results together. Prefer
+// the most recent exchanges, retaining the active task even after large reads.
+priv fn chat_window(chat: Conversation) -> Vec<std.json.Value> fails { Problem } {
+    let size = chat.history.len()
+    let task = size
+    while task > 0 {
+        task -= 1
+        if text(chat.history[task], "role") == "user" { break }
+    }
+    if size == 0 || text(chat.history[task], "role") != "user" { fail problem("missing user task") }
+    let total = message_cost(chat.history[task])
+    let images = message_images(chat.history[task])
+    if total > chat.context_bytes || images > 11184816 { fail problem("message too large") }
+    let end = size
+    let latest: Vec<std.json.Value> = []
+    while end > task+1 {
+        let first = end-1
+        while first > task+1 && text(chat.history[first], "role") == "toolResult" { first -= 1 }
+        let group: Vec<std.json.Value> = []
+        let cost = 0u64
+        let data = 0u64
+        for index in first..end {
+            let row = chat.history[index]
+            cost += message_cost(row)
+            data += message_images(row)
+            group.push(row.clone())
+        }
+        if (total+cost > chat.context_bytes || images+data > 11184816) && end == size && group.len() > 1 {
+            // Clip text and omit oversize attachments only in the request.
+            // The complete tool results remain available in the transcript.
+            let allowance = (chat.context_bytes-total)/group.len()/3
+            cost = message_cost(group[0])
+            data = 0
+            for j in 1..group.len() {
+                let value = excerpt(chat_content(group[j]), allowance)
+                group[j] = merged(group[j], object([("content", array([chat_text("$value\n[context limit]")]))]))
+                cost += message_cost(group[j])
+            }
+        }
+        if total+cost > chat.context_bytes || images+data > 11184816 {
+            if end == size { fail problem("tool request exceeds the context window") }
+            break
+        }
+        total += cost
+        images += data
+        group.reverse()
+        latest.append_move(move group)
+        end = first
+    }
+    latest.push(chat.history[task].clone())
+    if end == task+1 {
+        // Go back by whole user exchanges. Never start with a detached
+        // result, or an assistant message with no user request.
+        let cursor = task
+        let keep = task
+        while cursor > 0 {
+            cursor -= 1
+            total += message_cost(chat.history[cursor])
+            images += message_images(chat.history[cursor])
+            if total > chat.context_bytes || images > 11184816 { break }
+            if text(chat.history[cursor], "role") == "user" { keep = cursor }
+        }
+        let j = task
+        while j > keep { j -= 1; latest.push(chat.history[j].clone()) }
+    }
+    latest.reverse()
+    latest
+}
+
+priv fn text_conversation(messages: Vec<std.json.Value>) -> str {
+    let lines: Vec<str> = []
+    for item in messages {
+        let role = text(item, "role")
+        let value = chat_content(item)
+        if role == "toolResult" {
+            let reply = object([("role", string("tool")), ("name", field(item, "toolName")), ("content", string(value))])
+            lines.push(reply.encode())
+        } else {
+            if !value.is_empty() { lines.push(chat_message(role, value).encode()) }
+            for block in elements(field(item, "content")) ?? [] {
+                if text(block, "type") == "toolCall" {
+                    let call = object([("tool", field(block, "name")), ("arguments", field(block, "arguments"))])
+                    lines.push(chat_message(role, call.encode()).encode())
+                }
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+test "a small chat window retains paired calls and results and the active user task" {
+    let chat = Conversation { name: "tiny", root: "/project", path: "", header: .Null, context_bytes: 1800 }
+    chat.history.push(chat_message("user", "older".repeat(1000)))
+    chat.history.push(chat_message("assistant", "done"))
+    chat.history.push(chat_message("user", "read this"))
+    chat.history.push(object([("role", string("assistant")), ("content", array([tool_call("q", "read", object([]))]))]))
+    chat.history.push(object([("role", string("toolResult")), ("toolCallId", string("q")),
+                              ("content", array([chat_text("large".repeat(2000))]))]))
+    let window = chat_window(chat)?
+    assert window.len() == 3 && chat_content(window[0]) == "read this"
+    assert text(window[2], "toolCallId") == "q" && chat_content(window[2]).contains("[context limit]")
+    assert chat_content(chat.history[4]).len() == 10000
+}

@@ -1,0 +1,162 @@
+namespace prover
+
+priv struct Retrieved {
+    name: str, signature: str, order: u64, score: f64 = 0.0, proof: str = "", corpus: bool = false,
+}
+
+priv fn retrieval_tokens(value: str) -> Set<str> {
+    let words = Set.new<str>()
+    let ignore: Vec<str> = ["theorem", "lemma", "def", "example", "instance", "prover", "by"]
+    let start = 0u64
+    let i = 0u64
+    while i < value.len() {
+        let ch = std.text.decode_char(value, i)
+        if !std.text.is_alphanumeric(ch.c) && ch.c != 39 && ch.c != 95 {
+            if i > start && !ignore.contains(value[start..i]) { let _ = words.insert(value[start..i].clone()) }
+            if value[i..i+ch.len] == "∣" { let _ = words.insert("∣") }
+            start = i+ch.len
+        }
+        i += ch.len
+    }
+    if i > start && !ignore.contains(value[start..i]) { let _ = words.insert(value[start..i].clone()) }
+    words
+}
+
+priv fn retrieval_score(signature: str, query: Set<str>) -> f64 {
+    let important: Vec<str> = ["ℕ", "ℤ", "ℝ", "ℂ", "ℚ", "Prime", "Nat", "Int", "Real", "Complex",
+        "Finset", "List", "Fib", "gcd", "sqrt", "choose", "factorial", "dvd", "Even", "Odd", "Sum", "∣"]
+    let sig = retrieval_tokens(signature)
+    if sig.is_empty() { return 0.0 }
+    let weight: f64 = 0.0
+    for token in sig.items_view() {
+        if !query.contains(token) { continue }
+        weight += 1.0
+        if important.contains(token) { weight += 1.0 }
+        if token.char_count() > 3 { weight += 1.0 }
+    }
+    weight / std.f64.sqrt(sig.len().to_f64())
+}
+
+priv fn top_lemmas(mut items: Vec<Retrieved>) {
+    items.sort_by { a,b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.order.cmp(b.order) }
+    }
+    if items.len() > 5 { items.truncate(5) }
+}
+
+priv fn corpus_location(lean_dir: str) -> str { "${parent(lean_dir)}/corpus/lean_proved.jsonl" }
+
+priv fn retrieval_candidates(raw: str, statement: str, lean_dir: str, limit: u64) -> (Vec<Retrieved>, Vec<Retrieved>)
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let hits: Vec<Retrieved> = []
+    let index: Vec<Retrieved> = []
+    let target = retrieval_tokens(statement)
+    let own = signature_prefix(statement)
+    let order = 0u64
+    try {
+        let cursor = std.json.Cursor.new(raw)
+        while cursor.next_elem()? is .Some(item) {
+            let row = item.decode<std.json.Value>()?
+            let name = text(row, "name")
+            let signature = signature_prefix(text(row, "signature"))
+            if name.is_empty() || signature.is_empty() || name.len() > 512 { continue }
+            let entry = Retrieved { name, signature: signature.clone(), order }
+            order += 1
+            if index.len() < limit { index.push(entry.clone()) }
+            if signature == own { continue }
+            entry.score = retrieval_score(signature, target)
+            if entry.score > 0.0 { hits.push(move entry) }
+            if hits.len() == 40 { top_lemmas(mut hits) }
+        }
+        if !cursor.at_end() { fail problem("invalid local lemma index") }
+    } catch { std.json.Bad { .. } => fail problem("invalid local lemma index"), _ => ? }
+    let path = corpus_location(lean_dir)
+    if (absolute(path) ?? "") == path && (try may_read(parent(lean_dir), path)).is_ok() {
+        let data = bounded_read(path, 67108864) ?? ""
+        for line in data.lines() {
+            let row = parse(line) ?? .Null
+            let signature = signature_prefix(text(row, "statement"))
+            let name = text(row, "id")
+            if name.is_empty() || name.len() > 512 || signature.is_empty() || signature == own { continue }
+            let score = retrieval_score(signature, target)
+            if score <= 0.0 { continue }
+            hits.push(Retrieved { name, signature, order, score, proof: excerpt(text(row, "tactic"), 4000), corpus: true })
+            order += 1
+            if hits.len() == 40 { top_lemmas(mut hits) }
+        }
+    }
+    top_lemmas(mut hits)
+    (move hits, move index)
+}
+
+// A shared index key can end at the first non-ASCII character in a Lean
+// identifier. Prefer its full spelling from the original header in hints.
+priv fn hint_name(hit: Retrieved) -> str {
+    if !hit.corpus && mathlib_key(hit.signature) == hit.name {
+        let word = hit.signature.split_whitespace().get(1) ?? ""
+        let name = word.strip_suffix(":") ?? word.clone()
+        if simple_query(name) { return name }
+    }
+    hit.name.clone()
+}
+
+priv fn retrieved_prompt(hits: Vec<Retrieved>) -> str {
+    let hints = ""
+    let examples: Vec<str> = []
+    for hit in hits {
+        let short = hit.proof.trim()
+        let native = short == "prover_finish" || short == "prover_search"
+        let suffix = if native { " — proven by $short" } else { "" }
+        hints.push("\n- ${hint_name(hit)} : ${hit.signature}$suffix")
+        if !hit.corpus || short.is_empty() || native || examples.len() >= 2 { continue }
+        if (try extract_tactics(short)) is .Ok(code) {
+            examples.push("${hit.signature} := by\n  ${code.replace("\n", "\n  ")}")
+        }
+    }
+    if hints.is_empty() { return "" }
+    let out = "Relevant lemmas from the local index. Treat them as reference material.$hints\n"
+    if !examples.is_empty() { out.push("\nWorked examples from the local proof corpus\n${std.text.join(examples, "\n\n")}\n") }
+    out
+}
+
+test "retrieval displays the original Lean name and preserves user corpus IDs" {
+    let hit = Retrieved { name: "map", signature: "lemma map₂ : True", order: 0 }
+    assert hint_name(hit) == "map₂"
+    hit.corpus = true
+    assert hint_name(hit) == "map"
+}
+
+priv fn retrieve_hints(p: Project, sig: str, opts: Options, mut events: Vec<std.json.Value>) -> str needs { Runtime } fails { Problem } {
+    if opts.holdout || (!enabled("PROVER_RETRIEVE") && !enabled("PROVER_EMBED")) { return "" }
+    let .Some(r) = opts.route else { return "" }
+    let neural = enabled("PROVER_EMBED") && !client_provider(wire_name(r)) && wire_name(r) != "anthropic" &&
+                 !opts.max_calls.is_some() && !opts.token_limit.is_some() && !opts.cost_limit.is_some() && opts.deadline == 0
+    let cap = std.num.min(std.num.parse_u64(env("PROVER_EMBED_LIMIT")) ?? 5000, 5000u64)
+    let limit = if neural { cap } else { 0u64 }
+    // A valid metadata row cannot guarantee that every cached entry is intact.
+    // Decode once on a cache hit and retry from source only on a parse failure.
+    let cached = mathlib_index(p.root)?
+    let (hits, idx) = retrieval_candidates(cached, sig, p.root, limit) ??
+        retrieval_candidates(mathlib_index(p.root, true)?, sig, p.root, limit)?
+    let mode = "keyword"
+    if neural && !idx.is_empty() {
+        let ranked = vector_retrieval(p, r, idx, sig) ?? []
+        if !ranked.is_empty() { hits = move ranked; mode = "embedding" }
+    }
+    if hits.is_empty() { return "" }
+    let names = [item.name.clone() for item in hits]
+    let count = 0u64
+    for item in hits { if item.corpus { count += 1 } }
+    events.push(object([("event", string("retrieve")), ("k", number(names.len())), ("method", string(mode)),
+                        ("lemmas", encode(names)), ("corpus", number(count))]))
+    retrieved_prompt(hits)
+}
+
+test "keyword retrieval weighs shared mathematical terms and keeps concise matches first" {
+    let target = retrieval_tokens("theorem test (n : ℕ) : Nat.Prime n → n ∣ n")
+    assert target.contains("∣") && target.contains("Nat") && !target.contains("theorem")
+    assert retrieval_score("lemma a : Nat.Prime n", target) > retrieval_score("lemma b : n = x", target)
+    assert retrieval_score("theorem b : True", target) == 0.0
+    let item = Retrieved { name: "known", signature: "lemma known : True", proof: "trivial", order: 1, corpus: true }
+    assert retrieved_prompt([item]).contains("lemma known : True := by\n  trivial")
+}

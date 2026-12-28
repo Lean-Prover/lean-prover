@@ -1,0 +1,285 @@
+namespace prover
+
+priv fn diagnose(path: str, args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let original = require_base(path, text(args, "base_sha256"))?
+    let source = field(args, "source").as_str() ?? original.clone()
+    let p = open_project(path, positive(args, "seconds", 120))?
+    defer discard_dir(p.dir)
+    let messages = compile(p, p.dir, source)?
+    if read(path)? != original { fail problem("source changed during diagnostics") }
+    let ok = !messages.any({ m => text(m, "severity") == "error" })
+    object([("compiled", boolean(ok)), ("messages", array(move messages)), ("base_sha256", string(digest(original))),
+            ("sha256", string(digest(source)))])
+}
+
+priv fn validate_proof(args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let source = text(args, "lean_code")
+    let statement = text(args, "statement")
+    if source.trim().is_empty() { fail problem("empty Lean source") }
+    guard_source(source, true)?
+    let expected: Option<str> = .None
+    if !statement.is_empty() {
+        guard_source(statement, false)?
+        expected = .Some("${header()}${signature(statement)?}\n  sorry\n")
+    }
+    let p = open_project("")?
+    defer discard_dir(p.dir)
+    let report = verify(p, "Proof.lean", source, expected)?
+    let reason = if report.ok { "audit passed" } else { report.findings[0].text.clone() }
+    object([("ok", boolean(report.ok)), ("reason", string(reason)), ("axioms_found", encode(report.axioms)),
+            ("check", encode(report))])
+}
+
+priv fn prove_tool(args: std.json.Value, opts: Options, signals: RunSignals = RunSignals {}, writer: McpWriter = McpWriter {}) -> std.json.Value needs { Runtime } fails { Problem } {
+    let statement = text(args, "statement").trim()
+    if statement.is_empty() { fail problem("statement is required") }
+    let hash = digest(statement)
+    if has_key(args, "statement_sha256") && text(args, "statement_sha256") != hash {
+        fail problem("reviewed statement has changed")
+    }
+    let run = prove(statement, opts, "proof", signals, writer)
+    if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+    let session = session_id(run.session)
+    let extra = object([("statement_sha256", string(hash)), ("proof", string(run.proof)), ("session", optional_string(session))])
+    if run.refutation.is_object() {
+        extra = merged(extra, object([("counterexample", run.refutation.clone())]))
+    }
+    merged(payload(run, opts), extra, ["false"])
+}
+
+priv fn benchmark_tool(args: std.json.Value, opts: Options, signals: RunSignals, writer: McpWriter) -> std.json.Value needs { Runtime } fails { Problem } {
+    let bench = absolute("${resources()?}/benchmark")?
+    let file = text(args, "problems")
+    let path = if file.is_empty() { benchmark_path()? } else { file.strip_prefix("benchmark/") ?? file.clone() }
+    let resolved = within_workspace(bench, path)?
+    let problems = problem_set(resolved, read(resolved)?)?
+    let results: Vec<std.json.Value> = []
+    let score = 0u64
+    for item in problems {
+        if results.len() == positive(args, "limit", 5) { break }
+        if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+        let run = prove(text(item, "statement"), opts, text(item, "id"), signals, writer)
+        if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+        report_progress(opts, signals, writer, "${text(item, "id")}: ${outcome(run)}")
+        if !run.proof.is_empty() { score += 1 }
+        let row = object([("id", field(item, "id")), ("proved", boolean(!run.proof.is_empty())), ("steps", number(run.budget.calls))])
+        if !run.error.is_empty() { row = merged(row, object([("error", string(run.error))])) }
+        results.push(move row)
+    }
+    object([("score", number(score)), ("total", number(results.len())), ("results", array(move results))])
+}
+
+priv fn build_project(path: str, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    if lake_root(path)? != path { fail problem("expected a Lake project directory") }
+    let out = run_process(path, child_environment(), "lake", ["build"], timeout)?
+    let code = match out.status { .Code { code } => number(code.to_u64()), _ => std.json.Value.Null }
+    object([("ok", boolean(succeeded(out))), ("status", string(if succeeded(out) { "passed" } else { "failed" })),
+            ("stdout", string(out.stdout)), ("stderr", string(out.stderr)), ("exit_code", code)])
+}
+
+priv fn checked_args(name: str, args: std.json.Value, root: str, models: bool = false, writes: bool = false) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let resolved = validate_arguments(name, args, models, writes)?
+    for key in ["path", "against"] {
+        if has_key(args, key) {
+            let path = within_workspace(root, text(args, key))?
+            if name != "project_status" && name != "build_project" && name != "compare_challenge" && !path.ends_with(".lean") {
+                fail problem("expected a .lean file")
+            }
+            resolved = merged(resolved, object([(key.clone(), string(path))]))
+        }
+    }
+    authorize(name, resolved, root)?
+    resolved
+}
+
+priv fn operate(name: str, original: std.json.Value, root: str, access: Options = Options {}, signals: RunSignals = RunSignals {}, writer: McpWriter = McpWriter {})
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+    let args = checked_args(name, original, root, access.route.is_some(), access.direct)?
+    report_progress(access, signals, writer, "started")
+    if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+    let auto_model = access.direct && name == "prove_theorem" && access.default_model && !has_key(args, "use_model")
+    let opts = if flag(args, "use_model") || auto_model || (name == "benchmark_score" && access.direct) {
+        access.clone()
+    } else { Options { offline: access.offline } }
+    opts.progress_token = access.progress_token.clone()
+    opts.record = access.direct && access.record && (name == "prove_theorem" || name == "benchmark_score")
+    if name == "fill_gaps" { opts.max_steps = 8 }
+    if has_key(args, "max_steps") { opts.max_steps = count(args, "max_steps") }
+    opts.max_calls = field(args, "max_model_calls").as_u64()
+    opts.token_limit = field(args, "token_budget").as_u64()
+    opts.cost_limit = field(args, "cost_budget_usd").as_f64()
+    opts.reserve_input = flag(args, "reserve_input")
+    opts.hint = text(args, "hint")
+    if has_key(args, "seconds") {
+        opts.timeout = count(args, "seconds")
+        opts.deadline = std.sys.Clock.now()+opts.timeout*1000000000
+    }
+    if has_key(args, "goal_feedback") { opts.feedback = flag(args, "goal_feedback") }
+    let path = text(args, "path")
+    let chosen = Target { path: path.clone(), decl: text(args, "declaration"), line: count(args, "line") }
+    match name {
+        "problems" => object([("problems", array(load_problems(read(benchmark_path()?)?, false, text(args, "difficulty"))?))]),
+        "prove_theorem" => metered_result(prove_tool(args, opts, signals, writer)?, opts),
+        "formalize" => formalize(text(args, "text"), access, positive(args, "max_attempts", 4))?,
+        "loogle_search" => loogle_search(text(args, "query"), positive(args, "limit", 5), access.offline)?,
+        "compare_challenge" => compare_challenge(path, positive(args, "seconds", 300))?,
+        "validate_proof" => validate_proof(args)?,
+        "benchmark_score" => benchmark_tool(args, opts, signals, writer)?,
+        "disprove" => {
+            let results = disprove(text(args, "statement"), 2000, 600, false)?
+            results[0].clone()
+        },
+        "check_file" => encode(check_file(path, text(args, "against"), true, 600)?),
+        "fill_gaps" => {
+            let write = flag(args, "write")
+            if write {
+                if !access.direct || !trusted_project(root)? { fail problem("writing requires a trusted direct request") }
+                may_write(path)?
+            }
+            let patch = fill(chosen, opts, text(args, "base_sha256"), signals, writer)?
+            if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+            let timeout = opts.deadline > 0 && std.sys.Clock.now() >= opts.deadline
+            let changed = patch.source != patch.original
+            let written = write && changed && !timeout
+            if written {
+                authorize(name, args, root)?
+                if within_workspace(root, path)? != path || !trusted_project(root)? { fail problem("workspace changed during verification") }
+                save_patch(patch, path)?
+            }
+            metered_result(preview(patch, written), opts)
+        },
+        "try_proofs" => try_proofs(chosen, args)?,
+        "proof_steps" => object([("proofs", encode(steps(chosen, 600)?))]),
+        "shorten_proofs" => preview(shorten(chosen, positive(args, "seconds", 60), 1200)?),
+        "review_patch" => if flag(args, "dependents") { review_dependents(args, root)? }
+                          else { preview(review_patch(path, text(args, "source"), text(args, "base_sha256"), 600, text(args, "repair_declaration"))?) },
+        "refactor" => match text(args, "action") {
+            "rename_project" => rename_request(args, root)?,
+            "format" => preview(format_file(path, positive(args, "width", 100), chosen.decl, 600, text(args, "base_sha256"))?),
+            _ => preview(refactor_patch(path, args)?),
+        },
+        "project_status" => encode(project_status(path, 300)?),
+        "diagnostics" => diagnose(path, args)?,
+        "inspect_position" => inspect_position(path, args)?,
+        "build_project" => build_project(path, positive(args, "seconds", 300))?,
+        "find_lemmas" => find_lemmas(path, text(args, "query"), positive(args, "limit", 8))?,
+        "code_mode" => code_mode(text(args, "script"), root, access, signals, writer)?,
+        "workflow" => workflow(field(args, "steps"), root, access, signals, writer)?,
+        _ => fail problem("unknown tool: $name"),
+    }
+}
+
+// Resolve views before copying. A repeated reference can otherwise multiply a
+// single large response by the node count before the final size check.
+priv fn ref_value(value: std.json.Value, parts: Vec<str>, at: u64, mut bytes: u64) -> std.json.Value fails { Problem } {
+    if at == parts.len() {
+        let size = value.encode().len()
+        if size > bytes { fail problem("workflow arguments too large") }
+        bytes -= size
+        return value.clone()
+    }
+    let key = parts[at]
+    if value.is_array() {
+        if value.at_view(std.num.parse_u64(key) ?? value.len()) is .Some(child) {
+            return ref_value(child, parts, at+1, mut bytes)?
+        }
+    } else if value.get_view(key) is .Some(child) {
+        return ref_value(child, parts, at+1, mut bytes)?
+    }
+    fail problem("invalid workflow field $key")
+}
+
+priv fn resolve_refs(value: std.json.Value, previous: Vec<std.json.Value>, depth: u64, mut budget: u64,
+                     mut bytes: u64) -> std.json.Value fails { Problem } {
+    if depth >= 32 || budget == 0 { fail problem("workflow arguments exceed limits") }
+    budget -= 1
+    if value.len() == 1 && has_key(value, "$$ref") {
+        let parts = text(value, "$$ref").split(".")
+        if parts.is_empty() || parts.len() > 32 { fail problem("expected a step reference with at most 32 parts") }
+        let index = std.num.parse_u64(parts[0]) ?? previous.len()
+        if index >= previous.len() { fail problem("invalid workflow reference") }
+        return ref_value(previous[index], parts, 1, mut bytes)?
+    }
+    if value.is_array() || value.is_object() {
+        let overhead = 2 + std.num.max(value.len(), 1u64) - 1
+        if overhead > bytes || value.len() > budget { fail problem("workflow arguments exceed limits") }
+        bytes -= overhead
+    }
+    if value is .List { items } {
+        let output: Vec<std.json.Value> = []
+        for i in 0..items.len() { output.push(resolve_refs(items.get(i), previous, depth+1, mut budget, mut bytes)?) }
+        return array(move output)
+    }
+    if value is .Object { keys, values } {
+        let output = std.json.object()
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let size = std.json.encode(key).len()+1
+            if size > bytes { fail problem("workflow arguments too large") }
+            bytes -= size
+            output.push(key, resolve_refs(values.get(i), previous, depth+1, mut budget, mut bytes)?)
+        }
+        return output.finish()
+    }
+    ref_value(value, [], 0, mut bytes)?
+}
+
+test "workflow references charge the expanded JSON size before copying each result" {
+    let prior = parse(r#"{"rows":[{"v":"λ"}]}"#)?
+    let request = parse(r#"[{"$ref":"0.rows.0.v"},{"$ref":"0.rows.0.v"}]"#)?
+    let left = 20u64
+    let size = 11u64
+    assert resolve_refs(request, [prior.clone()], 0, mut left, mut size)?.encode() == r#"["λ","λ"]"#
+    assert size == 0
+    size = 10
+    assert (try resolve_refs(request, [prior], 0, mut left, mut size)).is_err()
+}
+
+priv fn workflow(steps: std.json.Value, root: str, access: Options, signals: RunSignals, writer: McpWriter)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let prior: Vec<std.json.Value> = []
+    let trace: Vec<std.json.Value> = []
+    let budget = 2048u64
+    let size = 0u64
+    for step in elements(steps)? {
+        let name = text(step, "name")
+        if name == "workflow" || name == "code_mode" || name == "compare_challenge" || name == "build_project" { fail problem("nested workflows and builds are disabled") }
+        let remaining_bytes = 4194304u64
+        let args = resolve_refs(step.get("arguments") ?? object([]), prior, 0, mut budget, mut remaining_bytes)?
+        if args.encode().len() > 4194304 { fail problem("workflow arguments too large") }
+        if flag(args, "write") { fail problem("workflow steps are read-only") }
+        let result = operate(name, args, root, Options { direct: false, ..access.clone() }, signals, writer)?
+        size += result.encode().len()
+        if size > 4194304 { fail problem("workflow results too large") }
+        trace.push(object([("name", string(name)), ("outcome", field(result, "outcome")), ("ok", field(result, "ok"))]))
+        prior.push(move result)
+    }
+    object([("value", array(move prior)), ("trace", array(move trace))])
+}
+
+priv fn metered_result(result: std.json.Value, opts: Options) -> std.json.Value needs { std.sys.Clock } {
+    let answer = result.clone()
+    let stop = text(result, "budget_stop")
+    if stop == "max_model_calls" { stop = "model_call_budget" }
+    if stop == "usage_unknown" { stop = "unknown_usage" }
+    if opts.deadline > 0 && std.sys.Clock.now() >= opts.deadline && !flag(result, "proved") && !flag(result, "written") {
+        stop = "time_budget"
+    }
+    if !stop.is_empty() { answer = merged(result, object([("termination", string(stop))])) }
+    if opts.max_calls.is_none() && opts.token_limit.is_none() && opts.cost_limit.is_none() { return answer }
+    let complete = text(result, "pricing_status") != "unknown_usage"
+    let exhausted = ""
+    if opts.max_calls is .Some(n) && count(result, "model_calls") >= n { exhausted = "model_call_budget" }
+    else if !complete && (opts.token_limit.is_some() || opts.cost_limit.is_some()) { exhausted = "unknown_usage" }
+    else if opts.token_limit is .Some(n) && count(result, "tokens") >= n { exhausted = "token_budget" }
+    else if opts.cost_limit is .Some(n) {
+        if (field(result, "cost_usd").as_f64() ?? 0.0) >= n { exhausted = "cost_budget" }
+        else if text(result, "pricing_status") == "unknown_price" { exhausted = "unknown_price" }
+    }
+    let budget = object([("max_model_calls", encode(opts.max_calls)), ("token_budget", encode(opts.token_limit)),
+        ("cost_budget_usd", encode(opts.cost_limit)), ("reserve_input", boolean(opts.reserve_input)),
+        ("in_flight", number(0)), ("exhausted", optional_string(exhausted)),
+        ("token_usage_complete", boolean(complete)), ("termination", optional_string(stop))])
+    merged(answer, object([("budget", budget), ("token_usage_complete", boolean(complete))]))
+}

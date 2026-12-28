@@ -1,0 +1,197 @@
+namespace prover
+
+priv struct Question { turn: str, time: i64 }
+
+priv fn valid_hex(value: str, length: u64) -> bool {
+    if value.len() != length { return false }
+    for i in 0..length {
+        if !std.text.is_ascii_hexdigit(value.byte(i)) || std.text.is_ascii_upper(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bounded_read(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+        data.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail problem("expected a regular file of up to $limit bytes at $path"),
+        std.Malformed { .. } => fail problem("expected UTF-8 in $path"),
+    }
+}
+
+priv fn inbox_read(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let data = parse(bounded_read(path, 4194304)?)?
+    if !data.is_object() { fail problem("expected an inbox object") }
+    data
+}
+
+priv fn question(dir: str, turn: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    if !valid_hex(turn, 32) { fail problem("invalid turn ID") }
+    let row = inbox_read("$dir/question-$turn.json")?
+    if text(row, "turn") != turn || text(row, "schema_version") != "1" || !field(row, "question").is_str() ||
+       !field(row, "brief").is_object() { fail problem("invalid workspace question") }
+    row
+}
+
+priv fn oldest_question(dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail problem("cannot list the inbox") }
+    let questions: Vec<Question> = []
+    let answers = Set.new<str>()
+    for file in entries {
+        let name = file.name
+        if !name.ends_with(".json") { continue }
+        let .Ok(parts) = (try name.split_once("-")) else { continue }
+        let id = parts.after.strip_suffix(".json") ?? ""
+        if !valid_hex(id, 32) { continue }
+        if parts.before == "answer" { answers.insert(move id) }
+        else if parts.before == "question" {
+            let stat = try { std.sys.Fs.lstat("$dir/$name")? } catch { std.sys.IoError { .. } => fail problem("cannot check $name") }
+            questions.push(Question { turn: move id, time: stat.modified.ns })
+        }
+    }
+    questions.sort_by { a, b => if a.time == b.time { a.turn.cmp(b.turn) } else { a.time.cmp(b.time) } }
+    for q in questions { if !answers.contains(q.turn) { return q.turn.clone() } }
+    ""
+}
+
+priv fn read_inbox(cli: Cli, dir: str) -> std.json.Value needs { Runtime } fails { Problem } {
+    if has(cli, "turn") {
+        if has(cli, "wait") { fail problem("choose --turn or --wait") }
+        let id = opt(cli, "turn")
+        let item = question(dir, id)?
+        let path = "$dir/answer-$id.json"
+        let answer = if exists(path) { inbox_read(path)? } else { std.json.Value.Null }
+        return merged(item, object([("pending", boolean(answer.is_null())), ("answer", answer)]))
+    }
+    let wait = if opt(cli, "wait") == "0" { 0u64 } else { numeric(cli, "wait", 0, 300)? }
+    let deadline = std.sys.Clock.now() + wait*1000000000
+    loop {
+        let next = oldest_question(dir)?
+        if !next.is_empty() { return merged(question(dir, next)?, object([("pending", boolean(true))])) }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return object([("pending", boolean(false))]) }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(400000000, deadline-now).to_i64() })
+    }
+}
+
+priv fn reply_search(cli: Cli, brief: std.json.Value, root: str, mut evidence: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let path = text(brief, "path")
+    let hash = text(brief, "base_sha256")
+    let mode = opt(cli, "search")
+    let line = count(brief, "line")
+    if !valid_hex(hash, 64) || line == 0 || !path.ends_with(".lean") || !flag(brief, "local_check") ||
+       std.path.is_abs(path) || path.split("/").contains("..") { fail problem("search needs a file brief with a line and revision") }
+    if within_workspace(root, path)? != std.path.join(root, path) { fail problem("search requires a file without symlinks") }
+    let args = object([("path", string(path)), ("line", number(line)), ("base_sha256", string(hash)),
+                       ("search", string(mode)), ("attempts", number(numeric(cli, "attempts", 8, 24)?))])
+    if !repeated(cli, "seed").is_empty() { args = merged(args, object([("proofs", encode(repeated(cli, "seed")))])) }
+    let trial = operate("try_proofs", args, root)?
+    evidence = object([("search", string(mode)), ("termination", field(trial, "termination")),
+                       ("attempts_used", field(trial, "attempts_used"))])
+    let source = text(trial, "source")
+    if text(trial, "termination") != "closed" || text(trial, "base_sha256") != hash ||
+       field(trial, "written").as_bool() != .Some(false) || source.is_empty() {
+        evidence = merged(evidence, object([("error", string("search left the gap open")), ("results", field(trial, "results"))]))
+        return .Null
+    }
+    let patch = object([("path", string(path)), ("base_sha256", string(hash)), ("source", string(source))])
+    let review = operate("review_patch", patch, root)?
+    let check = field(review, "check")
+    evidence = merged(evidence, object([("check", check.clone()), ("sha256", field(review, "sha256"))]))
+    if !flag(review, "ok") || !flag(check, "ok") || !flag(check, "replayed") || text(review, "base_sha256") != hash ||
+       field(review, "written").as_bool() != .Some(false) || text(review, "source") != source {
+        evidence = merged(evidence, object([("error", string("file did not pass review with kernel replay"))]))
+        return .Null
+    }
+    patch
+}
+
+priv fn reply_candidate(path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let data = parse(if path == "-" { stdin_text()? } else { bounded_read(path, 4194304)? })?
+    for key in ["result", "structuredContent"] { if has_key(data, key) { data = field(data, key) } }
+    for option in ["written", "write", "dependents", "repair_declaration"] {
+        if has_key(data, option) && field(data, option).as_bool() != .Some(false) {
+            fail problem("expected an unapplied single-file proposal without repairs")
+        }
+    }
+    if !data.is_object() { fail problem("expected a candidate") }
+    data
+}
+
+// Link the completed file in one operation. Never replace a competing answer.
+priv fn submit_answer(dir: str, destination: str, data: std.json.Value) needs { Runtime } fails { Problem } {
+    may_write(destination)?
+    let tmp = scratch(dir)?
+    defer discard_dir(tmp)
+    let file = "$tmp/reply"
+    create_private(file, "${data.encode()}\n")?
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(destination))?
+    } catch {
+        std.sys.IoError { .. } => fail problem("could not post reply. Check whether this turn already has a reply"),
+    }
+}
+
+priv fn inbox_reply(cli: Cli, dir: str) -> std.json.Value needs { Runtime } fails { Problem } {
+    let turn = cli.args[1]
+    let item = question(dir, turn)?
+    let brief = field(item, "brief")
+    let destination = "$dir/answer-$turn.json"
+    if exists(destination) { fail problem("this turn already has a reply") }
+    let search = has(cli, "search")
+    if search && has(cli, "candidate") { fail problem("choose --search or --candidate") }
+    if !search && (has(cli, "attempts") || has(cli, "seed")) { fail problem("--attempts and --seed require --search") }
+    let message = clean_text(opt(cli, "message"))?
+    if (!search && message.is_empty()) || message.char_count() > 4000 { fail problem("expected a reply of 1 to 4000 characters") }
+    let root = absolute(".")?
+    let evidence = object([])
+    let patch = std.json.Value.Null
+    if search {
+        patch = reply_search(cli, brief, root, mut evidence)?
+        if patch.is_null() {
+            return merged(evidence, object([("ok", boolean(false)), ("turn", string(turn)),
+                                           ("attached", boolean(false)), ("verified", boolean(false))]))
+        }
+        if message.is_empty() { message = "Lean replayed the proposed file after ${count(evidence, "attempts_used")} search attempts. Please review it." }
+    } else if has(cli, "candidate") { patch = reply_candidate(opt(cli, "candidate"))? }
+    let data = object([("turn", string(turn)), ("message", string(message))])
+    if !patch.is_null() {
+        let path = text(brief, "path")
+        let source = text(patch, "source")
+        let hash = text(patch, "base_sha256")
+        let file = text(patch, "path")
+        if !flag(brief, "local_check") || !path.ends_with(".lean") || std.path.is_abs(path) || path.split("/").contains("..") ||
+           !valid_hex(hash, 64) || hash != text(brief, "base_sha256") || (file != path && file != std.path.join(root, path)) {
+            fail problem("candidate must match the brief's project-relative path and revision")
+        }
+        if source.len() > 524288 || clean_text(source)?.is_empty() || source == text(brief, "source") {
+            fail problem("expected a changed source up to 512 KiB")
+        }
+        let safe = object([("path", string(path)), ("base_sha256", string(hash)), ("source", string(source))])
+        data = merged(data, object([("candidate", safe)]))
+    }
+    if question(dir, turn)?.encode() != item.encode() { fail problem("question changed while preparing the reply") }
+    submit_answer(dir, destination, data)?
+    merged(evidence, object([("ok", boolean(true)), ("turn", string(turn)), ("attached", boolean(!patch.is_null())),
+                             ("verified", boolean(search))]))
+}
+
+priv fn exchange(cli: Cli) -> std.json.Value needs { Runtime } fails { Problem } {
+    let dir = cli.args[0]
+    let stat = try { std.sys.Fs.lstat(dir)? } catch { std.sys.IoError { .. } => fail problem("cannot access inbox") }
+    if !(stat.kind is .Dir) { fail problem("expected a workspace agent directory") }
+    let info = inbox_read("$dir/session.json")?
+    if info.len() != 2 || text(info, "kind") != "lean-prover-inbox" || text(info, "schema_version") != "1" {
+        fail problem("unknown inbox format")
+    }
+    if cli.command == "inbox" { read_inbox(cli, dir)? } else { inbox_reply(cli, dir)? }
+}
+
+priv fn inbox_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let result = try { exchange(cli)? } catch {
+        Problem { message } => object([("ok", boolean(false)), ("error", string(message))]),
+    }
+    put_line(result.encode())?
+    if field(result, "ok").as_bool() == .Some(false) { 1 } else { 0 }
+}

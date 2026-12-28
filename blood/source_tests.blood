@@ -1,0 +1,53 @@
+namespace prover
+
+test "locate the last theorem and preserve binders and comments inside the signature" {
+    let s = "def k := by exact 2\ntheorem t (a : Nat := k) : a = a /- := by -/ := by rfl"
+    assert signature(s)? == "def k := by exact 2\ntheorem t (a : Nat := k) : a = a := by"
+    assert signature("theorem t : True := sorry")? == "theorem t : True := by"
+    assert signature("example : True -- := by")? == "theorem prover_example : True := by"
+    assert signature("(a : Nat) : a = a", true)? == "theorem prover_example (a : Nat) : a = a := by"
+    assert signature("1 = 2", true)? == "theorem prover_example : 1 = 2 := by"
+    assert (try signature("True")).is_err()
+}
+
+test "executable tactics are filtered even in quoted identifiers" {
+    guard_source("simp /- /- nested -/ sorry -/ -- axiom", true)?
+    assert (try guard_source("run_tac foo", true)).is_err()
+    assert (try guard_source("«IO».println", true)).is_err()
+    assert (try guard_source("by admit", true)).is_err()
+}
+
+test "parse a file, a declaration or a line and column" {
+    assert target("α.lean:Foo.bar")?.decl == "Foo.bar"
+    assert target("α.lean#L22")?.line == 22
+    assert target("α.lean:4:0")?.line == 4
+    assert target("a b.lean")?.path == "a b.lean"
+    assert (try target("File.lean:0")).is_err()
+    assert (try target("File.lean#L")).is_err()
+    assert (try target("not.leanx")).is_err()
+}
+
+test "UTF-8 splice validates boundaries and keeps a tactic after a bullet indented" {
+    let s = "theorem α : True := by\n  · sorry"
+    let start = s.find("sorry")?
+    let edit = replacement(s, start, s.len(), true, "simp\ntrivial")?
+    assert splice(s, [edit])? == "theorem α : True := by\n  · simp\n    trivial"
+    assert (try splice(s, [Edit { start: 9, stop: 10, replacement: "" }])).is_err()
+    let e = Edit { start, stop: s.len(), replacement: "trivial" }
+    assert (try splice(s, [e.clone(), e])).is_err()
+    assert line_range(s, 2)?.0 == s.find("  ·")?
+}
+
+test "term and exact gaps, combinators and multiline replacements" {
+    for (source, tactic, proof, expected) in [
+        ("theorem x : True := sorry", false, "trivial", "theorem x : True := by trivial"),
+        ("  exact sorry -- foo", false, "rfl", "  rfl -- foo"),
+        ("  f sorry x", false, "simp", "  f (by simp) x"),
+        ("  constructor <;> sorry", true, "simp; rfl", "  constructor <;> (simp; rfl)"),
+        ("  have h := by sorry", true, "intro\nrfl", "  have h := by\n    intro\n    rfl")
+    ] {
+        let at = source.find("sorry")?
+        let edit = replacement(source, at, at+5, tactic, proof)?
+        assert splice(source, [edit])? == expected
+    }
+}

@@ -1,0 +1,224 @@
+namespace prover
+
+priv struct ArithmeticExample { goal: str, tactic: str, hash: str }
+priv struct TacticScore { tactic: str, score: f64 }
+
+priv fn arithmetic_tactics() -> Vec<str> {
+    ["simp", "simp_all", "omega", "ring", "grind", "positivity", "rfl", "linarith", "norm_num"]
+}
+
+// Translate only a narrow grammar into a fresh goal. Renamings must hash to the
+// same key so a training theorem cannot reappear in the test set under an alias.
+priv fn arithmetic_goal(statement: str) -> str fails { Problem } {
+    let source = statement.trim()
+    let .Ok(parts) = (try source.split_once("(")) else { fail problem("unsupported theorem shape") }
+    let head = parts.before.split_whitespace()
+    if head.len() != 2 || (head[0] != "theorem" && head[0] != "lemma") || !parts.before.ends_with(" ") ||
+       source.contains("\n") || source.contains("--") { fail problem("unsupported theorem shape") }
+    for i in 0..head[1].len() {
+        let b = head[1].byte(i)
+        if b != 95 && !std.text.is_ascii_alpha(b) && (i == 0 || (b != 39 && !std.text.is_ascii_digit(b))) {
+            fail problem("invalid theorem name")
+        }
+    }
+    let .Ok(rest) = (try parts.after.split_once(")")) else { fail problem("expected typed arithmetic variables") }
+    let .Ok(binder) = (try rest.before.split_once(":")) else { fail problem("expected typed arithmetic variables") }
+    let ty = match binder.after.trim() {
+        "Nat" | "ℕ" => "Nat", "Int" | "ℤ" => "Int", _ => fail problem("expected Nat or Int"),
+    }
+    let vars = Map.new<str, str>()
+    let names: Vec<str> = []
+    for name in binder.before.split_whitespace() {
+        if name.len() != 1 || !std.text.is_ascii_lower(name.byte(0)) || vars.contains(name) || names.len() == 6 {
+            fail problem("expected 1 to 6 distinct single-letter variables")
+        }
+        let v = "v${names.len()}"
+        vars.insert(name.clone(), v.clone())
+        names.push(move v)
+    }
+    let .Ok(target) = (try rest.after.trim().strip_prefix(":")) else { fail problem("missing arithmetic target") }
+    let expr = target.trim()
+    if names.is_empty() || expr.is_empty() || expr.char_count() > 256 { fail problem("unsupported theorem shape") }
+    let words: Vec<str> = []
+    let at = 0u64
+    while at < expr.len() {
+        let start = at
+        let b = expr.byte(at)
+        at += std.text.decode_char(expr, at).len
+        if b == 32 { continue }
+        if std.text.is_ascii_digit(b) {
+            while at < expr.len() && std.text.is_ascii_digit(expr.byte(at)) { at += 1 }
+            if at-start > 4 { fail problem("integer literal too long") }
+            words.push(expr[start..at].clone())
+            continue
+        }
+        let token = expr[start..at].clone()
+        if vars.lookup(token) is .Some(v) {
+            if at < expr.len() && std.text.is_ascii_lower(expr.byte(at)) { fail problem("unsupported name") }
+            words.push(v.clone())
+        } else if "()+*<=>≤≥↔∧∨→¬^-".contains(token) { words.push(move token) }
+        else { fail problem("unsupported arithmetic expression") }
+    }
+    "(${std.text.join(names, " ")} : $ty) : ${std.text.join(words, " ")}"
+}
+
+priv fn features(goal: str) -> Vec<str> {
+    [if token.starts_with("v") { "var" } else { token.clone() } for token in goal.split_whitespace()]
+}
+
+priv fn fit_tactics(rows: Vec<ArithmeticExample>) -> std.json.Value {
+    let counts = std.json.object()
+    let models = std.json.object()
+    for label in arithmetic_tactics() {
+        let n = 0u64
+        let words = Map.new<str, u64>()
+        for row in rows {
+            if row.tactic != label { continue }
+            n += 1
+            for f in features(row.goal) {
+                let old = words.lookup(f) ?? 0
+                words.insert(f.clone(), old+1)
+            }
+        }
+        if n == 0 { continue }
+        let group = std.json.object()
+        let names = words.keys()
+        names.sort()
+        for name in names { group.push(name, number(words.lookup(name) ?? 0)) }
+        counts.push(label, number(n))
+        models.push(label, group.finish())
+    }
+    object([("format", string("arithmetic-ranker-v1")), ("counts", counts.finish()), ("tokens", models.finish()),
+            ("train_sha256", encode([row.hash.clone() for row in rows]))])
+}
+
+priv fn weight(group: std.json.Value, key: str) -> u64 fails { Problem } {
+    let n = count(group, key)
+    if n == 0 || n > 1000000000 { fail problem("invalid ranker counts") }
+    n
+}
+
+// Multinomial naive Bayes with add-one smoothing in log space.
+priv fn ranked_tactics(model: std.json.Value, goal: str) -> Vec<str> fails { Problem } {
+    if text(model, "format") != "arithmetic-ranker-v1" { fail problem("unknown tactic ranker format") }
+    let counts = field(model, "counts")
+    let tables = field(model, "tokens")
+    let classes = keys(counts)
+    let allowed = arithmetic_tactics()
+    if classes.is_empty() || classes.len() != tables.len() || classes.len() > allowed.len() {
+        fail problem("invalid tactic classes")
+    }
+    let vocab = Set.new<str>()
+    for label in classes {
+        let table = field(tables, label)
+        if !allowed.contains(label) || !table.is_object() || table.len() == 0 || table.len() > 10240 {
+            fail problem("invalid tactic classes")
+        }
+        for word in keys(table) { vocab.insert(word.clone()) }
+    }
+    let terms = [f.clone() for f in features(goal) if vocab.contains(f)]
+    let scores: Vec<TacticScore> = []
+    for label in classes {
+        let table = field(tables, label)
+        let total = vocab.len()
+        for word in keys(table) { total += weight(table, word)? }
+        let score = std.f64.ln(weight(counts, label)?.to_f64())
+        for word in terms {
+            score += std.f64.ln((count(table, word)+1).to_f64()/total.to_f64())
+        }
+        scores.push(TacticScore { tactic: label.clone(), score })
+    }
+    scores.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.tactic.cmp(b.tactic) }
+    }
+    [entry.tactic.clone() for entry in scores]
+}
+
+priv fn tactic_frequency(model: std.json.Value) -> Vec<str> {
+    let counts = field(model, "counts")
+    let labels = keys(counts)
+    labels.sort_by { a, b =>
+        let left = count(counts, a)
+        let right = count(counts, b)
+        if left != right { right.cmp(left) } else { a.cmp(b) }
+    }
+    labels
+}
+
+priv fn train_ranker(path: str, out: str, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    if out.is_empty() || exists(out) { fail problem("choose a new path for --out") }
+    let seen = Set.new<str>()
+    let rows: Vec<ArithmeticExample> = []
+    let skipped = 0u64
+    for entry in jsonl(read(path)?)? {
+        if !field(entry, "statement").is_str() { fail problem("each record needs a statement") }
+        let .Ok(goal) = (try arithmetic_goal(text(entry, "statement"))) else { skipped += 1; continue }
+        let tactic = text(entry, "tactic")
+        if !arithmetic_tactics().contains(tactic) || !seen.insert(goal.clone()) { skipped += 1; continue }
+        rows.push(ArithmeticExample { goal: goal.clone(), hash: digest(goal), tactic })
+    }
+    if rows.len() < 5 { fail problem("need five distinct supported arithmetic examples for a held-out split") }
+    rows.sort_by { a, b => a.hash.cmp(b.hash) }
+    let code = ""
+    for name in ["Ring", "Positivity", "Linarith", "NormNum"] { code.push("import Mathlib.Tactic.$name\n") }
+    let train: Vec<ArithmeticExample> = []
+    let held: Vec<ArithmeticExample> = []
+    for i in 0..rows.len() {
+        code.push("example ${rows[i].goal} := by ${rows[i].tactic}\n")
+        if i%5 == 0 { held.push(rows[i].clone()) } else { train.push(rows[i].clone()) }
+    }
+    let error = pilot_check(code, timeout, "")?
+    if !error.is_empty() {
+        return object([("ok", boolean(false)), ("status", string("corpus check failed")), ("diagnostics", string(error))])
+    }
+    let model = fit_tactics(train)
+    let baseline = tactic_frequency(model)[0].clone()
+    let matches = 0u64
+    let naive = 0u64
+    for row in held {
+        let ranked = ranked_tactics(model, row.goal)?
+        if ranked[0] == row.tactic { matches += 1 }
+        if baseline == row.tactic { naive += 1 }
+    }
+    let metrics = object([("train", number(train.len())), ("held_out", number(held.len())), ("skipped", number(skipped)),
+                          ("baseline", string(baseline)), ("baseline_matches", number(naive)), ("top_1_matches", number(matches)),
+                          ("verified_batch_sha256", string(digest(code)))])
+    prepare_outputs([path.clone()], [out.clone()])?
+    let data = merged(model, object([("metrics", metrics.clone())]))
+    create_private(out, "${data.encode()}\n")?
+    merged(metrics, object([("ok", boolean(true)), ("status", string("trained"))]))
+}
+
+test "normalized arithmetic goals and tactic ordering" {
+    let goal = arithmetic_goal("theorem t (x : ℕ) : x+0=x")?
+    assert goal == "(v0 : Nat) : v0 + 0 = v0"
+    assert goal == arithmetic_goal("lemma l (a : Nat) : a + 0 = a")?
+    assert (try arithmetic_goal("theorem t (a : Int) : a = a\n#eval 1")).is_err()
+    assert (try arithmetic_goal("theorem t (a : Int) : b = a")).is_err()
+    let samples = fit_tactics([ArithmeticExample { goal: goal.clone(), hash: digest(goal), tactic: "rfl" },
+                               ArithmeticExample { goal: "(v0 : Int) : v0 * 2 = 2 * v0", hash: "", tactic: "ring" }])
+    assert ranked_tactics(samples, goal)?[0] == "rfl"
+}
+
+priv fn ranked_plans(model: std.json.Value, gaps: Vec<Gap>, limit: u64, mut plans: Vec<Comparison>) fails { Problem } {
+    let digests = decode<Vec<str>>(field(model, "train_sha256"))?
+    if digests.is_empty() { fail problem("retrain the ranker to record its training set digests") }
+    let ranked: Vec<Vec<str>> = []
+    let frequent: Vec<Vec<str>> = []
+    for gap in gaps {
+        let .Ok(parts) = (try gap.site.goals[0].split_once("⊢")) else { fail problem("expected an arithmetic goal") }
+        let goal = arithmetic_goal("theorem test (${parts.before.trim()}) : ${parts.after.trim()}")?
+        if digests.contains(digest(goal)) { fail problem("training overlap at line ${gap.line}") }
+        let predictions = ranked_tactics(model, goal)?
+        let baseline = tactic_frequency(model)
+        for label in ordering("baseline", "", 8) {
+            if !predictions.contains(label) { predictions.push(label.clone()) }
+            if !baseline.contains(label) { baseline.push(label.clone()) }
+        }
+        ranked.push(predictions.slice(0, limit))
+        frequent.push(baseline.slice(0, limit))
+    }
+    if plans.any({ p => p.name == "ranked" || p.name == "frequency" }) { fail problem("duplicate strategy name") }
+    plans.push(Comparison { name: "ranked", mode: "best_of_n", choices: move ranked })
+    plans.push(Comparison { name: "frequency", mode: "best_of_n", choices: move frequent })
+}

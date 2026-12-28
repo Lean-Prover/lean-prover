@@ -1,0 +1,183 @@
+// The same view of Lean's pretty-printed goals drives tactic selection and
+// splitting. These are hints only. Lean checks every generated proof.
+namespace prover
+
+priv struct PremiseVar { name: str, kind: str }
+priv struct Aim {
+    target: str,
+    variables: Vec<PremiseVar> = [],
+    facts: Vec<PremiseVar> = [],
+    given: str = "",
+}
+
+priv fn goal_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let part = s[i..i+d.len]
+        if !std.text.is_alphanumeric(d.c) && !"_'.₀₁₂₃₄₅₆₇₈₉".contains(part) {
+            if i > start { words.push(s[start..i].clone()) }
+            if !part.trim().is_empty() { words.push(part.clone()) }
+            start = i+d.len
+        }
+        i += d.len
+    }
+    if start < i { words.push(s[start..i].clone()) }
+    words
+}
+
+priv fn mentions(s: str, name: str) -> bool {
+    s.contains(name) && goal_words(s).contains(name)
+}
+
+priv fn bound_name(name: str) -> bool {
+    !name.is_empty() && !std.text.is_ascii_digit(name.byte(0)) && !name.starts_with("_") &&
+        !name.contains(".") && !name.contains("✝") && simple_query(name)
+}
+
+priv fn goal_cut(s: str, sign: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start = 0u64
+    let at = 0u64
+    let depth = 0u64
+    while at < s.len() && !sign.is_empty() {
+        if at == start {
+            let after = s[at..s.len()]
+            if after.starts_with("∀") || after.starts_with("∃") || after.starts_with("fun ") { break }
+        }
+        let d = std.text.decode_char(s, at)
+        let part = s[at..at+d.len]
+        if "([{⟨⦃".contains(part) { depth += 1 }
+        if ")]}⟩⦄".contains(part) && depth > 0 { depth -= 1 }
+        if depth == 0 && s[at..s.len()].starts_with(sign) {
+            parts.push(s[start..at].trim())
+            at += sign.len()
+            start = at
+        } else { at += d.len }
+    }
+    parts.push(s[start..s.len()].trim())
+    parts
+}
+
+priv fn goal_bind(mut aim: Aim, name: str, kind: str) {
+    if !bound_name(name) || aim.variables.len()+aim.facts.len() >= 128 { return }
+    let item = PremiseVar { name: name.clone(), kind: kind.clone() }
+    let numeric: Vec<str> = ["ℕ", "Nat", "ℤ", "Int", "ℝ", "ℂ", "ℚ", "Real", "Rat", "Complex"]
+    if numeric.contains(kind) { aim.variables.push(item) } else { aim.facts.push(item) }
+}
+
+priv fn goal_parts(goal: str) -> Aim {
+    let pair = goal.rsplit_once("⊢") ?? std.text.Pair { before: "", after: goal.clone() }
+    let result = Aim { target: std.text.join(pair.after.split_whitespace(), " ") }
+    let lines: Vec<str> = []
+    for row in pair.before.lines() {
+        if row.trim().is_empty() { continue }
+        if (row.starts_with(" ") || row.starts_with("\t")) && !lines.is_empty() {
+            let i = lines.len()-1
+            lines[i].push(" ")
+            lines[i].push(row.trim())
+        } else { lines.push(row.trim()) }
+    }
+    for row in lines {
+        let .Ok(binder) = (try row.split_once(" : ")) else { continue }
+        let kind = std.text.join(binder.after.split_whitespace(), " ")
+        for name in binder.before.split_whitespace() { goal_bind(mut result, name, kind) }
+    }
+    result
+}
+
+priv fn goal_names(aim: Aim) -> Vec<str> {
+    let names = [v.name.clone() for v in aim.variables]
+    for v in aim.facts { names.push(v.name.clone()) }
+    names
+}
+
+priv fn goal_fresh(mut names: Vec<str>, base: str) -> str {
+    let name = base.clone()
+    while names.contains(name) { name.push("'") }
+    names.push(name.clone())
+    name
+}
+
+priv fn goal_split(aim: Aim) -> str {
+    if aim.facts.any({ v => goal_cut(v.kind, " ∧ ").len() > 1 }) { "casesm* _ ∧ _\n" } else { "" }
+}
+
+priv fn aim_binders(header: str, fallback: str) -> (Vec<PremiseVar>, str) {
+    let binders: Vec<PremiseVar> = []
+    let groups = goal_cut(header, " ")
+    if groups.len() > 2 && contains_any(groups[1], ["<", ">", "≤", "≥", "∈", "≠"]) && bound_name(groups[0]) {
+        binders.push(PremiseVar { name: groups[0].clone(), kind: fallback.clone() })
+        return (move binders, header.clone())
+    }
+    for group in groups {
+        if group.is_empty() { continue }
+        let (words, kind) = if (try group.split_once(" : ")) is .Ok(p) {
+            let name = p.before.strip_prefix("(") ?? p.before.strip_prefix("{") ?? p.before.strip_prefix("⦃") ?? ""
+            let form = p.after.strip_suffix(")") ?? p.after.strip_suffix("}") ?? p.after.strip_suffix("⦄") ?? ""
+            if name.is_empty() || form.is_empty() { return ([], "") }
+            (name.split_whitespace(), form.clone())
+        } else { (group.split_whitespace(), fallback.clone()) }
+        for word in words {
+            if !bound_name(word) || binders.len() >= 16 { return ([], "") }
+            binders.push(PremiseVar { name: word.clone(), kind: kind.clone() })
+        }
+    }
+    (move binders, "")
+}
+
+priv fn goal_intro(goal: str) -> Aim {
+    let aim = goal_parts(goal)
+    let taken = goal_names(aim)
+    let intro: Vec<str> = []
+    let kind = if contains_any(goal, ["√", "ℝ", "Real", "π"]) { "ℝ" }
+               else if goal.contains("ℚ") { "ℚ" } else if goal.contains("ℤ") { "ℤ" } else { "ℕ" }
+    for _ in 0..16 {
+        if aim.target.starts_with("∀ ") {
+            let .Ok(header) = (try aim.target[4..aim.target.len()].split_once(", ")) else { break }
+            let (binders, cond) = aim_binders(header.before, kind)
+            if binders.is_empty() || binders.any({ v => taken.contains(v.name) }) { break }
+            for v in binders {
+                let name = goal_fresh(mut taken, v.name)
+                goal_bind(mut aim, name, v.kind)
+                intro.push(name.clone())
+            }
+            if !cond.is_empty() {
+                let name = goal_fresh(mut taken, "h${binders[0].name}")
+                goal_bind(mut aim, name, cond)
+                intro.push(name.clone())
+            }
+            aim.target = header.after.clone()
+        } else {
+            let parts = goal_cut(aim.target, " → ")
+            if parts.len() < 2 { break }
+            let name = goal_fresh(mut taken, "h")
+            goal_bind(mut aim, name, parts[0])
+            intro.push(name.clone())
+            aim.target = std.text.join(parts.slice(1, parts.len()), " → ")
+        }
+    }
+    if !intro.is_empty() { aim.given = "intro ${std.text.join(intro, " ")}\n" }
+    aim
+}
+
+test "goal parser preserves continuation lines, Unicode and name boundaries" {
+    let g = goal_parts("a b : ℕ\nx : ℝ\nf : ℝ → ℝ\nhx : 0 < x ∧\n    x < 1\ninst✝ : Foo\n⊢ a + b =\n  b + a")
+    assert g.variables.len() == 3 && g.facts.len() == 2
+    assert g.facts[1].kind == "0 < x ∧ x < 1" && g.target == "a + b = b + a"
+    assert !mentions("fun_n n' = x.n", "n") && mentions("f n = 2", "n")
+    assert goal_cut("a ∧ ∃ x, b ∧ c", " ∧ ") == ["a", "∃ x, b ∧ c"]
+    assert goal_cut("{x | (p x ∧ b)} = s", " = ") == ["{x | (p x ∧ b)}", "s"]
+    assert goal_cut("(a ∧ b) ∨ c", " ∧ ").len() == 1
+}
+
+test "goal introduction handles typed groups, bounds, arrows and occupied names" {
+    let g = goal_intro("y : ℝ\n⊢ ∀ (x : ℝ), 0 < x → x < y → x ^ 2 < y ^ 2")
+    assert g.given == "intro x h h'\n" && g.facts[1].kind == "x < y"
+    assert g.target == "x ^ 2 < y ^ 2"
+    assert goal_intro("⊢ ∀ x > 0, 0 < x ^ 2 + x").given == "intro x hx\n"
+    assert goal_intro("⊢ ∀ (x y : ℕ) {f : ℕ → ℕ}, x = y").given == "intro x y f\n"
+    assert goal_intro("⊢ (a → b) ∧ c").given.is_empty()
+}

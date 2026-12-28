@@ -1,0 +1,178 @@
+namespace prover
+
+/// An immutable, client-held revision of a workspace file. A branch carries
+/// the original disk digest, so later checks can reject intervening writes.
+pub struct Snapshot {
+    priv root: str, priv file: str, priv base: str, priv body: str,
+}
+
+pub fn Snapshot.open(path: str, workspace: str = ".") -> Snapshot
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let root = sdk_root(Client { workspace: workspace.clone() })?
+    let file = within_workspace(root, path)?
+    may_read(root, file)?
+    let .Ok(meta) = (try std.sys.Fs.stat(file)) else { fail problem("expected a Lean file in the workspace") }
+    if !(meta.kind is .File) { fail problem("expected a regular Lean file") }
+    let body = require_base(file, "")?
+    let base = digest(body)
+    Snapshot { root, file, base, body }
+}
+
+pub fn Snapshot.path(view: Snapshot) -> str { std.path.relative(view.root, view.file) }
+pub fn Snapshot.source(view: Snapshot) -> str { view.body.clone() }
+pub fn Snapshot.base_sha256(view: Snapshot) -> str { view.base.clone() }
+
+pub fn Snapshot.branch(view: Snapshot, source: str) -> Snapshot {
+    Snapshot { root: view.root.clone(), file: view.file.clone(), base: view.base.clone(), body: source.clone() }
+}
+
+priv fn snapshot_request(view: Snapshot, extra: std.json.Value) -> std.json.Value {
+    merged(extra, object([("path", string(view.file)), ("source", string(view.body)),
+                          ("base_sha256", string(view.base))]))
+}
+
+priv fn query_location(line: u64, column: u64, action: str, encoding: str, end_line: u64, end_column: u64,
+                       new_name: str) -> std.json.Value {
+    let args = std.json.object()
+    args.push("line", number(line))
+    args.push("column", number(column))
+    args.push("action", string(action))
+    args.push("encoding", string(encoding))
+    if end_line > 0 { args.push("end_line", number(end_line)) }
+    if end_column > 0 { args.push("end_column", number(end_column)) }
+    if !new_name.is_empty() { args.push("new_name", string(new_name)) }
+    args.finish()
+}
+
+pub fn Snapshot.inspect(view: Snapshot, line: u64, column: u64, action: str = "goals",
+                        encoding: str = "unicode", end_line: u64 = 0, end_column: u64 = 0, new_name: str = "")
+    -> std.json.Value needs { Runtime } {
+    let extra = query_location(line, column, action, encoding, end_line, end_column, new_name)
+    call_tool(view.root, "inspect_position", snapshot_request(view, extra))
+}
+
+pub fn Snapshot.diagnostics(view: Snapshot, seconds: u64 = 120) -> std.json.Value needs { Runtime } {
+    call_tool(view.root, "diagnostics", snapshot_request(view, object([("seconds", number(seconds))])))
+}
+
+pub fn Snapshot.review(view: Snapshot, dependents: bool = false, repair_declaration: str = "")
+    -> std.json.Value needs { Runtime } {
+    let args = std.json.object()
+    if dependents { args.push("dependents", boolean(true)) }
+    if !repair_declaration.is_empty() { args.push("repair_declaration", string(repair_declaration)) }
+    call_tool(view.root, "review_patch", snapshot_request(view, args.finish()))
+}
+
+// LSP text edits are simultaneous, zero-based, and use UTF-16 columns. Unlike
+// proof replacements, an LSP insertion may have an empty range.
+priv struct TextChange { first: u64, last: u64, order: u64, value: str }
+
+priv fn edit_offset(lines: Vec<str>, offsets: Vec<u64>, pos: std.json.Value) -> u64 fails { Problem } {
+    let .Some(index) = field(pos, "line").as_u64() else { fail problem("invalid edit line") }
+    let .Some(units) = field(pos, "character").as_u64() else { fail problem("invalid edit column") }
+    if index >= lines.len() { fail problem("edit outside file") }
+    let row = lines[index].strip_suffix("\r") ?? lines[index].clone()
+    offsets[index]+utf16_byte(row, units)?
+}
+
+priv fn edit_document(source: str, edits: std.json.Value) -> str fails { Problem } {
+    let changes = elements(edits)?
+    if changes.is_empty() { fail problem("no text edits") }
+    let lines = source.split("\n")
+    let offsets: Vec<u64> = []
+    let cursor = 0u64
+    for row in lines { offsets.push(cursor); cursor += row.len()+1 }
+    let replacements: Vec<TextChange> = []
+    for i in 0..changes.len() {
+        let span = field(changes[i], "range")
+        let first = edit_offset(lines, offsets, field(span, "start"))?
+        let last = edit_offset(lines, offsets, field(span, "end"))?
+        let .Some(value) = field(changes[i], "newText").as_str() else { fail problem("expected replacement text") }
+        if last < first { fail problem("reversed edit range") }
+        replacements.push(TextChange { first, last, order: i, value: value.clone() })
+    }
+    replacements.sort_by { a, b =>
+        if a.first != b.first { a.first.cmp(b.first) }
+        else if a.last != b.last { a.last.cmp(b.last) }
+        else { a.order.cmp(b.order) }
+    }
+    let output = ""
+    cursor = 0
+    for change in replacements {
+        if change.first < cursor { fail problem("overlapping text edits") }
+        output.push(source[cursor..change.first])
+        output.push(change.value)
+        cursor = change.last
+    }
+    output.push(source[cursor..source.len()])
+    output
+}
+
+priv fn document_changes(response: std.json.Value, uri: str, index: u64) -> std.json.Value fails { Problem } {
+    let result = field(response, "result")
+    let edit = match text(response, "action") {
+        "rename" => result.clone(),
+        "actions" => field(result.at(index) ?? .Null, "edit"),
+        _ => fail problem("expected a rename or code action"),
+    }
+    if keys(edit).len() != 1 { fail problem("expected a single-file edit") }
+    if has_key(edit, "changes") {
+        let files = field(edit, "changes")
+        if keys(files).len() != 1 || !has_key(files, uri) { fail problem("expected edits to this document version") }
+        return field(files, uri)
+    }
+    let changes = elements(field(edit, "documentChanges"))?
+    if changes.len() != 1 { fail problem("expected a single-file edit") }
+    let row = changes[0]
+    let doc = field(row, "textDocument")
+    let version = field(doc, "version")
+    if has_key(row, "kind") || text(doc, "uri") != uri ||
+       (!version.is_null() && (!version.as_u64().is_some() || version != field(response, "document_version"))) {
+        fail problem("expected edits to this document version")
+    }
+    field(row, "edits")
+}
+
+/// Preview a rename or code action on a new branch. Never execute action
+/// commands, write to disk or accept edits to other documents.
+pub fn Snapshot.with_edit(view: Snapshot, inspection: std.json.Value, action_index: u64 = 0)
+    -> Snapshot needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let current = Snapshot.open(view.file, view.root)?
+    if current.file != view.file || current.base != view.base { fail problem("source changed since snapshot") }
+    let response = field(inspection, "result")
+    if !flag(inspection, "ok") || text(response, "base_sha256") != view.base || text(response, "sha256") != digest(view.body) {
+        fail problem("edit requires the same snapshot revision")
+    }
+    let changes = document_changes(response, file_uri(view.file), action_index)?
+    view.branch(edit_document(view.body, changes)?)
+}
+
+test "snapshot edits preserve line endings, order insertions and reject invalid UTF-16 ranges" {
+    let source = "-- 𝕜\r\nexample : True := by trivial\r\n"
+    let glyph = parse(r#"{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":5}},"newText":"x"}"#)?
+    let insert = parse(r#"{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":3}},"newText":"first "}"#)?
+    let invalid = parse(r#"{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":5}},"newText":"x"}"#)?
+    assert edit_document(source, array([glyph.clone(), insert]))? == source.replace("𝕜", "first x")
+    assert (try edit_document(source, array([invalid]))).is_err()
+    assert (try edit_document(source, array([glyph.clone(), glyph.clone()]))).is_err()
+    assert (try edit_document(source, array([]))).is_err()
+}
+
+test "snapshot accepts only edits for its own document and version" {
+    let action = parse(r#"{"action":"actions","document_version":2,"result":[{"command":"unused"},{"edit":{"documentChanges":[{"textDocument":{"uri":"file:///a","version":2},"edits":[1]}]},"command":"unused"}]}"#)?
+    assert (try document_changes(action, "file:///a", 0)).is_err()
+    assert document_changes(action, "file:///a", 1)? == parse("[1]")?
+    assert (try document_changes(action, "file:///b", 1)).is_err()
+    assert (try document_changes(action, "file:///a", 2)).is_err()
+    let stale = merged(action, object([("document_version", number(3))]))
+    assert (try document_changes(stale, "file:///a", 1)).is_err()
+    for edit in [
+        r#"{"changes":{"file:///a":[1],"file:///b":[2]}}"#,
+        r#"{"changes":{"file:///a":[1]},"documentChanges":[]}"#,
+        r#"{"documentChanges":[{"textDocument":{"uri":"file:///a"},"kind":"delete","edits":[1]}]}"#,
+        r#"{"documentChanges":[{"textDocument":{"uri":"file:///a","version":"2"},"edits":[1]}]}"#,
+    ] {
+        let reply = object([("action", string("rename")), ("result", parse(edit)?)])
+        assert (try document_changes(reply, "file:///a", 0)).is_err()
+    }
+}

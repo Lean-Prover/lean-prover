@@ -1,0 +1,143 @@
+namespace prover
+
+// Preflight every destination before producing a group of related files.
+priv fn prepare_outputs(inputs: Vec<str>, destinations: Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let paths = Set.new<str>()
+    for input in inputs { if exists(input) { paths.insert(absolute(input)?) } }
+    for out in destinations {
+        mkdir(parent(out))?
+        may_write(out)?
+        let path = if exists(out) { absolute(out)? }
+                   else { std.path.join(absolute(parent(out))?, std.path.file_name(out) ?? "") }
+        if !paths.insert(move path) { fail problem("use distinct input and output files: $out") }
+    }
+}
+
+priv fn jsonl(raw: str) -> Vec<std.json.Value> fails { Problem } {
+    let entries: Vec<std.json.Value> = []
+    let index = 0u64
+    for line in raw.split("\n") {
+        index += 1
+        if line.trim().is_empty() { continue }
+        let row = parse(line) ?? .Null
+        if !row.is_object() { fail problem("expected a JSON object on line $index") }
+        entries.push(move row)
+    }
+    entries
+}
+
+priv fn write_rows(out: str, rows: Vec<std.json.Value>) needs { std.sys.Fs } fails { Problem } {
+    let body = ""
+    for row in rows { body.push(row.encode()); body.push("\n") }
+    write_mode(out, body, 384)?
+}
+
+priv fn dedent(s: str) -> str {
+    let lines = s.trim_end().split("\n")
+    let base = s.len()
+    for line in lines {
+        if !line.trim().is_empty() { base = std.num.min(base, line.len()-line.trim_start().len()) }
+    }
+    let out: Vec<str> = []
+    for line in lines {
+        if line.trim().is_empty() { if !out.is_empty() { out.push("") }; continue }
+        // Indentation in Lean proof scripts is horizontal ASCII whitespace.
+        if !line.is_char_boundary(base) { return s.trim() }
+        out.push(line[base..line.len()].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn from_baseline(report: std.json.Value) -> Vec<std.json.Value> fails { Problem } {
+    let tactic = field(report, "tactic").as_str() ?? "prover_finish"
+    let depth = field(report, "search_depth").as_u64() ?? 3
+    let budget = field(report, "search_budget").as_u64() ?? 1000
+    if tactic == "prover_search" { tactic.push(" $depth") }
+    let entries: Vec<std.json.Value> = []
+    for row in elements(field(report, "solved_ids"))? {
+        let id = field(row, "id").as_str() ?? "p${entries.len()+1}"
+        let statement = text(row, "statement")
+        let script = text(row, "tactic")
+        if script.trim().is_empty() { script = tactic.clone() }
+        if script == "automation" || script.trim().is_empty() || statement.trim().is_empty() ||
+           id.is_empty() || !(field(row, "proved").as_bool() ?? true) {
+            fail problem("missing proof details for $id in the baseline report")
+        }
+        if tactic == "prover_search $depth" && script.trim() == tactic && budget != 1000 {
+            script = "set_option prover_search.budget $budget\n$tactic"
+        }
+        let difficulty = field(row, "difficulty").as_str() ?? "unknown"
+        entries.push(object([("id", string(id)), ("difficulty", string(difficulty)),
+                            ("statement", string(statement)), ("tactic", string(script))]))
+    }
+    entries
+}
+
+// The template checks can run for minutes. Serialize only the final merge so
+// simultaneous imports into the same corpus retain every distinct proof.
+priv fn append_corpus(out: str, entries: Vec<std.json.Value>) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if entries.is_empty() { return 0 }
+    try {
+        let fd = std.sys.Fs.open(parent(out), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let data = if exists(out) { read(out)? } else { "" }
+        let seen = Set.new<str>()
+        for row in jsonl(data)? { seen.insert(text(row, "id")) }
+        let n = 0u64
+        if !data.is_empty() && !data.ends_with("\n") { data.push("\n") }
+        for row in entries {
+            if !seen.insert(text(row, "id")) { continue }
+            data.push("${row.encode()}\n")
+            n += 1
+        }
+        if n > 0 { write_mode(out, data, 384)? }
+        n
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the corpus directory"),
+        _ => ?
+    }
+}
+
+priv fn synth_lean(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let templates = has(cli, "templates")
+    if templates && has(cli, "report") { fail problem("choose --report or --templates") }
+    let path = if templates { "${resources()?}/blood/templates.json" }
+               else { opt(cli, "report", "benchmark/lean_baseline.json") }
+    let out = opt(cli, "out", "corpus/lean_proved.jsonl")
+    let data = json_document(path)?
+    prepare_outputs([path.clone()], [out.clone()])?
+    let entries: Vec<std.json.Value> = []
+    if templates {
+        let seen = Set.new<str>()
+        if exists(out) {
+            for row in jsonl(read(out)?)? { seen.insert(text(row, "id")) }
+        }
+        let problems = baseline_items(data)?
+        let todo = [item.clone() for item in problems if !seen.contains(text(item, "id"))]
+        let opts = baseline_options("prover_finish", numeric(cli, "timeout", 120)?, 1000, 3)?
+        let runs = prove_group(todo, opts, numeric(cli, "parallel", 1, 16)?)
+        let errors = 0u64
+        for i in 0..runs.len() {
+            let run = runs[i]
+            if !run.proof.is_empty() { entries.push(merged(todo[i], object([("tactic", string("prover_finish"))]))) }
+            else {
+                if !run.error.is_empty() { errors += 1 }
+                std.sys.Stdio.eprintln("excluded ${text(todo[i], "id")}  ${outcome(run)} ${run.error}")
+            }
+        }
+        if errors > 0 && errors == todo.len() { fail problem("all template checks failed to run") }
+    } else { entries = from_baseline(data)? }
+    let n = append_corpus(out, entries)?
+    let source = if templates { "checked templates" } else { "report $path" }
+    put_line("corpus: $n entries from $source appended to $out")?
+    0
+}
+
+test "preserve explicit baseline scripts and search settings" {
+    let data = parse(r#"{"tactic":"prover_search","search_depth":4,"search_budget":30,"solved_ids":[{"statement":"theorem a : True"},{"statement":"theorem b : True","tactic":"trivial"}]}"#)?
+    let rows = from_baseline(data)?
+    assert text(rows[0], "tactic") == "set_option prover_search.budget 30\nprover_search 4"
+    assert text(rows[1], "tactic") == "trivial"
+    assert dedent("\n    first\n      | simp\n      | rfl\n") == "first\n  | simp\n  | rfl"
+}

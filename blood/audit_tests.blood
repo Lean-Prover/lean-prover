@@ -1,0 +1,45 @@
+namespace prover
+
+priv fn fixture() -> Module fails { Problem } {
+    decode<Module>(parse(r#"{"constants":[
+        {"name":"goal","kind":"theorem","line":2,"levels":0,"parts":[],"shape":"",
+         "type":{"text":"x = 1","used":["x"]},"value":null,"hole":false,"axioms":["propext"]},
+        {"name":"x","kind":"def","line":null,"levels":0,"parts":[],"shape":"",
+         "type":{"text":"Nat","used":[]},"value":{"text":"1","used":["x"]},"hole":false,"axioms":[]}
+    ],"imports":["Init"],"axioms":["propext"]}"#)?)?
+}
+
+test "check traverses generated definitions and terminates on cycles" {
+    let original = fixture()?
+    let candidate = fixture()?
+    let findings: Vec<Finding> = []
+    compare_modules(original, candidate, mut findings)?
+    assert findings.is_empty()
+    candidate.constants[1].value = .Some(Expression { text: "2", used: [] })
+    compare_modules(original, candidate, mut findings)?
+    assert findings.len() == 1 && findings[0].kind == "statement" && findings[0].name == "x"
+    candidate.constants.clear()
+    compare_modules(original, candidate, mut findings)?
+    assert findings.len() == 2 && findings[1].kind == "missing"
+}
+
+test "audit distinguishes sorry, dependent theorems and hidden assumptions" {
+    let target = fixture()?
+    let report = Report { file: "Sample.lean", receipt: object([]) }
+    target.constants[0].axioms = ["sorryAx", "Classical.choice"]
+    target.axioms = ["sorryAx", "Lean.trustCompiler"]
+    audit(target, .None, mut report)?
+    assert report.findings.len() == 2
+    assert report.findings[0].kind == "unfinished"
+    assert report.findings[1].kind == "axiom"
+    target.constants[0].hole = true
+    report.findings.clear()
+    audit(target, .None, mut report)?
+    assert report.findings[0].kind == "gap"
+    assert field(encode(report), "replayed").is_null()
+}
+
+test "malformed module is never a successful audit" {
+    let result = try decode<Module>(object([]))
+    assert result.is_err()
+}

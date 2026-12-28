@@ -1,0 +1,187 @@
+namespace prover
+
+priv fn option_usage(cmd: str, flag: str) -> str {
+    let key = flag.strip_suffix("=") ?? flag.clone()
+    let value = if !flag.ends_with("=") { "" } else {
+        match key {
+            "extensions" => " PATH", "model" => " ID", "provider" | "set" | "allow-tool" | "require" | "name" | "tactic" | "declaration" => " NAME",
+            "models" => if cmd == "providers" { " PROVIDER" } else { " A,B" },
+            "output" => if cmd == "prove" { " text|json|transcript" } else { " FILE" },
+            "version" => " PIN", "route" => " PROVIDER MODEL", "confirm" => " SHA256", "apply" => " REVISION",
+            "cwd" | "workspace" | "dir" | "from" | "prefix" => " DIR", "skip" | "turn" | "session-id" => " ID",
+            "sha256" => " DIGEST",
+            "hint" | "message" | "seed" | "spec" => " TEXT",
+            "format" => " html|md|jsonl", "url" => " URL", "key" => if cmd == "login" { " -" } else { " KEY|-" },
+            "search" => " MODE", "proposal" => " NAME", "cost-budget-usd" => " USD",
+            "map" => " FILE.html",
+            "timeout" | "seconds" | "wait" => " SECONDS",
+            "limit" | "start" | "width" | "port" | "max-steps" | "n-attempts" |
+            "attempts" | "max-attempts" | "beam-width" | "beam" | "count" | "max-turns" | "workers" |
+            "cases" | "max-model-calls" | "token-budget" | "parallel" | "search-budget" | "search-depth" => " N",
+            _ => " FILE",
+        }
+    }
+    let note = match key {
+        "install" => "Install a native bundle with --from, or upgrade the PyPI package without it.",
+        "from" => "Check a trusted, unpacked Blood release directory locally.",
+        "prefix" => "Install the native command under this directory (default ~/.local).",
+        "sha256" => "Require this SHA-256 digest for the local release manifest.",
+        "version" => "Require this release version for installation.",
+        "extensions" => "Load a trusted Python extension file or directory. Repeat to load more.",
+        "model" => "Choose a model ID.",
+        "provider" => "Select a provider for the chosen model.",
+        "hint" => "Include a proof hint in the prompt.",
+        "output" => if cmd == "prove" { "Choose plain text, event JSONL or a transcript." } else { "Write to this destination." },
+        "out" => if cmd == "project" { "Choose a JSON checkpoint file." } else { "Choose the output file." },
+        "link" => "Include a Lean web editor link containing the proof.",
+        "declaration" => "Select one declaration by name.",
+        "width" => "Choose a formatting width in columns.",
+        "cases" => "Limit the number of cases to test.",
+        "seconds" => if cmd == "compare-search" { "Set the time per attempt." } else { "Set a time budget in seconds." },
+        "github" => "Print GitHub Actions annotations.",
+        "project" => "Review a project checkpoint.",
+        "problems" => "Read benchmark problems from a JSON file.",
+        "set" => "Check the frozen revisions in the named benchmark set.",
+        "limit" => "Limit the number of entries.",
+        "start" => "Choose the first problem by one-based index.",
+        "report" => if cmd == "datagen" || cmd == "synth-lean" { "Read a trusted Lean baseline report." } else { "Write a detailed JSON report." },
+        "results" => "Write a compact results file.",
+        "report-only" => "Summarize a saved report without running Lean.",
+        "tactic" => "Choose automation, prover_finish or prover_search.",
+        "search-budget" => "Set the prover_search budget.",
+        "search-depth" => "Set the prover_search depth.",
+        "board" => "Choose a leaderboard JSON file.",
+        "run" => "Run the benchmark and record a complete score.",
+        "show" => "List existing scores.",
+        "name" => "Label this leaderboard entry.",
+        "candidates" => "Read named tactic lists by gap line from JSON.",
+        "proposal" => "Return a verified proposal from this strategy.",
+        "ranker" => "Load a trained tactic ranker.",
+        "attempts" => "Limit tactic attempts per gap.",
+        "explore" => "Also compare best_of_n, beam and sketch search.",
+        "beam-width" => "Set the beam width for --explore.",
+        "beam" => "Choose the number of candidates per search round.",
+        "search" => "Run best_of_n, beam or sketch search on the requested gap.",
+        "seed" => "Seed search with this tactic. Repeat for more tactics.",
+        "seeds" => "Read one Lean statement per line.",
+        "count" => "Choose how many benchmark statements to use as seeds.",
+        "templates" => "Prove bundled templates with Lean.",
+        "corpus" => "Read a JSONL corpus of solved problems.",
+        "prepare" => "Prepare chat data and a training launcher.",
+        "fidelity" => "Replay the tactics in chat data with Lean.",
+        "sft" => "Read instruction and tactic pairs from JSONL.",
+        "chat" => "Choose the chat data file.",
+        "chat-out" => "Write the entries that pass replay.",
+        "launcher" => "Choose the path for the training script.",
+        "spec" => "Give the intended integer result as an expression.",
+        "continue" => "Resume the latest chat for this project.",
+        "cwd" => "Choose the project directory.",
+        "session-id" => "Choose a named chat session.",
+        "max-turns" => "Limit model turns per task.",
+        "text-tools" => "Use JSON in text for models without native function calls.",
+        "images" => "Allow supported project images and saved images in model requests.",
+        "message" => "Supply the reply text.",
+        "turn" => "Select a question by its turn ID.",
+        "wait" => "Wait up to this many seconds for a request.",
+        "candidate" => "Read a proposed edit from JSON or - for stdin.",
+        "format" => "Choose the exported transcript format.",
+        "raw" => "Print session events as JSONL.",
+        "dir" => "Create a new project at this path.",
+        "url" => "Choose a llama.cpp endpoint.",
+        "port" => "Choose the loopback HTTP port. Default is 8765.",
+        "check-file" => "Run a file check through the MCP connection.",
+        "max-model-calls" => "Limit total model requests across the project.",
+        "token-budget" => "Limit total model tokens across the project.",
+        "cost-budget-usd" => "Cap estimated cost. Requires model prices.",
+        "max-attempts" => "Limit the number of formalization drafts.",
+        "confirm" => "Confirm the reviewed draft by its SHA-256 digest.",
+        "offline" => "Restrict model requests to loopback and use local lemma lookup.",
+        "no-model" => "Disable model requests.",
+        "line" => "Use the line interface on an interactive terminal.",
+        "no-record" => "Skip session recording.",
+        "full-file" => "Allow a complete candidate file. Compare its declarations against the original.",
+        "models" => if cmd == "providers" { "Query a provider for model IDs." } else { "Run up to 16 models after one automation pass." },
+        "no-hammers" => "Skip the initial Lean tactics.",
+        "no-goal-feedback" => "Omit open goals from model prompts.",
+        "max-steps" => "Limit model rounds per attempt. Zero disables model rounds.",
+        "context" => "Include file contents in the prompt. Repeat for more files.",
+        "adaptive" => "Allow additional rounds after progress.",
+        "timeout" => "Limit each toolchain subprocess.",
+        "n-attempts" => "Set the number of independent attempts.",
+        "json" => "Emit machine-readable JSON.",
+        "dry-run" => "Preview changes without writing.",
+        "apply" => "Recheck the proposed change and write it if accepted.",
+        "against" => "Compare with the saved specification.",
+        "no-replay" => "Skip leanchecker kernel replay.",
+        "plan" => "Print tasks and dependencies without running or saving them.",
+        "resume" => "Recheck saved results before reuse.",
+        "fill" => "Draft file changes into the checkpoint.",
+        "check-merged" => "Stage import dependencies and audit the combined project.",
+        "use-model" => "Allow calls to the selected model.",
+        "reserve-input" => "Reserve space for the prompt before each request.",
+        "workers" | "parallel" => "Set the concurrency limit.",
+        "skip" => "Cancel a task. Repeat for more IDs.",
+        "decompose" => "Split eligible conjunctions and check the combined proof.",
+        "events" => "Write task transitions to JSONL.",
+        "control" => "Read pause and cancellation instructions from JSON.",
+        "export-traces" => "Export eligible training proof steps as JSONL.",
+        "dependents" => "Check transitive importers using built Lake artifacts.",
+        "map" => "Write an interactive offline dependency map.",
+        "live" => "Send provider test requests. Charges may apply.",
+        "repair" => "Ask a live model to repair a fixed proof and check it with Lean.",
+        "require" => "Require discovery, streaming or tools during live tests.",
+        "route" => "Select an endpoint and model. Repeat to compare routes.",
+        "workspace" => "Confine file arguments to this project directory.",
+        "allow-tool" => "Expose this read-only HTTP tool. Repeat to select multiple tools.",
+        "check" => if cmd == "update" { "Force a new release lookup instead of using the one-day cache." } else if cmd == "serve" { "Probe the sandbox without listening." } else { "Fail if the source needs formatting." },
+        "test" => "Perform a stdio handshake with the generated command.",
+        "validate" => "Audit proofs. The native runner always performs this check.",
+        "demo" => "Create a standard-library project with two proof gaps.",
+        "review" => "Read a saved Lean draft or use - for stdin.",
+        "save-project" => "Save a confirmed draft to a queue manifest.",
+        "key" => "Use - to read the key privately from stdin.",
+        _ => "",
+    }
+    let label = "--$key$value"
+    if note.is_empty() { return "  $label" }
+    let gap = 28u64-std.num.min(26u64, label.len())
+    "  $label${" ".repeat(gap)}$note"
+}
+
+priv fn command_help(command: str) -> str fails { Problem } {
+    if command.is_empty() || command == "help" { return help() }
+    if !data_usage(command).is_empty() { return "Usage: prover ${data_usage(command)}" }
+    let summary = for line in help().lines() {
+        if line.starts_with("  $command ") { break line.trim() }
+    } else { fail problem("unknown command $command. See prover --help") }
+    let .Ok(parts) = (try summary.split_once("  ")) else { fail problem("invalid command summary") }
+    let usage = if command == "tactic-ranker" {
+        "tactic-ranker train CORPUS --out FILE\n       prover tactic-ranker suggest FILE STATEMENT\n       prover tactic-ranker serve FILE"
+    } else { parts.before.clone() }
+    let rows: Vec<str> = ["Usage: prover $usage [options]", "", parts.after.trim(), ""]
+    if usage.contains("TARGET") { rows.push("Use File.lean, File.lean:LINE or File.lean:theorem.\n") }
+    if command == "login" { rows.push("The provider CLI handles authorization. Use login NAME --key - with piped input to save a key for an HTTP API provider.\n") }
+    if command == "serve" { rows.push("Requires PROVER_SANDBOX=strict, Bubblewrap and PROVER_SERVICE_TOKEN.\n") }
+    if command == "bench" { rows.push(data_help()) }
+    if command == "review" { rows.push("PATCH is a saved proposal or - for stdin. With --project, pass a checkpoint file.\n") }
+    rows.push("Options")
+    rows.push("  -h, --help                  Show command help.")
+    for flag in flag_list(command).split_whitespace() { rows.push(option_usage(command, flag)) }
+    std.text.join(rows, "\n")
+}
+
+test "command help uses the supported options of the selected command only" {
+    for line in help().lines() {
+        if !line.starts_with("  ") { continue }
+        let command = line.split_whitespace()[0]
+        assert command_help(command)?.starts_with("Usage: prover $command")
+        for flag in flag_list(command).split_whitespace() {
+            assert option_usage(command, flag).ends_with(".")
+        }
+    }
+    assert command_help("project")?.contains("--workers N")
+    assert !command_help("ask")?.contains("--output")
+    assert command_help("doctor")?.contains("--route PROVIDER MODEL")
+    assert parse_cli(["check", "X.lean", "--help"])?.args == ["check"]
+    assert (try command_help("unknown")).is_err()
+}

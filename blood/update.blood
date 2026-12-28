@@ -1,0 +1,131 @@
+namespace prover
+
+priv fn version_string() -> str { "0.1.0" }
+
+priv fn pin_syntax(version: str) -> bool {
+    if version.is_empty() || version.len() > 128 || !std.text.is_ascii_digit(version.byte(0)) { return false }
+    for i in 1..version.len() {
+        let b = version.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 46 || b == 43 || b == 45) { return false }
+    }
+    true
+}
+
+// The running version is a final release. Compare public release components,
+// treating a matching pre-release as older and a post-release as newer.
+priv fn newer_release(raw: str, current: str) -> bool fails { Problem } {
+    let version = (raw.strip_prefix("v") ?? raw.clone()).lower()
+    if !pin_syntax(version) { fail problem("invalid release version") }
+    let rhs = current.split(".")
+    let pos = 0u64
+    let at = 0u64
+    let order = 0i32
+    while pos < version.len() {
+        let start = pos
+        while pos < version.len() && std.text.is_ascii_digit(version.byte(pos)) { pos += 1 }
+        if start == pos { fail problem("invalid release version") }
+        let number_part: Option<u64> = try std.num.parse_u64(version[start..pos])
+        let .Some(part) = number_part else { fail problem("invalid release version") }
+        let other = std.num.parse_u64(rhs.get(at) ?? "0") ?? 0
+        if order == 0 && part != other { order = if part > other { 1 } else { -1 } }
+        at += 1
+        if pos+1 >= version.len() || version.byte(pos) != 46 || !std.text.is_ascii_digit(version.byte(pos+1)) { break }
+        pos += 1
+    }
+    if order != 0 { return order > 0 }
+    while at < rhs.len() {
+        if rhs[at] != "0" { return false }
+        at += 1
+    }
+    let tail = version[pos..version.len()]
+    if tail.is_empty() { return false }
+    tail.starts_with(".post") || tail.starts_with("post") || tail.starts_with(".rev") ||
+    tail.starts_with("+") || (tail.starts_with("-") && tail.len() > 1 && std.text.is_ascii_digit(tail.byte(1)))
+}
+
+priv fn latest_release(force: bool, offline: bool) -> str needs { Runtime } fails { Problem } {
+    let path = "${configuration()}/releases.json"
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+    if !force {
+        let cache = config_object(path) ?? .Null
+        let latest = text(cache, "latest_version")
+        let package = text(cache, "package")
+        let age = now - (field(cache, "checked_at").as_f64() ?? 0.0)
+        if (package.is_empty() || package == "lean-prover") && age >= 0.0 && age < 86400.0 &&
+           (try newer_release(latest, version_string())).is_ok() { return latest }
+    }
+    if offline { fail problem("offline mode has no fresh release information") }
+    let config = "url = \"https://pypi.org/pypi/lean-prover/json\"\nheader = \"Accept: application/json\"\n"
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let .Ok(payload) = (try provider_json(config, tmp, 10)) else { fail problem("could not fetch release information") }
+    let latest = text(field(payload, "info"), "version").trim()
+    let _ = newer_release(latest, version_string())?
+    let entry = object([("checked_at", std.json.Value.from_f64(now)), ("latest_version", string(latest)),
+                        ("package", string("lean-prover"))])
+    if (try mkdir(parent(path))).is_err() || (try write_mode(path, "${entry.encode()}\n", 384)).is_err() {
+        std.sys.Stdio.eprintln("could not cache release information")
+    }
+    latest
+}
+
+priv fn upgrade_args(pipx: bool, uv: bool, python: str, version: str) -> Vec<str> {
+    let target = if version.is_empty() { "lean-prover" } else { "lean-prover==$version" }
+    if uv { return ["uv", "pip", "install", "--python", python.clone(), "--upgrade", target] }
+    if pipx {
+        if version.is_empty() { return ["pipx", "upgrade", target] }
+        return ["pipx", "install", "--force", target]
+    }
+    [python.clone(), "-m", "pip", "install", "--upgrade", target]
+}
+
+priv fn install_release(version: str) -> u8 needs { Runtime } fails { Problem } {
+    let python = std.sys.which("python3", .AllowScripts) ?? "python3"
+    let args = upgrade_args(std.sys.which("pipx", .AllowScripts).is_some(),
+                            std.sys.which("uv", .AllowScripts).is_some(), python, version)
+    let cmd = std.sys.command(args[0])
+    cmd.args = args.slice(1, args.len())
+    cmd.timeout_ns = 300000000000
+    let entries: Vec<str> = []
+    for key in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "VIRTUAL_ENV", "PIPX_HOME", "PIPX_BIN_DIR",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if std.sys.Env.var(key) is .Some(value) { entries.push("$key=$value") }
+    }
+    cmd.env = .Some(move entries)
+    put_line("Updating the Python distribution of lean-prover. Rebuild the Blood executable from source separately.")?
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { fail problem("cannot run ${args[0]}") }
+    if out.timed_out { fail problem("package installation timed out") }
+    put_line("${std.text.join(args, " ")}  (${out.status})")?
+    if succeeded(out) { put_line("Package installation completed.")?; return 0 }
+    std.sys.Stdio.eprintln("package installation failed")
+    1
+}
+
+priv fn update_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let version = opt(cli, "version")
+    if has(cli, "version") && !pin_syntax(version) { fail problem("invalid --version pin") }
+    if has(cli, "from") { return native_update(cli)? }
+    if has(cli, "prefix") || has(cli, "sha256") { fail problem("--prefix and --sha256 require --from DIR") }
+    if !has(cli, "install") && !version.is_empty() { fail problem("--version requires --install") }
+    let offline = has(cli, "offline") || enabled("PROVER_OFFLINE")
+    if offline && has(cli, "install") { std.sys.Stdio.eprintln("offline mode prevents installation"); return 1 }
+    let latest = match try latest_release(has(cli, "check"), offline) {
+        .Ok(value) => value.clone(),
+        .Err(e) => { std.sys.Stdio.eprintln("update check failed: ${e.message}"); return 1 },
+    }
+    let newer = newer_release(latest, version_string())?
+    if newer { put_line("update available: ${version_string()} -> $latest")? }
+    if has(cli, "install") && (newer || !version.is_empty()) { return install_release(version)? }
+    if newer { put_line("run with --install to upgrade the PyPI package")? }
+    else { put_line("lean-prover ${version_string()} is up to date")? }
+    0
+}
+
+test "compare Python releases numerically and keep pins as a single argument" {
+    assert newer_release("0.10.0", "0.9.0")?
+    assert !newer_release("0.1rc1", "0.1.0")? && !newer_release("0.1", "0.1.0")?
+    assert !newer_release("0.1.dev4", "0.1.0")? && newer_release("v0.1.post3", "0.1.0")?
+    assert !pin_syntax("--help") && !pin_syntax("0.1\n") && !pin_syntax("0.3 /example")
+    assert upgrade_args(true, false, "python3", "1.0")[3] == "lean-prover==1.0"
+    assert upgrade_args(true, true, "python3", "")[0] == "uv"
+    assert upgrade_args(false, false, "python3", "")[2] == "pip"
+}

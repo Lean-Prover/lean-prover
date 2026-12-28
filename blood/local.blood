@@ -1,0 +1,133 @@
+namespace prover
+
+priv fn config_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    if !exists(path) { return object([]) }
+    let data = parse(bounded_read(path, 4194304)?) ?? .Null
+    if !data.is_object() { fail problem("unreadable settings in $path") }
+    data
+}
+
+priv fn local_state() -> str needs { std.sys.Env } { "${configuration()}/state/llama.cpp.json" }
+
+priv fn llama_endpoint() -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let snapshot = config_object(local_state())?
+    let endpoint = text(snapshot, "endpoint")
+    if !endpoint.is_empty() { return endpoint }
+    std.sys.Env.var_non_empty("LLAMA_BASE_URL") ?? "http://127.0.0.1:8080"
+}
+
+priv fn credentials_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PROVER_CREDENTIALS_PATH") ?? "${configuration()}/credentials"
+}
+
+priv fn llama_key(route: Route) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let data = config_object(credentials_path())?
+    let credential = field(data, "llama.cpp")
+    let scope = text(field(credential, "extras"), "endpoint")
+    let key = text(credential, "access_token")
+    let endpoint = route.base.strip_suffix("/v1") ?? route.base.clone()
+    if !key.is_empty() && scope == endpoint { return key }
+    env("LLAMA_API_KEY")
+}
+
+priv fn local_use(model: str) needs { Runtime } fails { Problem } {
+    if model.is_empty() || model.contains("\n") || model.contains("\r") { fail problem("use requires --model ID") }
+    let path = "${configuration()}/models.json"
+    let store = config_object(path)?
+    let profiles: Vec<std.json.Value> = []
+    let selected = object([("name", string(model)), ("provider", string("llama.cpp"))])
+    if has_key(store, "profiles") {
+        for item in elements(field(store, "profiles"))? {
+            if text(item, "name").is_empty() { fail problem("invalid profile in $path") }
+            if text(item, "name") == model {
+                if text(item, "provider") != "llama.cpp" { fail problem("another provider already has a profile named $model") }
+                selected = item.clone()
+            } else { profiles.push(item.clone()) }
+        }
+    }
+    profiles.push(move selected)
+    let data = merged(store, object([("active", string(model)), ("profiles", array(move profiles))]))
+    prepare_outputs([], [path.clone()])?
+    write_mode(path, "${data.encode()}\n", 384)?
+    put_line("Selected llama.cpp model $model")?
+}
+
+priv fn configure_local(cli: Cli) needs { Runtime } fails { Problem } {
+    let endpoint = opt(cli, "url").trim()
+    while endpoint.ends_with("/") { endpoint = endpoint[0..endpoint.len()-1].clone() }
+    endpoint = endpoint.strip_suffix("/v1") ?? endpoint.clone()
+    if !local_url(endpoint) || endpoint.contains("\\") || endpoint.contains("?") || endpoint.contains("#") ||
+       endpoint.contains("\"") || endpoint.contains("@") || endpoint.split_whitespace().len() != 1 {
+        fail problem("local configure requires --url with a loopback endpoint")
+    }
+    let model = clean_text(opt(cli, "model"))?
+    let path = local_state()
+    let now = std.json.Value.from_i64(std.sys.Clock.wall().ns/1000000000)
+    let snapshot = object([("version", number(1)), ("endpoint", string(endpoint)), ("model", optional_string(model)),
+                           ("timestamp", now.clone())])
+    prepare_outputs([], [path.clone()])?
+    if has(cli, "key") {
+        let key = if opt(cli, "key") == "-" { stdin_text()?.trim_end() } else { opt(cli, "key") }
+        if key.is_empty() || key.contains("\r") || key.contains("\n") || key.contains("\x00") { fail problem("invalid key") }
+        let credentials = credentials_path()
+        let data = config_object(credentials)?
+        let entry = object([("provider", string("llama.cpp")), ("access_token", string(key)), ("issued_at", now),
+                            ("extras", object([("endpoint", string(endpoint))]))])
+        let updated = merged(data, object([("llama.cpp", entry)]))
+        may_write(credentials)?
+        mkdir(parent(credentials))?
+        write_mode(credentials, "${updated.encode()}\n", 384)?
+    }
+    write_mode(path, "${snapshot.encode()}\n", 384)?
+    put_line("Configured llama.cpp at $endpoint")?
+}
+
+priv fn reset_local() needs { Runtime } fails { Problem } {
+    let path = local_state()
+    let credentials = credentials_path()
+    let data = config_object(credentials)?
+    if exists(path) { may_write(path)? }
+    if has_key(data, "llama.cpp") {
+        may_write(credentials)?
+        let updated = merged(data, object([]), ["llama.cpp"])
+        write_mode(credentials, "${updated.encode()}\n", 384)?
+    }
+    if exists(path) {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail problem("cannot reset $path") }
+    }
+    put_line("Removed the llama.cpp endpoint and saved key.")?
+}
+
+priv fn local_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let action = cli.args.get(0) ?? "status"
+    match action {
+        "configure" => configure_local(cli)?,
+        "reset" => reset_local()?,
+        "use" => local_use(clean_text(opt(cli, "model"))?)?,
+        "status" | "doctor" => {
+            let r = provider_route("llama.cpp", "", true)?
+            let state = config_object(local_state())?
+            let models: Vec<str> = []
+            let error = ""
+            match try list_models(r) {
+                .Ok(ids) => { models = ids.clone() },
+                .Err(e) => { error = e.message.clone() },
+            }
+            let ok = error.is_empty()
+            let endpoint = r.base.strip_suffix("/v1") ?? r.base.clone()
+            let model = text(state, "model")
+            let warning = if ok && !model.is_empty() && !models.contains(model) { "configured model is missing" } else { error.clone() }
+            let report = object([("backend", string(r.name)), ("endpoint", string(endpoint)), ("model", optional_string(model)),
+                                 ("models", encode(models)), ("reachable", boolean(ok)), ("warning", optional_string(warning))])
+            if has(cli, "json") { put_line(report.encode())? }
+            else {
+                put_line("backend: llama.cpp\nendpoint: $endpoint\nconfigured model: $model\nreachable: $ok")?
+                if ok { put_line("models: ${std.text.join(models, ", ")}")? }
+                if !warning.is_empty() { put_line("warning: $warning")? }
+            }
+            if !ok { return 1 }
+        },
+        _ => fail problem("unknown local action $action"),
+    }
+    0
+}

@@ -1,0 +1,123 @@
+namespace prover
+
+priv fn passed_challenge(row: std.json.Value) -> bool {
+    if !row.is_object() || truth(field(row, "error")) { return false }
+    let explicit = false
+    for key in ["ok", "success"] {
+        if !has_key(row, key) { continue }
+        if !flag(row, key) { return false }
+        explicit = true
+    }
+    if has_key(row, "status") {
+        let allowed: Vec<str> = ["ok", "success", "passed"]
+        if !allowed.contains(text(row, "status")) { return false }
+        explicit = true
+    }
+    explicit
+}
+
+priv fn compare_challenge(root: str, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    if lake_root(root)? != root { fail problem("expected a Lake project directory") }
+    let help = run_process(root, child_environment(), "lake", ["--help"], 15)?
+    if !succeeded(help) || !help.stdout.lines().any({ line => line.trim_start().starts_with("comparator ") }) {
+        return object([("ok", boolean(false)), ("status", string("unavailable")),
+                       ("reason", string("The selected Lake does not advertise comparator support."))])
+    }
+    let out = run_process(root, child_environment(), "lake", ["comparator", "--json"], timeout)?
+    let report = parse(out.stdout) ?? .Null
+    let ok = succeeded(out)
+    if report.is_array() {
+        ok = ok && report.len() != 0 && !elements(report)?.any({ row => !passed_challenge(row) })
+    } else { ok = ok && passed_challenge(report) }
+    let code = match out.status { .Code { code } => number(code.to_u64()), _ => std.json.Value.Null }
+    let sandbox = if env("PROVER_SANDBOX") == "strict" { "strict" } else { "project" }
+    object([("ok", boolean(ok)), ("status", string(if ok { "passed" } else { "failed" })),
+            ("exit_code", code), ("sandbox", string(sandbox)), ("report", report), ("stderr", string(out.stderr))])
+}
+
+priv fn clipped(value: str, limit: u64) -> str {
+    value[0..value.floor_char_boundary(std.num.min(value.len(), limit))].clone()
+}
+
+priv fn loogle_hits(data: std.json.Value, limit: u64) -> Vec<std.json.Value> fails { Problem } {
+    let rows = if data.is_object() { field(data, "hits") } else { data.clone() }
+    let hits: Vec<std.json.Value> = []
+    for row in elements(rows)? {
+        let name = row.as_str() ?? text(row, "name")
+        if name.trim().is_empty() { continue }
+        let signature = field(row, "type").as_str() ?? text(row, "decl")
+        hits.push(object([("name", string(clipped(name, 512))), ("type", string(clipped(signature, 8192))),
+                          ("doc", string(clipped(text(row, "doc"), 300)))]))
+        if hits.len() >= limit { break }
+    }
+    if hits.is_empty() && rows.len() > 0 { fail problem("invalid_response") }
+    hits
+}
+
+// The Python package can create a local Mathlib index. Read one row at a time
+// so even a large index does not require a second full copy in parsed form.
+priv fn keyword_hits(root: str, query: str, limit: u64) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Problem } {
+    let raw = mathlib_index(root)?
+    let hits: Vec<Premise> = []
+    let needle = query.trim().lower()
+    let words = needle.replace(".", " ").replace("_", " ").split_whitespace()
+    try {
+        let cursor = std.json.Cursor.new(raw)
+        while cursor.next_elem()? is .Some(item) {
+            let row = item.decode<std.json.Value>()?
+            let name = text(row, "name")
+            if name.is_empty() { continue }
+            let signature = text(row, "signature")
+            let key = name.lower()
+            let score = if key == needle { 10000u64 } else if key.contains(needle) { 1000u64 } else { 0u64 }
+            for word in words {
+                if key.contains(word) { score += 10 }
+                else if word.char_count() >= 2 && signature.contains(word) { score += 1 }
+            }
+            if score == 0 { continue }
+            hits.push(Premise { name, module: signature, score })
+            if hits.len() >= 2*limit { best_names(mut hits, limit) }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem("invalid lemma index"),
+    }
+    best_names(mut hits, limit)
+    [object([("name", string(h.name)), ("type", string(h.module)), ("doc", string(""))]) for h in hits]
+}
+
+priv fn loogle_online(query: str, limit: u64) -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
+    let url = std.sys.Env.var_non_empty("LOOGLE_API_URL") ?? "https://loogle.lean-lang.org/json"
+    if (!url.starts_with("https://") && !local_url(url)) || url.contains("@") || url.contains("?") ||
+       url.contains("#") || url.contains("\\") || url.contains("\"") { fail problem("invalid_endpoint") }
+    for i in 0..url.len() { if url.byte(i) <= 32 || url.byte(i) == 127 { fail problem("invalid_endpoint") } }
+    url.push("?q=")
+    std.enc.push_percent(mut url, query, .Component)
+    let raw = provider_body("url = ${std.json.encode(url)}\n", std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", 10) ?? ""
+    if raw.is_empty() { fail problem("unavailable") }
+    if raw.len() > 2000000 { fail problem("oversized_response") }
+    let result = loogle_hits(parse(raw) ?? .Null, limit) ?? []
+    if result.is_empty() { fail problem("no_matches") }
+    result
+}
+
+priv fn loogle_search(query: str, limit: u64, offline: bool) -> std.json.Value needs { Runtime } fails { Problem } {
+    if query.trim().is_empty() || query.char_count() > 4096 { fail problem("expected a nonempty query of at most 4096 characters") }
+    let reason = "offline"
+    if !offline && !enabled("PROVER_OFFLINE") {
+        let outcome = try loogle_online(query.trim(), limit)
+        match outcome {
+            .Ok(rows) => return object([("hits", encode(rows)), ("source", string("loogle")), ("status", string("ok"))]),
+            .Err(error) => reason = error.message.clone(),
+        }
+    }
+    let hits = keyword_hits(bundled()?, query, limit) ?? []
+    object([("hits", array(move hits)), ("source", string("local_keyword")), ("status", string(reason))])
+}
+
+test "comparator requires explicit success and loogle accepts bare names" {
+    assert passed_challenge(parse(r#"{"success":true,"status":"ok"}"#)?)
+    assert !passed_challenge(parse(r#"{"ok":true,"success":false}"#)?)
+    assert !passed_challenge(object([]))
+    let rows = loogle_hits(parse(r#"{"hits":["Nat.mul_comm",{"name":"t","decl":"theorem t : True"}]}"#)?, 2)?
+    assert rows.len() == 2 && text(rows[1], "type") == "theorem t : True"
+}

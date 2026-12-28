@@ -1,0 +1,254 @@
+namespace prover
+
+// Each instruction refers only to earlier ones. A local binding gets its own
+// register so the evaluator and the Lean translation both share its value.
+priv struct Arithmetic {
+    op: str, lean: str, size: u64 = 1, lhs: u64 = 0, rhs: u64 = 0,
+}
+
+priv struct Contract {
+    name: str = "", params: u64 = 0, names: Vec<str> = [], registers: Vec<u64> = [],
+    ops: Vec<Arithmetic> = [], bindings: Vec<str> = [], actual: u64 = 0, expected: u64 = 0,
+}
+
+priv struct Formula { tokens: Vec<str>, at: u64 = 0 }
+
+priv fn formula(line: str) -> Formula fails { Problem } {
+    let words: Vec<str> = []
+    let at = 0u64
+    while at < line.len() {
+        let start = at
+        let b = line.byte(at)
+        at += 1
+        if b == 32 || b == 9 { continue }
+        if b == 35 { break }
+        if std.text.is_ascii_alnum(b) || b == 95 {
+            while at < line.len() && (std.text.is_ascii_alnum(line.byte(at)) || line.byte(at) == 95) { at += 1 }
+        } else if b == 45 && at < line.len() && line.byte(at) == 62 { at += 1 }
+        else if b >= 128 || !"()+-*,=:".contains(line[start..at]) { fail problem("unsupported integer syntax") }
+        words.push(line[start..at].clone())
+        if words.len() > 256 { fail problem("expression too long") }
+    }
+    Formula { tokens: move words }
+}
+
+priv fn take_token(mut f: Formula, token: str) -> bool {
+    if f.at == f.tokens.len() || f.tokens[f.at] != token { return false }
+    f.at += 1
+    true
+}
+
+priv fn require_token(mut f: Formula, token: str) fails { Problem } {
+    if !take_token(mut f, token) { fail problem("expected $token in integer function") }
+}
+
+priv fn plain_name(mut f: Formula) -> str fails { Problem } {
+    let forbidden: Vec<str> = ["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+        "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"]
+    let word = f.tokens.get(f.at) ?? ""
+    if word.is_empty() || !(std.text.is_ascii_alpha(word.byte(0)) || word.byte(0) == 95) || forbidden.contains(word) {
+        fail problem("expected a plain Python identifier")
+    }
+    f.at += 1
+    word
+}
+
+priv fn register(mut c: Contract, op: Arithmetic) -> u64 fails { Problem } {
+    if c.ops.len() >= 128 { fail problem("function and specification exceed 128 syntax nodes") }
+    if op.size > 384 { fail problem("expanded expression exceeds the verification limit") }
+    c.ops.push(op.clone())
+    c.ops.len()-1
+}
+
+priv fn parse_integer(mut c: Contract, mut f: Formula, precedence: u64, depth: u64, available: u64)
+    -> u64 fails { Problem } {
+    if depth > 64 || f.at >= f.tokens.len() { fail problem("expected an integer expression") }
+    let left = 0u64
+    if take_token(mut f, "(") {
+        left = parse_integer(mut c, mut f, 0, depth+1, available)?
+        require_token(mut f, ")")?
+    } else if take_token(mut f, "-") {
+        let sub = parse_integer(mut c, mut f, 3, depth+1, available)?
+        let op = Arithmetic { op: "neg", lean: "(-${c.ops[sub].lean})", size: 2+c.ops[sub].size, lhs: sub }
+        left = register(mut c, op)?
+    } else {
+        let value = f.tokens[f.at].clone()
+        f.at += 1
+        if std.text.is_ascii_digit(value.byte(0)) {
+            let n = std.num.parse_u64(value) ?? 1000000000
+            if n >= 1000000000 || "$n" != value { fail problem("expected a small decimal integer") }
+            left = register(mut c, Arithmetic { op: "number", lean: move value, lhs: n })?
+        } else {
+            let found = false
+            for i in 0..available {
+                if value == c.names[i] { found = true; left = c.registers[i]; break }
+            }
+            if !found { fail problem("unknown integer name $value") }
+        }
+    }
+    while f.at < f.tokens.len() {
+        let sign = f.tokens[f.at].clone()
+        let priority = match sign { "+" | "-" => 1u64, "*" => 2u64, _ => 0u64 }
+        if priority <= precedence { break }
+        f.at += 1
+        let right = parse_integer(mut c, mut f, priority, depth+1, available)?
+        let node = Arithmetic { op: sign.clone(), lean: "(${c.ops[left].lean} $sign ${c.ops[right].lean})",
+                                size: c.ops[left].size + c.ops[right].size + 2, lhs: left, rhs: right }
+        left = register(mut c, node)?
+    }
+    left
+}
+
+priv fn integer_body(mut c: Contract, mut f: Formula, available: u64) -> u64 fails { Problem } {
+    let out = parse_integer(mut c, mut f, 0, 0, available)?
+    if f.at != f.tokens.len() { fail problem("only integer parameters, literals, +, - and * are supported") }
+    out
+}
+
+priv fn parse_contract(source: str, spec: str) -> Contract fails { Problem } {
+    if source.len()+spec.len() > 8192 { fail problem("function and specification exceed 8192 bytes") }
+    let c = Contract {}
+    let lines: Vec<str> = []
+    for raw in source.replace("\r\n", "\n").split("\n") {
+        if !raw.trim().is_empty() && !raw.trim().starts_with("#") { lines.push(raw.trim_end()) }
+    }
+    if lines.is_empty() || lines.len() > 8 || lines[0].trim_start() != lines[0] { fail problem("expected one function") }
+    let head = formula(lines[0])?
+    require_token(mut head, "def")?
+    c.name = plain_name(mut head)?
+    require_token(mut head, "(")?
+    loop {
+        let name = plain_name(mut head)?
+        if c.names.contains(name) || c.names.len() == 6 { fail problem("expected 1 to 6 distinct parameters") }
+        require_token(mut head, ":")?
+        require_token(mut head, "int")?
+        let i = c.names.len()
+        let index = register(mut c, Arithmetic { op: "parameter", lean: "v$i", lhs: i })?
+        c.names.push(move name)
+        c.registers.push(index)
+        if !take_token(mut head, ",") || (head.tokens.get(head.at) ?? "") == ")" { break }
+    }
+    c.params = c.names.len()
+    require_token(mut head, ")")?
+    require_token(mut head, "->")?
+    require_token(mut head, "int")?
+    require_token(mut head, ":")?
+    let indent = ""
+    if head.at < head.tokens.len() {
+        if lines.len() != 1 { fail problem("unexpected statements after inline function") }
+        require_token(mut head, "return")?
+        let n = c.params
+        c.actual = integer_body(mut c, mut head, n)?
+    } else {
+        if lines.len() < 2 { fail problem("missing function body") }
+        for i in 1..lines.len() {
+            let line = lines[i]
+            let space = line[0..line.len()-line.trim_start().len()].clone()
+            if space.is_empty() || (i > 1 && space != indent) { fail problem("invalid function indentation") }
+            indent = move space
+            let f = formula(line)?
+            let n = c.names.len()
+            if i+1 == lines.len() {
+                require_token(mut f, "return")?
+                c.actual = integer_body(mut c, mut f, n)?
+            } else {
+                let name = plain_name(mut f)?
+                if c.names.contains(name) { fail problem("expected a fresh local name") }
+                require_token(mut f, "=")?
+                let value = integer_body(mut c, mut f, n)?
+                let op = Arithmetic { op: "local", lean: "v$n", lhs: value, size: c.ops[value].size+1 }
+                let index = register(mut c, op)?
+                c.bindings.push("let v$n : Int := ${c.ops[value].lean}")
+                c.registers.push(index)
+                c.names.push(move name)
+            }
+        }
+    }
+    let expected = formula(spec)?
+    let params = c.params
+    c.expected = integer_body(mut c, mut expected, params)?
+    c
+}
+
+priv fn contract_values(c: Contract, inputs: Vec<i64>) -> (str, str) {
+    let values: Vec<std.bigint.BigInt> = []
+    for op in c.ops {
+        let value = match op.op {
+            "parameter" => std.bigint.BigInt.from_i64(inputs[op.lhs]),
+            "number" => std.bigint.BigInt.from_u64(op.lhs),
+            "local" => values[op.lhs].clone(),
+            "neg" => values[op.lhs].neg(),
+            "+" => values[op.lhs].add(values[op.rhs]),
+            "-" => values[op.lhs].sub(values[op.rhs]),
+            _ => values[op.lhs].mul(values[op.rhs]),
+        }
+        values.push(move value)
+    }
+    (values[c.actual].to_str(), values[c.expected].to_str())
+}
+
+priv fn contract_draft(source: str, expected: str) -> std.json.Value fails { Problem } {
+    let c = parse_contract(source, expected)?
+    let variables: Vec<str> = []
+    let bindings = std.json.object()
+    let cases = 1u64
+    for i in 0..c.names.len() {
+        bindings.push(c.names[i], string("v$i"))
+        if i < c.params { variables.push("v$i"); cases *= 5 }
+    }
+    let args = std.text.join(variables, " ")
+    let binder = "($args : Int)"
+    let lines = c.bindings.clone()
+    lines.push(c.ops[c.actual].lean.clone())
+    let code = "import Mathlib.Tactic.Ring\n\ndef pilotImplementation $binder : Int :=\n  ${std.text.join(lines, "\n  ")}\n"
+    code.push("def pilotSpecification $binder : Int := ${c.ops[c.expected].lean}\n")
+    let result = std.json.object()
+    result.push("function", string(c.name))
+    result.push("spec", string(expected))
+    result.push("spec_sha256", string(digest(expected)))
+    result.push("source_sha256", string(digest(source)))
+    result.push("bindings", bindings.finish())
+    result.push("assumptions", array([string("All arguments are mathematical integers"), string("Resource limits and exceptions are excluded")]))
+    let sample: Vec<i64> = [0, 1, -1, 2, -2]
+    for index in 0..cases {
+        let n = index
+        let xs: Vec<i64> = []
+        for _ in 0..c.params { xs.push(sample[n%5]); n /= 5 }
+        xs.reverse()
+        let (a, b) = contract_values(c, xs)
+        if a == b { continue }
+        let inputs = std.json.object()
+        for i in 0..xs.len() { inputs.push(c.names[i], std.json.Value.from_i64(xs[i])) }
+        let concrete = std.text.join(["($x : Int)" for x in xs], " ")
+        code.push("theorem pilotCounterexample : pilotImplementation $concrete ≠ pilotSpecification $concrete := by decide\n")
+        result.push("inputs", inputs.finish())
+        result.push("actual", parse(a)?)
+        result.push("expected", parse(b)?)
+        result.push("lean", string(code))
+        return result.finish()
+    }
+    code.push("theorem pilotContract $binder : pilotImplementation $args = pilotSpecification $args := by\n  unfold pilotImplementation pilotSpecification\n  ring\n")
+    result.push("lean", string(code))
+    result.finish()
+}
+
+test "integer contract uses fresh Int bindings and Python precedence" {
+    let source = "def diff(x:int, y:int)->int:\n    a = x+y\n    b = x-y\n    return a*b"
+    let draft = contract_draft(source, "x*x-y*y")?
+    assert text(draft, "lean").contains("let v3 : Int := (v0 - v1)")
+    assert text(draft, "lean").contains("pilotContract")
+    let wrong = contract_draft(source, "x*x+y*y")?
+    assert count(field(wrong, "inputs"), "y") == 1
+    assert field(wrong, "actual").as_i64() == .Some(-1)
+    assert (try parse_contract(source, "a*b")).is_err()
+}
+
+test "integer contract never accepts calls, new statements or unbounded expansion" {
+    for term in ["x//2", "x if x else 0", "abs(x)", "True", "x**2", "open('x')"] {
+        assert (try parse_contract("def f(x:int)->int: return $term", "x")).is_err()
+    }
+    assert (try parse_contract("def f(x:int)->int: return x\nf(0)", "x")).is_err()
+    let big = "def f(x:int)->int:\n  a=x*x*x\n  b=a*a*a\n  c=b*b*b\n  d=c*c*c\n  e=d*d*d\n  return e"
+    assert (try parse_contract(big, "x")).is_err()
+}

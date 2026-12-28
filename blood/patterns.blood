@@ -1,0 +1,132 @@
+// Small candidate formulas for partial sums, products and recurrences.
+// Fitting samples proposes an induction hypothesis. It never closes a goal.
+namespace prover
+
+priv struct BasisTerm { power: u64, base: Fraction, weight: Fraction }
+priv struct SeriesFormula { above: Vec<BasisTerm> = [], below: Vec<BasisTerm> = [] }
+
+priv fn sample_basis(b: BasisTerm, n: u64) -> Fraction fails { Problem } {
+    let polynomial = power_q(count_q(n), b.power)?
+    if b.base == whole_q(1) { return polynomial }
+    mul_q(polynomial, power_q(b.base, n)?)?
+}
+
+priv fn sample_total(terms: Vec<BasisTerm>, n: u64) -> Fraction fails { Problem } {
+    let value = whole_q(0)
+    for t in terms { value = add_q(value, mul_q(t.weight, sample_basis(t, n)?)?)? }
+    value
+}
+
+priv fn formula_value(f: SeriesFormula, n: u64) -> Fraction fails { Problem } {
+    let top = sample_total(f.above, n)?
+    if f.below.is_empty() { return top }
+    div_q(top, sample_total(f.below, n)?)?
+}
+
+priv fn basis_term(power: u64, base: Fraction) -> BasisTerm {
+    BasisTerm { power, base: base.clone(), weight: whole_q(1) }
+}
+
+priv fn fit_basis(values: Vec<Fraction>, high: u64, low: u64, base: Fraction, mixed: bool) -> SeriesFormula fails { Problem } {
+    let basis: Vec<BasisTerm> = []
+    if base != whole_q(1) {
+        basis.push(basis_term(0, base))
+        if mixed { basis.push(basis_term(1, base)) }
+    }
+    for i in 0..high+1 { basis.push(basis_term(i, whole_q(1))) }
+    let split = basis.len()
+    for i in 1..low+1 { basis.push(basis_term(i, whole_q(1))) }
+    if values.len() < basis.len()+1 { fail problem("insufficient samples") }
+    let rows: Vec<Vec<Fraction>> = []
+    for n in 0..values.len() {
+        let row: Vec<Fraction> = []
+        for i in 0..basis.len() {
+            let x = sample_basis(basis[i], n)?
+            if i >= split { row.push(mul_q(minus_q(values[n]), x)?) }
+            else { row.push(move x) }
+        }
+        row.push(values[n].clone())
+        rows.push(move row)
+    }
+    let solution = coefficients(rows, true)?
+    let form = SeriesFormula {}
+    if low > 0 { form.below.push(basis_term(0, whole_q(1))) }
+    for i in 0..basis.len() {
+        if solution[i].top.is_zero() { continue }
+        basis[i].weight = solution[i].clone()
+        if i < split { form.above.push(basis[i].clone()) }
+        else {
+            if solution[i].top.is_neg() { fail problem("possible zero denominator") }
+            form.below.push(basis[i].clone())
+        }
+    }
+    for n in 0..values.len() {
+        if formula_value(form, n)? != values[n] { fail problem("sample did not fit") }
+    }
+    form
+}
+
+priv fn fit_formula(values: Vec<Fraction>) -> SeriesFormula fails { Problem } {
+    if values.len() < 3 || values.len() > 32 { fail problem("sample length") }
+    for i in 0..6 {
+        if (try fit_basis(values, i, 0, whole_q(1), false)) is .Ok(f) { return f.clone() }
+    }
+    for (a, b) in [(2i64,1i64), (3,1), (4,1), (5,1), (-1,1), (-2,1), (10,1), (1,2), (1,3), (2,3), (1,4), (1,10)] {
+        let base = div_q(whole_q(a), whole_q(b))?
+        if (try fit_basis(values, 1, 0, base, false)) is .Ok(f) { return f.clone() }
+        if (try fit_basis(values, 2, 0, base, true)) is .Ok(f) { return f.clone() }
+    }
+    for (low, high) in [(1u64,1u64), (1,2), (2,2), (2,3)] {
+        if (try fit_basis(values, high, low, whole_q(1), false)) is .Ok(f) { return f.clone() }
+    }
+    fail problem("no short formula")
+}
+
+priv fn show_basis(terms: Vec<BasisTerm>, n: str, kind: str) -> str {
+    let parts: Vec<str> = []
+    let cast = if kind == "ℕ" || kind == "Nat" { n.clone() } else { "($n : $kind)" }
+    let left = terms.len()
+    while left > 0 {
+        left -= 1
+        let t = terms[left]
+        let value = if t.power == 0 { "" } else if t.power == 1 { cast.clone() } else { "$cast ^ ${t.power}" }
+        if t.base != whole_q(1) {
+            let base = if t.base.bottom == std.bigint.BigInt.one() && t.base.top.is_pos() { show_q(t.base) }
+                       else { "(${show_q(t.base)})" }
+            if !value.is_empty() { value.push(" * ") }
+            value.push("$base ^ $n")
+        }
+        if value.is_empty() {
+            parts.push(if t.weight == whole_q(1) { "1" } else { "(${show_q(t.weight)})" })
+        } else if t.weight == whole_q(1) { parts.push(move value) }
+        else { parts.push("(${show_q(t.weight)}) * $value") }
+    }
+    if parts.is_empty() { "0" } else { std.text.join(parts, " + ") }
+}
+
+priv fn show_formula(f: SeriesFormula, n: str, kind: str) -> str {
+    let above = show_basis(f.above, n, kind)
+    if f.below.is_empty() { above }
+    else { "($above) / (${show_basis(f.below, n, kind)})" }
+}
+
+test "exact formulas fit polynomials, geometric growth and telescoping sums" {
+    try {
+        let triangle: Vec<Fraction> = []
+        let geometric: Vec<Fraction> = []
+        let ratio: Vec<Fraction> = []
+        let mixed: Vec<Fraction> = []
+        for n in 0..13 {
+            triangle.push(div_q(count_q(n*(n+1)), whole_q(2))?)
+            geometric.push(add_q(power_q(whole_q(2), n)?, whole_q(-1))?)
+            ratio.push(div_q(count_q(n), count_q(n+1))?)
+            mixed.push(add_q(mul_q(add_q(count_q(n), whole_q(-2))?, power_q(whole_q(3), n)?)?, whole_q(1))?)
+        }
+        assert show_formula(fit_formula(triangle)?, "n", "ℚ") == "(1 / 2) * (n : ℚ) ^ 2 + (1 / 2) * (n : ℚ)"
+        assert show_formula(fit_formula(geometric)?, "n", "ℚ") == "(-1) + 2 ^ n"
+        assert formula_value(fit_formula(ratio)?, 19)? == div_q(whole_q(19), whole_q(20))?
+        assert formula_value(fit_formula(mixed)?, 14)? == whole_q(57395629)
+        let irregular = [count_q(x) for x in [2u64,3,5,7,11,13,17,19,23,29]]
+        assert (try fit_formula(irregular)).is_err()
+    } catch { _ => assert false }
+}

@@ -1,0 +1,67 @@
+namespace prover
+
+priv fn screen_profiles(mut ui: Screen, choose: bool) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let data = config_object("${configuration()}/models.json")?
+    let rows = elements(data.get("profiles") ?? array([]))?
+    let selected = text(data, "active")
+    if choose {
+        ui.profile = for i in 0..rows.len() { if text(rows[i], "name") == selected { break i } } else { 0u64 }
+    }
+    if ui.profile >= rows.len() { ui.profile = if rows.is_empty() { 0 } else { rows.len()-1 } }
+    let shown: Vec<str> = []
+    let ids: Vec<str> = []
+    let first = if ui.profile < 5 { 0u64 } else { ui.profile-4 }
+    for i in 0..rows.len() {
+        let p = rows[i]
+        let id = clean_text(text(p, "name"))?
+        if id.is_empty() || id.split_whitespace().len() != 1 { fail problem("invalid saved profile") }
+        ids.push(id.clone())
+        if i < first || i > first+12 { continue }
+        let label = text(p, "label")
+        let provider = text(p, "provider")
+        let mark = if id == selected { "*" } else { " " }
+        let cursor = if i == ui.profile { ">" } else { " " }
+        shown.push("$cursor$mark $id    $provider    $label")
+    }
+    if ids.is_empty() { shown.push("No saved profiles. Press a to add one.") }
+    ui.profiles = move ids
+    ui.focus = .Models
+    screen_detail(mut ui, "Model profiles", std.text.join(shown, "\n"))
+    ui.notice = if selected.is_empty() { "Select a model or add a profile" } else { "Active profile  $selected" }
+}
+
+priv fn profile_key(mut ui: Screen, mut t: Terminal, code: str) needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let id = ui.profiles.get(ui.profile) ?? ""
+    if ui.focus == .DeleteProfile {
+        if (code == "y" || code == "Y") && !id.is_empty() {
+            let notice = screen_capture(mut t, "/models delete $id")?
+            screen_profiles(mut ui, false)?
+            ui.notice = notice
+        } else { screen_profiles(mut ui, false)? }
+        return
+    }
+    let len = ui.profiles.len()
+    if code == "q" { ui.focus = .Browse; screen_detail(mut ui); ui.notice = ""; return }
+    if code == "a" { edit_screen(mut ui, .Prompt, "/models add "); return }
+    if id.is_empty() { return }
+    if code == "j" || code == "Down" { ui.profile = (ui.profile+1)%len; return screen_profiles(mut ui, false)? }
+    if code == "k" || code == "Up" { ui.profile = (ui.profile+len-1)%len; return screen_profiles(mut ui, false)? }
+    if code == "d" { ui.focus = .DeleteProfile; ui.notice = "Delete saved profile $id?"; return }
+    if code == "e" {
+        let data = config_object("${configuration()}/models.json")?
+        for p in elements(data.get("profiles") ?? array([]))? {
+            if text(p, "name") == id {
+                let fields = profile_editable(p)
+                edit_screen(mut ui, .Prompt, "/models edit $id ${fields.encode()}")
+                return
+            }
+        }
+        fail problem("profile changed. Open the list again")
+    }
+    if code == "Enter" || code == "Ctrl-J" {
+        let _ = screen_capture(mut t, "/models use $id")?
+        ui.focus = .Browse
+        ui.notice = "Selected model  $id"
+        screen_detail(mut ui)
+    }
+}

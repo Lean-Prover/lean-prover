@@ -1,0 +1,228 @@
+namespace prover
+
+@derive(std.Json)
+priv struct Declaration {
+    name: str, kind: str, line: u64, gap: bool, compiled: bool, uses: Vec<str>,
+}
+@derive(std.Json)
+priv struct BuiltModule { module: str, imports: Vec<str>, declared: Vec<Declaration> }
+@derive(std.Json)
+priv struct Item { name: str, kind: str, line: u64, file: str, needed_by: Vec<str> }
+@derive(std.Json)
+priv struct Status {
+    root: str, ok: bool = false, theorems: u64 = 0, finished: u64 = 0,
+    gaps: Vec<Item> = [], assumed: Vec<Item> = [], compiled: Vec<Item> = [],
+    changed: Vec<str> = [], missing: Vec<str> = [],
+}
+
+priv fn visible_from(modules: Vec<BuiltModule>, start: str) -> Set<str> {
+    let reached = Set.new<str>()
+    let todo: Vec<str> = [start.clone()]
+    while !todo.is_empty() {
+        let name = todo.pop() ?? ""
+        if !reached.insert(name.clone()) { continue }
+        for m in modules {
+            if m.module == name {
+                for dep in m.imports { todo.push(dep.replace("«", "").replace("»", "")) }
+            }
+        }
+    }
+    reached
+}
+
+priv fn rank(mut items: Vec<Item>) {
+    items.sort_by { a, b =>
+        if a.needed_by.len() != b.needed_by.len() { b.needed_by.len().cmp(a.needed_by.len()) }
+        else if a.file != b.file { a.file.cmp(b.file) }
+        else { a.line.cmp(b.line) }
+    }
+}
+
+// Traverse reverse edges through definitions. Unrelated modules may reuse the same name.
+priv fn follow(modules: Vec<BuiltModule>, files: Map<str, str>, mut status: Status, mut nodes: Vec<MapNode>, draw: bool) fails { Problem } {
+    let homes = Map.new<str, Vec<u64>>()
+    let decls: Vec<Declaration> = []
+    let owners: Vec<str> = []
+    let users: Vec<Vec<u64>> = []
+    for m in modules {
+        if !files.contains(m.module) { fail problem("unexpected module ${m.module}") }
+        for d in m.declared {
+            let indices = homes.remove(d.name) ?? []
+            indices.push(decls.len())
+            homes.insert(d.name.clone(), move indices)
+            decls.push(d.clone())
+            owners.push(m.module.clone())
+            users.push([])
+        }
+    }
+    let visibility = Map.new<str, Set<str>>()
+    for i in 0..decls.len() {
+        for name in decls[i].uses {
+            let .Some(options) = homes.get_view(name) else { continue }
+            if options.len() == 1 { users[options[0]].push(i); continue }
+            if !visibility.contains(owners[i]) {
+                visibility.insert(owners[i].clone(), visible_from(modules, owners[i]))
+            }
+            if visibility.get_view(owners[i]) is .Some(visible) {
+                for at in options {
+                    if visible.contains(owners[at]) { users[at].push(i); break }
+                }
+            }
+        }
+    }
+    let unfinished = Set.new<u64>()
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if !d.gap && !d.compiled && d.kind != "axiom" { continue }
+        let item = Item { name: d.name.clone(), kind: d.kind.clone(), line: d.line,
+                          file: files.lookup(owners[i]) ?? "", needed_by: [] }
+        let seen = Set.new<u64>()
+        let todo: Vec<u64> = [i]
+        while !todo.is_empty() {
+            let index = todo.pop() ?? i
+            if !seen.insert(index) { continue }
+            if d.gap { unfinished.insert(index) }
+            if index != i && decls[index].kind == "theorem" { item.needed_by.push(decls[index].name.clone()) }
+            todo.append_copy(users[index])
+        }
+        item.needed_by.sort()
+        if d.gap { status.gaps.push(move item) }
+        else if d.kind == "axiom" { status.assumed.push(move item) }
+        else { status.compiled.push(move item) }
+    }
+    rank(mut status.gaps)
+    rank(mut status.assumed)
+    rank(mut status.compiled)
+    for i in 0..decls.len() {
+        if decls[i].kind == "theorem" {
+            status.theorems += 1
+            if !unfinished.contains(i) { status.finished += 1 }
+        }
+    }
+    if draw { map_nodes(decls, owners, files, users, unfinished, mut nodes) }
+    status.ok = status.gaps.is_empty() && status.changed.is_empty()
+}
+
+priv fn sources(root: str, suffix: str = ".lean", project_order: bool = false) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let todo: Vec<str> = [""]
+    let found: Vec<str> = []
+    while !todo.is_empty() {
+        let dir = todo.pop() ?? ""
+        let entries = try { std.sys.Fs.list("$root/$dir")? } catch {
+            std.sys.IoError { .. } => fail problem("cannot list $root/$dir"),
+        }
+        let folders: Vec<str> = []
+        let files: Vec<str> = []
+        for entry in entries {
+            let name = entry.name.clone()
+            if name.starts_with(".") { continue }
+            if entry.kind is .Dir {
+                if suffix != ".lean" || (name != "lake-packages" && name != "build" && (project_order || name != "tmp")) {
+                    folders.push(name.clone())
+                }
+            } else if entry.kind is .File && name.ends_with(suffix) && name != "lakefile.lean" {
+                files.push("$dir$name")
+            }
+        }
+        if project_order { files.sort(); folders.sort(); folders.reverse() }
+        found.append_move(move files)
+        for folder in folders { todo.push("$dir$folder/") }
+    }
+    if !project_order { found.sort() }
+    found
+}
+
+priv fn modified(path: str) -> i64 needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch {
+        std.sys.IoError { .. } => fail problem("cannot stat $path"),
+    }
+}
+
+priv fn project_status(path: str, timeout: u64, output: str = "") -> Status needs { Runtime } fails { Problem } {
+    let root = lake_root(path)?
+    if root.is_empty() { fail problem("no Lake project found for $path") }
+    let status = Status { root: root.clone() }
+    let files = Map.new<str, str>()
+    let parts: Vec<std.json.Value> = []
+    let pending = sources(root)?
+    let suffixes = pending.clone()
+    // Match the longest possible module name before considering custom srcDir prefixes.
+    while !pending.is_empty() {
+        let next: Vec<str> = []
+        let rest: Vec<str> = []
+        for i in 0..pending.len() {
+            let relative = suffixes[i].strip_suffix(".lean") ?? ""
+            let module = relative.replace("/", ".")
+            let olean = "$root/.lake/build/lib/lean/$relative.olean"
+            if !files.contains(module) && exists(olean) {
+                let built: Vec<str> = [olean.clone()]
+                for extra in ["server", "private"] {
+                    if exists("$olean.$extra") { built.push("$olean.$extra") }
+                }
+                parts.push(array([string(module), encode(built)]))
+                files.insert(module.clone(), pending[i].clone())
+                if modified("$root/${pending[i]}")? > modified(olean)? { status.changed.push(pending[i].clone()) }
+            } else if (try suffixes[i].split_once("/")) is .Ok(pair) {
+                next.push(pending[i].clone())
+                rest.push(pair.after.clone())
+            } else {
+                status.missing.push(pending[i].clone())
+            }
+        }
+        pending = move next
+        suffixes = move rest
+    }
+    if parts.is_empty() { fail problem("nothing is compiled in $root. Run lake build first") }
+    let p = open_project(root, timeout)?
+    defer discard_dir(p.dir)
+    let answer = tool(p, object([("command", string("status")), ("files", array(move parts))]))?
+    let modules = decode<Vec<BuiltModule>>(field(answer, "modules"))?
+    if modules.len() != files.len() { fail problem("incomplete response for compiled modules") }
+    let nodes: Vec<MapNode> = []
+    follow(modules, files, mut status, mut nodes, !output.is_empty())?
+    if !output.is_empty() {
+        if !output.ends_with(".html") && !output.ends_with(".htm") { fail problem("use an .html file for the map") }
+        prepare_outputs([], [output.clone()])?
+        write_mode(output, status_map(status, nodes), 384)?
+    }
+    status
+}
+
+priv fn status_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let status = project_status(cli.args.get(0) ?? ".", numeric(cli, "timeout", 300)?, opt(cli, "map"))?
+    if has(cli, "json") { put_line(std.json.encode(status))? }
+    else {
+        put_line("${status.root}: ${status.finished} of ${status.theorems} theorems are finished.")?
+        for (title, items) in [("Left to prove", status.gaps.clone()), ("Assumptions", status.assumed.clone()),
+                               ("Trusts compiled code", status.compiled.clone())] {
+            if !items.is_empty() { put_line("\n$title")? }
+            for item in items {
+                let used = if item.needed_by.is_empty() { "" } else { "  used by ${std.text.join(item.needed_by, ", ")}" }
+                put_line("  ${item.file}:${item.line}  ${item.name}$used")?
+            }
+        }
+        if !status.changed.is_empty() { put_line("Changed since build: ${std.text.join(status.changed, ", ")}")? }
+        if !status.missing.is_empty() { put_line("Not built: ${std.text.join(status.missing, ", ")}")? }
+    }
+    if status.ok { 0 } else { 1 }
+}
+
+test "status follows cyclic definitions and resolves duplicate names by imports" {
+    let d = Declaration { name: "first", kind: "theorem", line: 1, uses: [], gap: true, compiled: false }
+    let other = Declaration { gap: false, ..d.clone() }
+    let alias = Declaration { name: "via", kind: "def", uses: ["first", "last"], ..other.clone() }
+    let last = Declaration { name: "last", uses: ["via"], ..other.clone() }
+    let modules: Vec<BuiltModule> = [
+        BuiltModule { module: "B", imports: [], declared: [other] },
+        BuiltModule { module: "A", imports: [], declared: [d] },
+        BuiltModule { module: "C", imports: ["A"], declared: [alias, last] },
+    ]
+    let files = Map.new<str, str>()
+    for m in modules { files.insert(m.module.clone(), "${m.module}.lean") }
+    let status = Status { root: "." }
+    let nodes: Vec<MapNode> = []
+    follow(modules, files, mut status, mut nodes, true)?
+    assert nodes.len() == 3 && nodes[2].state == "waits" && nodes[2].uses == [1u64]
+    assert status.theorems == 3 && status.finished == 1 && !status.ok
+    assert status.gaps.len() == 1 && status.gaps[0].needed_by[0] == "last"
+}

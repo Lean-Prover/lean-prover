@@ -1,0 +1,125 @@
+// One bounded HTTP/1.x request per loopback connection. Do not log headers or bodies.
+namespace prover
+
+priv struct HttpRequest {
+    method: str, target: str, headers: Map<str, str>, size: u64 = 0, body: str = "",
+}
+
+priv struct HttpResponse {
+    status: u64, data: std.json.Value = .Null, stream: bool = false,
+}
+
+priv fn http_error(status: u64, message: str) -> HttpResponse {
+    HttpResponse { status, data: object([("error", string(message))]) }
+}
+
+priv fn http_head(raw: str) -> HttpRequest fails { Problem } {
+    if raw.len() > 16384 || !std.text.is_ascii(raw) { fail problem("invalid HTTP header") }
+    let lines = raw.split("\r\n")
+    if lines.is_empty() || lines.len() > 80 { fail problem("invalid HTTP headers") }
+    for line in lines {
+        for i in 0..line.len() { if line.byte(i) < 32 || line.byte(i) > 126 { fail problem("invalid HTTP characters") } }
+    }
+    let request = lines[0].split(" ")
+    if request.len() != 3 || !request[1].starts_with("/") || (request[2] != "HTTP/1.1" && request[2] != "HTTP/1.0") {
+        fail problem("invalid HTTP request")
+    }
+    let headers = Map.new<str, str>()
+    for i in 1..lines.len() {
+        let .Ok(pair) = (try lines[i].split_once(":")) else { fail problem("missing header delimiter") }
+        let name = pair.before.lower()
+        if name.is_empty() || headers.contains(name) || name == "transfer-encoding" || name == "expect" {
+            fail problem("duplicate or unsupported HTTP header")
+        }
+        for j in 0..name.len() {
+            let b = name.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != 45 { fail problem("invalid HTTP header name") }
+        }
+        headers.insert(move name, pair.after.trim())
+    }
+    let length = headers.lookup("content-length") ?? "0"
+    let size = std.num.parse_u64(length) ?? 0
+    if "$size" != length { fail problem("invalid content length") }
+    HttpRequest { method: request[0].clone(), target: request[1].clone(), headers, size }
+}
+
+priv fn http_frame(response: HttpResponse) -> str {
+    let reason = match response.status {
+        200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+        404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large",
+        415 => "Unsupported Media Type", 429 => "Too Many Requests", _ => "Internal Server Error",
+    }
+    let info = "HTTP/1.1 ${response.status} $reason\r\nCache-Control: no-store\r\nConnection: close\r\n"
+    if response.status == 401 { info.push("WWW-Authenticate: Bearer realm=\"lean-prover\"\r\n") }
+    if response.status == 405 { info.push("Allow: POST\r\n") }
+    if response.stream {
+        info.push("Content-Type: application/x-ndjson\r\n\r\n${response.data.encode()}\n")
+    } else {
+        let raw = if response.data.is_null() { "" } else { response.data.encode() }
+        info.push("Content-Type: application/json\r\nContent-Length: ${raw.len()}\r\n\r\n$raw")
+    }
+    info
+}
+
+priv fn http_chunk(fd: std.os.Fd, mut buffer: std.bytes.Bytes, end: u64, max: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now() >= end { fail problem("request timed out") }
+        try {
+            let n = std.sys.Net.recv_upto(fd, mut bytes, max)?
+            if n == 0 { fail problem("incomplete request") }
+            buffer.push_bytes(bytes)
+            return
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }),
+            std.sys.IoError { .. } => fail problem("request read failed"),
+            _ => ?
+        }
+    }
+}
+
+priv fn http_read(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let deadline = std.sys.Clock.now()+10000000000
+    let buffer = std.bytes.Bytes.new()
+    let start = 0u64
+    loop {
+        http_chunk(fd, mut buffer, deadline, 4096)?
+        let found = std.bytes.find(buffer, start, buffer.len(), "\r\n\r\n")
+        if found != buffer.len() {
+            let head = buffer.to_str_range(0, found) ?? ""
+            let request = http_head(head)?
+            if request.size > 131072 { return request }
+            let body = found+4
+            let total = body+request.size
+            while buffer.len() < total {
+                let max = total-buffer.len()
+                http_chunk(fd, mut buffer, deadline, max)?
+            }
+            if buffer.len() != total { fail problem("unexpected data after HTTP request") }
+            request.body = buffer.to_str_range(body, total) ?? ""
+            if request.size != request.body.len() { fail problem("invalid UTF-8") }
+            return request
+        }
+        if buffer.len() > 16388 { fail problem("HTTP headers too large") }
+        if buffer.len() > 3 { start = buffer.len()-3 }
+    }
+}
+
+priv fn http_send(fd: std.os.Fd, raw: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    let offset = 0u64
+    let deadline = std.sys.Clock.now() + 10000000000
+    while offset < buf.len() && std.sys.Clock.now() < deadline {
+        try {
+            let n = std.sys.Net.send_from(fd, buf, offset)?
+            if n == 0 { return false }
+            offset += n
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }),
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    offset == buf.len()
+}

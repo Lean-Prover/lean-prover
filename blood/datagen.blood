@@ -1,0 +1,126 @@
+namespace prover
+
+priv struct TrainingStatement { instruction: str, key: str, tactic: str }
+
+// Retain scaffolding in the prompt. Identify the theorem by its final declaration,
+// independent of upstream imports, whitespace, comments and its proof.
+priv fn training_statement(source: str) -> TrainingStatement {
+    let s = source.trim()
+    let words = tokens(s)
+    let start = 0u64
+    let end = s.len()
+    let body = ""
+    for i in 0..words.len() {
+        let t = words[i]
+        if t.depth == 0 && (t.word == "theorem" || t.word == "lemma" || t.word == "example") { start = i }
+    }
+    let last = words.len()
+    for i in start..words.len() {
+        let t = words[i]
+        if t.depth != 0 || t.word != ":=" { continue }
+        end = t.start
+        last = i
+        if i+1 < words.len() && words[i+1].word == "by" {
+            body = dedent(s[words[i+1].stop..s.len()])
+            break
+        }
+    }
+    let key = std.text.join([t.word.clone() for t in words.slice(start, last)], " ")
+    TrainingStatement { instruction: s[0..end].trim_end(), key, tactic: body }
+}
+
+priv fn datasets(dir: str, holdouts: bool) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail problem("cannot list $dir"),
+    }
+    let paths: Vec<str> = []
+    for entry in entries {
+        let n = entry.name
+        if !(entry.kind is .File) || !n.ends_with(".json") { continue }
+        if holdouts {
+            if n.starts_with("minif2f") || n.starts_with("formalqual") || n == "putnam.json" { paths.push("$dir/$n") }
+        } else if n == "automation_baseline.json" || (n.starts_with("lean_baseline") && !n.contains("minif2f")) {
+            paths.push("$dir/$n")
+        }
+    }
+    paths.sort()
+    paths
+}
+
+priv fn evaluation_keys() -> Set<str> needs { Runtime } fails { Problem } {
+    let keys = Set.new<str>()
+    for path in datasets("${resources()?}/benchmark", true)? {
+        for item in elements(json_document(path)?)? {
+            let key = training_statement(text(item, "statement")).key
+            if key.is_empty() { fail problem("missing evaluation statement in $path") }
+            keys.insert(move key)
+        }
+    }
+    if keys.is_empty() { fail problem("missing evaluation data in the benchmark directory") }
+    keys
+}
+
+priv fn data_system() -> str {
+    "You are a Lean 4 proof assistant. You are given a theorem statement in Lean 4 in mathlib. Reply with a single \x60\x60\x60lean code block containing only the tactic body that proves it. No prose."
+}
+
+priv fn tactic_block(script: str) -> str {
+    let lines = [if line.trim().is_empty() { "" } else { "  $line" } for line in script.split("\n")]
+    "\x60\x60\x60lean\n${std.text.join(lines, "\n")}\n\x60\x60\x60"
+}
+
+priv fn add_examples(rows: Vec<std.json.Value>, source: str, held: Set<str>, mut seen: Set<str>, mut result: Vec<std.json.Value>) {
+    for row in rows {
+        let id = text(row, "id")
+        if id.trim().is_empty() || seen.contains(id) { continue }
+        let stmt = training_statement(text(row, "statement"))
+        if stmt.key.is_empty() || held.contains(stmt.key) { continue }
+        let script = text(row, "tactic")
+        if source == "corpus" { script = dedent(script) }
+        if script.trim().is_empty() { script = stmt.tactic.clone() }
+        if script.trim().is_empty() || (try guard_source(script, true)).is_err() { continue }
+        let fidelity = if source != "corpus" { "native" } else if text(row, "difficulty") == "auto" { "auto" } else { "templated" }
+        seen.insert(id.clone())
+        result.push(object([("id", string(id)), ("system", string(data_system())), ("instruction", string(stmt.instruction)),
+                            ("output", string(tactic_block(script))), ("source", string(source)), ("fidelity", string(fidelity))]))
+    }
+}
+
+priv fn datagen(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let corpus = opt(cli, "corpus", "corpus/lean_proved.jsonl")
+    if !exists(corpus) && !has(cli, "corpus") { corpus = "${resources()?}/$corpus" }
+    let out = opt(cli, "out", "benchmark/train_sft.jsonl")
+    let reports = repeated(cli, "report")
+    // Baseline reports belong to the invoking workspace. A checkout that
+    // supplies the executable may contain unrelated local experimental runs.
+    if reports.is_empty() && exists("benchmark") { reports = datasets("benchmark", false)? }
+    let examples: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    let held = evaluation_keys()?
+    if exists(corpus) || has(cli, "corpus") {
+        add_examples(jsonl(read(corpus)?)?, "corpus", held, mut seen, mut examples)
+    }
+    for path in reports {
+        let name = std.path.file_name(path) ?? path.clone()
+        add_examples(from_baseline(json_document(path)?)?, name, held, mut seen, mut examples)
+    }
+    if examples.is_empty() { std.sys.Stdio.eprintln("no usable examples in the corpus or reports"); return 1 }
+    reports.push(corpus.clone())
+    prepare_outputs(reports, [out.clone()])?
+    write_rows(out, examples)?
+    let summary = ""
+    for level in ["auto", "native", "templated"] {
+        let n = 0u64
+        for row in examples { if text(row, "fidelity") == level { n += 1 } }
+        if n > 0 { summary.push("  $level=$n") }
+    }
+    put_line("datagen: ${examples.len()} entries -> $out$summary")?
+    0
+}
+
+test "training keys ignore scaffolds and preserve nested assignments" {
+    let s = training_statement("def a := 0\ntheorem b (x : Nat := 2) : x = x := by\n  have h := rfl\n  exact h")
+    assert s.instruction == "def a := 0\ntheorem b (x : Nat := 2) : x = x"
+    assert s.tactic == "have h := rfl\nexact h"
+    assert s.key == training_statement("open Nat\n theorem b  (x : Nat := 2) : x = x := by sorry").key
+}

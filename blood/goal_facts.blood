@@ -1,0 +1,204 @@
+namespace prover
+
+priv fn goal_context(aim: Aim) -> str {
+    let lines = [h.kind.clone() for h in aim.facts]
+    lines.push(aim.target.clone())
+    std.text.join(lines, "\n")
+}
+
+priv fn small_literal(word: str) -> bool {
+    !word.is_empty() && (std.num.parse_u64(word) ?? 1000001) <= 1000000
+}
+
+priv fn function_scripts(aim: Aim) -> Vec<str> {
+    let rules: Vec<str> = []
+    let unary: Vec<str> = []
+    let binary: Vec<str> = []
+    for h in aim.facts {
+        if !h.kind.starts_with("∀ ") || !contains_any(h.kind, [" = ", " ↔ "]) { continue }
+        rules.push(h.name.clone())
+        let .Ok(header) = (try h.kind.split_once(", ")) else { continue }
+        let (vs, cond) = aim_binders(header.before.strip_prefix("∀ ") ?? "", "ℕ")
+        if !cond.is_empty() { continue }
+        if vs.len() == 1 && unary.len() < 2 { unary.push(h.name.clone()) }
+        if vs.len() == 2 && binary.is_empty() { binary.push(h.name.clone()) }
+        if rules.len() == 6 { break }
+    }
+    if rules.is_empty() { return [] }
+    let listed = std.text.join(rules, ", ")
+    let out: Vec<str> = ["norm_num [$listed]"]
+    let words = goal_words(goal_context(aim))
+    let points: Vec<str> = []
+    for i in 1..words.len() {
+        if small_literal(words[i]) && aim.facts.any({ h => h.kind.contains("→") && h.name == words[i-1] }) &&
+            !points.contains(words[i]) { points.push(words[i].clone()) }
+        if points.len() >= 5 { break }
+    }
+    for x in ["0", "1", "2", "(-1)"] { if points.len() < 5 && !points.contains(x) { points.push(x.clone()) } }
+    let declared = goal_names(aim)
+    let instances: Vec<str> = []
+    let used: Vec<str> = []
+    for f in unary {
+        for x in points {
+            let name = goal_fresh(mut declared, "use${used.len()}")
+            instances.push("have $name := $f $x")
+            used.push(move name)
+        }
+    }
+    for f in binary {
+        for x in points {
+            for y in points {
+                let name = goal_fresh(mut declared, "use${used.len()}")
+                instances.push("have $name := $f $x $y")
+                used.push(move name)
+                if used.len() >= 12 { break }
+            }
+            if used.len() >= 12 { break }
+        }
+    }
+    if !instances.is_empty() {
+        let first = std.text.join(instances, "\n")
+        let at = std.text.join(used, " ")
+        out.append_move(["$first\nnorm_num [$listed] at $at ⊢\nlinarith", "$first\nnorm_num at *\nlinarith",
+                         "$first\ngrind", "$first\nsimp only [$listed] at $at\nnlinarith"])
+    }
+    if contains_any(aim.target, ["∑", "∏", "card", "∈"]) { out.push("simp only [$listed]\ndecide +kernel") }
+    out.append_move(["simp only [$listed] at *\nnorm_num at *\nlinarith", "simp only [$listed] at *\nring_nf at *\nlinarith",
+                     "simp_all [$listed]", "norm_num [$listed]\nring"])
+    out
+}
+
+priv fn order_scripts(aim: Aim) -> Vec<str> {
+    let context = goal_context(aim)
+    let split = goal_split(aim)
+    let t = aim.target
+    let out: Vec<str> = []
+    if t.starts_with("IsLeast ") || t.starts_with("IsGreatest ") {
+        for first in ["norm_num [Nat.ModEq]", "simp +decide [Nat.ModEq]"] {
+            for then in ["omega", "nlinarith", "by_contra h\n  interval_cases x <;> simp_all"] {
+                out.push("constructor\n· $first\n· intro x hx\n  simp [Nat.ModEq] at hx\n  $then")
+            }
+        }
+    }
+    let bounds: Vec<str> = []
+    if mentions(context, "π") || mentions(context, "pi") || mentions(context, "Real.pi") {
+        bounds.append_move(["Real.pi_gt_d6", "Real.pi_lt_d6"])
+    }
+    if context.contains("rexp 1") || context.contains("Real.exp 1") {
+        bounds.append_move(["Real.exp_one_gt_d9", "Real.exp_one_lt_d9"])
+    }
+    if context.contains("Real.log 2") { bounds.append_move(["Real.log_two_gt_d9", "Real.log_two_lt_d9"]) }
+    if !bounds.is_empty() {
+        let facts = std.text.join(bounds, ", ")
+        out.append_move(["${split}linarith [$facts]", "${split}norm_num at *\nnlinarith [$facts]"])
+    }
+    if contains_any(context, ["⌊", "⌈"]) {
+        out.append_move(["rw [Int.floor_eq_iff] <;> constructor <;> norm_num <;> nlinarith",
+                         "rw [Int.ceil_eq_iff] <;> constructor <;> norm_num <;> nlinarith",
+                         "rw [Nat.floor_eq_iff (by positivity)] <;> constructor <;> norm_num <;> nlinarith"])
+    }
+    if context.contains("↑") {
+        let sides = goal_cut(t, " = ")
+        if sides.len() == 2 && small_literal(sides[1]) && aim.variables.any({ v => v.name == sides[0] &&
+           (v.kind == "Nat" || v.kind == "Int" || v.kind == "ℤ" || v.kind == "ℕ") }) {
+            for kind in ["ℚ", "ℝ"] {
+                for tactic in ["linarith", "nlinarith"] {
+                    out.push("${split}have key : (${sides[0]} : $kind) = ${sides[1]} := by $tactic\nexact_mod_cast key")
+                }
+            }
+        }
+        out.append_move(["${split}push_cast at *\nlinarith", "${split}norm_cast at *\nomega", "${split}zify at *\nnlinarith"])
+    }
+    if context.contains("Real.log") {
+        out.append_move(["${split}simp only [Real.log_pow] at *\npush_cast at *\nlinarith",
+                         "${split}rw [Real.log_mul (by positivity) (by positivity)] at *\nsimp only [Real.log_pow] at *\npush_cast at *\nlinarith"])
+    }
+    if context.contains("Complex") || aim.variables.any({ v => v.kind == "ℂ" }) {
+        out.append_move(["norm_num [Complex.ext_iff] at *\nconstructor <;> linarith", "simp [Complex.ext_iff, pow_succ] at *\nnorm_num"])
+    }
+    if contains_any(t, ["‖", "dist "]) && t.contains("^ 2") {
+        let rules = "dist_eq_norm, ← real_inner_self_eq_norm_sq, inner_add_left, inner_add_right, inner_sub_left, inner_sub_right, real_inner_smul_left, real_inner_smul_right, real_inner_comm"
+        out.append_move(["simp only [$rules] <;> ring", "simp only [$rules] at * <;> linarith"])
+    }
+    if contains_any(t, ["Finset.", "Fintype.", "Fin ", "Set."]) {
+        out.append_move(["classical\nfirst | decide +kernel | (simp +decide; done)", "classical\next x\nsimp <;> grind"])
+    }
+    out
+}
+
+priv fn inequality_scripts(aim: Aim) -> Vec<str> {
+    let context = goal_context(aim)
+    if !contains_any(context, ["≤", "≥", "<", ">", "|", "≠", "√"]) { return [] }
+    let split = goal_split(aim)
+    let out: Vec<str> = []
+    let hints: Vec<str> = []
+    let positive: Vec<str> = []
+    for h in aim.facts {
+        for part in goal_cut(h.kind, " ∧ ") {
+            let a = part.split_whitespace()
+            if a.len() != 3 { continue }
+            if positive.len() < 5 {
+                if a[0] == "0" && a[1] == "<" && bound_name(a[2]) { positive.push(a[2].clone()) }
+                if a[2] == "0" && a[1] == ">" && bound_name(a[0]) { positive.push(a[0].clone()) }
+            }
+            if a[1] == "≠" && bound_name(a[0]) && bound_name(a[2]) && hints.len() < 4 {
+                hints.push("sq_pos_of_ne_zero (sub_ne_zero.2 ‹$part›)")
+            }
+        }
+    }
+    for i in 0..positive.len() {
+        for j in i+1..positive.len() { hints.push("mul_pos ‹0 < ${positive[i]}› ‹0 < ${positive[j]}›") }
+    }
+    let numbers: Vec<str> = []
+    for v in aim.variables {
+        if v.kind == "ℂ" || v.kind == "Complex" || !mentions(context, v.name) { continue }
+        if context.contains("√${v.name}") { hints.push("Real.sq_sqrt (show 0 ≤ ${v.name} by positivity)") }
+        numbers.push(v.name.clone())
+        if numbers.len() == 5 { break }
+    }
+    for i in 0..numbers.len() {
+        for j in i+1..numbers.len() {
+            hints.push("sq_nonneg (${numbers[i]} - ${numbers[j]})")
+            hints.push("sq_nonneg (${numbers[i]} + ${numbers[j]})")
+        }
+    }
+    let given = std.text.join(hints, ", ")
+    if !hints.is_empty() {
+        out.push("${split}nlinarith [$given]")
+        if aim.target.contains(" ∧ ") { out.push("${split}constructor <;> nlinarith [$given]") }
+        if aim.target.contains(" / ") { out.push("${split}field_simp\nnlinarith [$given]") }
+    }
+    let parts = context.split("|")
+    let cases: Vec<str> = []
+    for i in 1..parts.len() {
+        if i%2 == 0 || i+1 >= parts.len() || parts[i].len() > 100 || parts[i].contains("\n") { continue }
+        cases.push("rcases abs_cases (${parts[i]}) with ⟨_, _⟩ | ⟨_, _⟩")
+        if cases.len() >= 3 { break }
+    }
+    if !cases.is_empty() {
+        let start = std.text.join(cases, " <;> ")
+        out.append_move(["$split$start <;> nlinarith [$given]", "$split$start <;> linarith"])
+    }
+    out
+}
+
+test "tactics apply a rule to the relevant inputs and reason with positive factors" {
+    let fs = goal_scripts("f : ℝ → ℝ\na : ℝ\nh : ∀ (x : ℝ), f x = a * x\nk : f 5 = 10\n⊢ a = 2", [])
+    assert fs.any({ s => s.contains("h 5") && s.contains("linarith") })
+    let pos = goal_scripts("a b : ℝ\nh : 0 < a ∧ 0 < b\n⊢ 0 < a * b + 1", [])
+    assert pos.any({ s => s.contains("casesm*") && s.contains("mul_pos ‹0 < a› ‹0 < b›") })
+    let abs = goal_scripts("x y : ℝ\nh : |x + y| = 2\n⊢ x + y ≤ 2", [])
+    assert abs.any({ s => s.contains("abs_cases (x + y)") })
+    let cast = goal_scripts("a b : ℕ\nh : 5 / 8 * ↑b = 2 / 3 * ↑a + 7\n⊢ a = 42", [])
+    assert cast.any({ s => s.contains("(a : ℚ) = 42") && s.contains("exact_mod_cast") })
+}
+
+test "induction scripts and special bounds are selected by goal shape" {
+    let basic = goal_scripts("n : ℕ\nh : 4 ≤ n\n⊢ n ^ 2 ≤ 2 ^ n", [])
+    assert basic.any({ s => s.contains("Nat.le_induction") && s.contains("pow_succ") })
+    let step = goal_scripts("x n : ℕ\n⊢ 1 + n * x ≤ (1 + x) ^ n", [])
+    assert step.any({ s => s.contains("Nat.mul_le_mul_right (1 + x) ih") })
+    assert goal_scripts("⊢ ∀ x > 0, 0 < x ^ 2 + x", []).contains("intro x hx\npositivity")
+    assert goal_scripts("⊢ IsLeast {a | 0 < a ∧ a % 3 = 0} 3", []).any({ s => s.contains("constructor") && s.contains("omega") })
+    assert goal_scripts("⊢ 3 < Real.pi", []).contains("linarith [Real.pi_gt_d6, Real.pi_lt_d6]")
+}

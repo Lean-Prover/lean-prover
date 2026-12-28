@@ -1,0 +1,39 @@
+namespace prover
+
+// These sequences only use fixed text and counters. User-provided file names,
+// sessions and model output never enter the terminal's control channel.
+priv fn window_titles(prefs: std.json.Value) -> bool needs { std.sys.Env } {
+    if !(field(prefs, "window_title_updates").as_bool() ?? true) { return false }
+    let setting = env("PROVER_TERMINAL_TITLE").lower()
+    let disabled: Vec<str> = ["0", "false", "no", "off"]
+    if disabled.contains(setting) { return false }
+    setting == "1" || (env("CI").is_empty() && env("TERM") != "dumb")
+}
+
+priv fn window_caption(total: u64, solved: u64, running: bool, tick: u64) -> str {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let prefix = if running { "${frames[tick%frames.len()]} " } else { "" }
+    "\x1b]0;${prefix}Prover | $total problems · proved $solved\x07"
+}
+
+priv fn completion_notice(prefs: std.json.Value) -> str needs { std.sys.Env } {
+    if !env("CI").is_empty() || env("TERM") == "dumb" { return "" }
+    let kind = std.sys.Env.var_non_empty("PROVER_NOTIFICATION") ?? text(prefs, "notification")
+    if kind == "bell" { return if field(prefs, "terminal_bell").as_bool() ?? true { "\x07" } else { "" } }
+    if kind != "auto" && !kind.is_empty() { return "" }
+    let program = env("TERM_PROGRAM").lower()
+    if !env("KITTY_WINDOW_ID").is_empty() || env("TERM") == "xterm-kitty" || program == "kitty" {
+        return "\x1b]99;;prover run finished\x1b\\"
+    }
+    let osc9: Vec<str> = ["ghostty", "iterm.app", "iterm2", "mintty"]
+    if osc9.contains(program) || !env("MINTTY_SHORTCUT").is_empty() {
+        return "\x1b]9;prover run finished\x07"
+    }
+    ""
+}
+
+test "the terminal title only animates during an active proof" {
+    assert window_caption(108, 3, false, 0) == "\x1b]0;Prover | 108 problems · proved 3\x07"
+    assert window_caption(1, 0, true, 1) != window_caption(1, 0, true, 0)
+    assert window_caption(1, 0, true, 0) == window_caption(1, 0, true, 10)
+}

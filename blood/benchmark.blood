@@ -1,0 +1,219 @@
+namespace prover
+
+priv fn benchmark_path() -> str needs { Runtime } fails { Problem } {
+    "${resources()?}/benchmark/problems.json"
+}
+
+priv fn load_problems(raw: str, active: bool, difficulty: str = "") -> Vec<std.json.Value> fails { Problem } {
+    let ids = Set.new<str>()
+    let out: Vec<std.json.Value> = []
+    for item in elements(parse(raw)?)? {
+        let id = text(item, "id")
+        let tier = text(item, "difficulty")
+        let statement = text(item, "statement")
+        if id.is_empty() || tier.is_empty() || statement.trim().is_empty() {
+            fail problem("each problem requires an id, difficulty and statement")
+        }
+        if !ids.insert(id.clone()) { fail problem("duplicate problem id $id") }
+        if item.get_view("statement_revision").is_some() && count(item, "statement_revision") == 0 {
+            fail problem("invalid statement revision for $id")
+        }
+        if !difficulty.is_empty() && tier != difficulty { continue }
+        if active {
+            if !(field(item, "visible").as_bool() ?? true) { continue }
+            let state = text(item, "status")
+            if !state.is_empty() && state != "active" { continue }
+            if state.is_empty() && !(field(item, "compiles").as_bool() ?? true) { continue }
+            if (try statement.rfind("\ntheorem ")) is .Ok(at) {
+                if state.is_empty() && tokens(statement[0..at]).any({ t => t.word == "sorry" }) { continue }
+            }
+        }
+        out.push(item.clone())
+    }
+    out
+}
+
+// The core set uses one inline TOML table per pin. Refuse unknown layouts.
+priv fn check_core(pins: str, problems: Vec<std.json.Value>) fails { Problem } {
+    let revisions = Map.new<str, u64>()
+    for item in problems {
+        revisions.insert(text(item, "id"), field(item, "statement_revision").as_u64() ?? 1)
+    }
+    let seen = Set.new<str>()
+    for row in pins.lines() {
+        let line = row.trim()
+        if !line.starts_with("{") { continue }
+        let parts = line.split("\"")
+        if parts.len() != 3 || !parts[0].contains("id") || !parts[2].contains("revision") { fail problem("invalid benchmark pin") }
+        let id = parts[1]
+        let words = parts[2].replace("}", "").replace(",", "").split("=")
+        let revision = natural((words.get(1) ?? "").trim(), "revision")?
+        if (revisions.lookup(id) ?? 0) != revision { fail problem("benchmark revision mismatch for $id") }
+        if !seen.insert(id.clone()) { fail problem("duplicate pin for $id") }
+    }
+    if seen.is_empty() || seen.len() != pins.count("{") { fail problem("unrecognized frozen set format") }
+}
+
+priv fn problem_set(path: str, raw: str, set_name: str = "") -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
+    let problems = load_problems(raw, true)?
+    let core = absolute(path)? == absolute(benchmark_path()?)?
+    let frozen = if core && set_name.is_empty() { "core" } else { set_name.clone() }
+    if !frozen.is_empty() {
+        if frozen.contains("/") || frozen.contains("\\") || frozen.contains("..") { fail problem("invalid set name") }
+        let local = "${parent(path)}/sets/$frozen.toml"
+        let pins = if !core && exists(local) { read(local)? } else { read("${resources()?}/benchmark/sets/$frozen.toml")? }
+        if core { check_core(pins, pinned_problems("${parent(benchmark_path()?)}/problems", problems)?)? }
+        else { check_core(pins, restore_revisions(problems)?)? }
+    }
+    problems
+}
+
+priv fn benchmark(path: str, opts: Options, start: u64, limit: u64, report_path: str, workers: u64, set_name: str = "", validate: bool = false)
+    -> std.json.Value needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let raw = read(path)?
+    let problems = problem_set(path, raw, set_name)?
+    if problems.is_empty() || start > problems.len() { fail problem("no problems selected") }
+    let results: Vec<std.json.Value> = []
+    let hash = digest(raw)
+    if !report_path.is_empty() && exists(report_path) {
+        if absolute(path)? == absolute(report_path)? { fail problem("report must be separate from problems") }
+        if start > 1 {
+            let old = parse(read(report_path)?)?
+            if text(old, "problems_sha256") != hash || count(old, "max_steps") != opts.max_steps {
+                fail problem("report is from another benchmark or step budget")
+            }
+            for item in elements(field(old, "results"))? {
+                if results.len() >= start-1 { break }
+                if text(item, "id") != text(problems[results.len()], "id") { fail problem("prior results out of order") }
+                let statement = text(problems[results.len()], "statement")
+                if statement != text(item, "statement") { fail problem("prior statement changed") }
+                if flag(item, "proved") {
+                    let checked = validate_proof(object([("statement", string(statement)), ("lean_code", field(item, "proof"))]))?
+                    if !flag(checked, "ok") { fail problem("previous benchmark proof failed verification") }
+                }
+                if validate && flag(item, "proved") {
+                    results.push(merged(item, object([("verification", string("validated"))])))
+                } else { results.push(item.clone()) }
+            }
+            if results.len() != start-1 { fail problem("prior report is missing results") }
+        }
+    }
+    let end = start-1 + std.num.min(problems.len() - (start-1), limit)
+    let at = start-1
+    let report = std.json.Value.Null
+    if !report_path.is_empty() { mkdir(parent(report_path))?; may_write(report_path)? }
+    while at < end {
+        let stop = std.num.min(at + workers, end)
+        let runs = prove_group(problems.slice(at, stop), opts, workers)
+        for run in runs {
+            let item = problems[at]
+            let statement = text(item, "statement")
+            let extras = object([("id", field(item, "id")), ("difficulty", field(item, "difficulty")),
+                ("statement_hash", string(digest("${statement.trim()}\n"))),
+                ("verification", if run.proof.is_empty() { .Null } else { string("lean") }),
+                ("trace", encode(run.events)), ("attempts", number(run.attempts))])
+            let row = merged(payload(run, opts), extras)
+            if validate && flag(row, "proved") {
+                let checked = validate_proof(object([("statement", string(statement)), ("lean_code", string(run.proof))]))?
+                if flag(checked, "ok") { row = merged(row, object([("verification", string("validated"))])) }
+                else {
+                    row = merged(row, object([("proved", boolean(false)), ("outcome", string("error")),
+                        ("verification", std.json.Value.Null), ("proof", std.json.Value.Null), ("error", field(checked, "reason"))]))
+                }
+            }
+            results.push(move row)
+            at += 1
+        }
+        if at == end || !report_path.is_empty() {
+            report = bench_summary(results, opts, hash, problems.len())
+            if !report_path.is_empty() { write_mode(report_path, "${report.encode()}\n", 384)? }
+        }
+    }
+    report
+}
+
+priv fn bench_summary(results: Vec<std.json.Value>, opts: Options, hash: str, total: u64) -> std.json.Value {
+    let score = 0u64
+    let totals = UsageTotals {}
+    for r in results {
+        if flag(r, "proved") { score += 1 }
+        add_usage(mut totals, r)
+    }
+    object([("score", number(score)), ("total", number(results.len())), ("total_tokens", number(totals.tokens)),
+        ("total_cost_usd", aggregate_price(totals)), ("pricing_status", string(totals.status)),
+        ("model_calls", number(totals.calls)), ("max_steps", number(opts.max_steps)), ("solver", string("blood/1")),
+        ("problems_sha256", string(hash)), ("schema_version", number(1)),
+        ("complete", boolean(results.len() == total)), ("results", encode(results))])
+}
+
+priv fn public_results(path: str, report: std.json.Value) needs { Runtime } fails { Problem } {
+    let results: Vec<std.json.Value> = []
+    for row in elements(field(report, "results"))? {
+        let entry = std.json.object()
+        for key in ["id", "difficulty", "statement", "proved", "steps", "seconds", "tokens", "outcome", "verification",
+                    "cost_usd", "statement_hash", "model", "provider", "model_calls", "pricing_status", "attempts", "proof"] {
+            if has_key(row, key) { entry.push(key, field(row, key)) }
+        }
+        results.push(entry.finish())
+    }
+    let date = std.time.format_rfc3339(std.sys.Clock.wall())
+    let compact = merged(report, object([("results", array(move results)), ("date", string(date[0..10].clone()))]))
+    mkdir(parent(path))?
+    may_write(path)?
+    save(path, "${compact.encode()}\n")?
+}
+
+priv fn bench_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let path = opt(cli, "problems", benchmark_path()?)
+    let out = opt(cli, "report")
+    let compact = opt(cli, "results")
+    let destinations = [p.clone() for p in [out.clone(), compact.clone()] if !p.is_empty()]
+    prepare_outputs([path.clone()], destinations)?
+    let report = benchmark(path, options(cli)?, numeric(cli, "start", 1)?, numeric(cli, "limit", 1000000, 1000000)?,
+                           out, parallelism(cli)?, opt(cli, "set"), has(cli, "validate"))?
+    if !compact.is_empty() { public_results(compact, report)? }
+    let results = elements(field(report, "results"))?
+    if has(cli, "json") { put_line(report.encode())? }
+    else {
+        let quiet = quiet_mode()
+        for row in results {
+            if !quiet || !text(row, "error").is_empty() {
+                put_line("${text(row, "id")}  ${text(row, "outcome")}  ${text(row, "error")}")?
+            }
+        }
+        put_line("Score: ${count(report, "score")}/${results.len()}\nTotal tokens: ${count(report, "total_tokens")}")?
+        if has(cli, "validate") { put_line("Validated score: ${count(report, "score")}/${results.len()}")? }
+        put_line("Estimated cost: ${cost_text(field(report, "total_cost_usd"))} (${text(report, "pricing_status")})")?
+    }
+    if results.any({ r => text(r, "error").is_empty() }) { 0 } else { 2 }
+}
+
+test "problem catalog filters tiers and checks both duplicate ids and frozen revisions" {
+    let raw = r#"[{"id":"a","difficulty":"easy","statement":"theorem t : True"},
+                  {"id":"b","difficulty":"hard","statement":"theorem u : True","visible":false}]"#
+    let active = load_problems(raw, true)?
+    assert active.len() == 1 && text(active[0], "id") == "a"
+    assert load_problems(raw, false, "hard")?.len() == 1
+    assert (try load_problems(raw.replace("\"b\"", "\"a\""), false)).is_err()
+    check_core("{ id = \"a\", revision = 1 },", active)?
+    assert (try check_core("{ id = \"a\", revision = 2 },", active)).is_err()
+}
+
+// The legacy JSON omits revisions. Only import one from a matching checked-in manifest.
+priv fn pinned_problems(dir: str, problems: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<std.json.Value> = []
+    for item in problems {
+        let id = text(item, "id")
+        manifest_name(id)?
+        let pin = manifest_fields(read("$dir/$id.toml")?, id)?
+        if text(pin, "difficulty") != text(item, "difficulty") || text(pin, "statement") != text(item, "statement") {
+            fail problem("benchmark manifest disagrees with problems.json for $id")
+        }
+        let revision = count(pin, "statement_revision")
+        if revision == 0 || (field(item, "statement_revision").as_u64() ?? revision) != revision {
+            fail problem("invalid revision for $id")
+        }
+        out.push(merged(item, object([("statement_revision", number(revision))])))
+    }
+    out
+}

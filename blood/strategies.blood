@@ -1,0 +1,229 @@
+namespace prover
+
+priv fn contains_any(s: str, markers: Vec<str>) -> bool {
+    markers.any({ part => s.contains(part) })
+}
+
+priv fn computation_scripts(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if contains_any(t, ["∑", "∏", "!", "%", "∣", "√", "choose", "factorial", "digits", "divisors", "card",
+                         "gcd", "lcm", "MOD", "Finset", "filter"]) {
+        out.push("decide +kernel")
+        let rules = "Finset.sum_range_succ, Finset.prod_range_succ, Nat.factorial, Nat.choose"
+        out.push("norm_num [$rules]")
+        out.push("simp +decide [$rules]")
+    }
+    if t.contains("∑") {
+        out.push("simp [Finset.sum_range_succ, Finset.sum_add_distrib, Finset.mul_sum, Finset.sum_mul] <;> ring")
+        out.push("norm_num [Finset.sum_range_succ, Finset.sum_filter, Finset.sum_Icc_succ_top]")
+    }
+    if t.contains("∏") { out.push("simp [Finset.prod_range_succ, Finset.prod_mul_distrib] <;> ring") }
+    if contains_any(t, ["%", "∣", "MOD", "≡"]) {
+        out.push("simp only [Nat.dvd_iff_mod_eq_zero, Nat.ModEq] at *\nomega")
+        out.push("simp only [Int.dvd_iff_emod_eq_zero, Int.ModEq] at *\nomega")
+        out.push("norm_num [Nat.ModEq, Int.ModEq]")
+    }
+    if t.contains("Prime") { out.push("norm_num [Nat.prime_def_lt]") }
+    return out
+}
+
+priv fn algebra_scripts(aim: Aim) -> Vec<str> {
+    let t = aim.target
+    let out: Vec<str> = []
+    if contains_any(t, ["+", "*", "-", "^", " / ", "⁻¹"]) {
+        out.append_move(["ring_nf <;> norm_num", "ring_nf at * <;> linarith", "linear_combination",
+                         "first | omega | (push_cast; ring) | (zify at *; omega)"])
+    }
+    if contains_any(t, [" / ", "⁻¹"]) {
+        out.append_move(["field_simp <;> ring", "field_simp at * <;> nlinarith", "norm_num [div_eq_mul_inv] <;> ring"])
+    }
+    if contains_any(t, ["≤", "<", ">", "≥", "≠"]) {
+        out.append_move(["gcongr <;> first | assumption | positivity | omega", "by_contra h\npush_neg at h\nnlinarith",
+                         "norm_num at * <;> linarith", "first | exact_mod_cast (by omega) | (push_cast; positivity)"])
+        let squares = [ "sq_nonneg (${v.name})" for v in aim.variables if mentions(t, v.name) ]
+        if !squares.is_empty() { out.push("nlinarith [${std.text.join(squares, ", ")}]") }
+        if aim.variables.len() >= 2 {
+            let a = aim.variables[0].name
+            let b = aim.variables[1].name
+            out.push("nlinarith [sq_nonneg ($a - $b), sq_nonneg ($a + $b)]")
+        }
+    }
+    if contains_any(t, ["|", "‖"]) { out.append_move(["simp [abs_eq_max_neg] <;> split_ifs <;> linarith", "rw [abs_le] <;> constructor <;> linarith"]) }
+    if t.contains("√") { out.append_move(["rw [Real.sqrt_eq_iff_sq_eq] <;> first | positivity | nlinarith",
+                                            "simp [Real.sq_sqrt, Real.sqrt_sq_eq_abs] <;> nlinarith"]) }
+    if contains_any(t, ["Real.sin", "Real.cos"]) { out.push("simp only [Real.sin_add, Real.cos_add, Real.sin_sq_add_cos_sq] <;> ring") }
+    if contains_any(t, ["inner", "⟪"]) { out.push("simp only [inner_add_left, inner_add_right, inner_sub_left, inner_sub_right] <;> ring") }
+    out
+}
+
+priv fn induction_scripts(aim: Aim) -> Vec<str> {
+    let out: Vec<str> = []
+    let rules = induction_rules(aim.target)
+    let listed = std.text.join(rules, ", ")
+    for v in aim.variables {
+        if (v.kind != "Nat" && v.kind != "ℕ") || !mentions(aim.target, v.name) { continue }
+        let n = v.name
+        let (lower, clear, _) = induction_start(aim, n)
+        let start = "${clear}induction $n with\n| zero => first | (simp; done) | omega | simp_all\n| succ $n ih =>\n    "
+        if !rules.is_empty() {
+            if !lower.is_empty() {
+                let base = "${lower}| base => first | decide | (norm_num; done) | (simp; done)\n| succ $n from_start ih =>\n    "
+                out.push("${base}try simp only [$listed] at *\n    nlinarith")
+                out.push("${base}simp_all [$listed] <;> omega")
+            }
+            if aim.target.contains(" / ") {
+                out.push("${start}rw [${rules[0]}, ih]\n    push_cast\n    field_simp\n    ring")
+            }
+            if aim.target.contains(" ^ $n") && contains_any(aim.target, ["≤", "<", "≥", ">"]) {
+                let parts = aim.target.split(" ^ $n")
+                for i in 0..parts.len()-1 {
+                    let left = parts[i]
+                    let words = left.split_whitespace()
+                    if words.is_empty() { continue }
+                    let base = words[words.len()-1].clone()
+                    if left.ends_with(")") && left.contains("(") {
+                        let body = (left.rsplit_once("(") ?? std.text.Pair { before: "", after: "" }).after
+                        base = body.strip_suffix(")") ?? ""
+                    }
+                    if base.is_empty() || base.len() > 90 { continue }
+                    let unfold = "try simp only [$listed] at *\n    "
+                    if base == n {
+                        out.push("$start${unfold}nlinarith [Nat.mul_le_mul_left ($n + 1) (Nat.pow_le_pow_left (Nat.le_succ $n) $n), Nat.mul_lt_mul_of_pos_left ih (Nat.succ_pos $n)]")
+                    } else {
+                        let more = ""
+                        for x in aim.variables {
+                            if x.name != n && mentions(base, x.name) { more.push(", Nat.zero_le ($n * ${x.name} * ${x.name})") }
+                        }
+                        out.push("$start${unfold}nlinarith [Nat.mul_le_mul_right ($base) ih, Nat.zero_le ($base)$more]")
+                    }
+                    if out.len() >= 16 { break }
+                }
+            }
+            out.push("${start}simp_all [$listed] <;> ring")
+            out.push("${start}rw [${rules[0]}]\n    simp_all <;> nlinarith")
+            out.push("${start}simp_all [$listed, mul_add, add_mul] <;> omega")
+        }
+        out.push("induction $n <;> simp_all <;> first | omega | ring | nlinarith")
+        if out.len() >= 16 { break }
+    }
+    for v in aim.facts {
+        if v.kind.starts_with("List ") { out.push("induction ${v.name} <;> simp_all") }
+        if v.kind.starts_with("Fin ") { out.push("fin_cases ${v.name} <;> norm_num") }
+    }
+    out
+}
+
+priv fn logic_scripts(aim: Aim) -> Vec<str> {
+    let t = aim.target
+    let out: Vec<str> = []
+    if t.starts_with("∀") || t.contains(" → ") {
+        for tactic in ["simp_all", "omega", "positivity", "nlinarith", "grind", "aesop", "tauto"] {
+            out.push("intros\n$tactic")
+        }
+    }
+    if t.contains(" ↔ ") || t.contains(" ∧ ") {
+        out.append_move(["constructor <;> simp_all", "constructor <;> aesop", "constructor <;> first | omega | linarith | tauto"])
+    }
+    if t.contains(" ∨ ") { out.append_move(["left <;> first | omega | aesop", "right <;> first | omega | aesop"]) }
+    if t.contains(" ∈ ") || t.contains(" ⊆ ") { out.push("simp only [Set.mem_setOf_eq, Set.subset_def] at * <;> aesop") }
+    if t.contains(" = ") {
+        out.append_move(["ext x <;> simp_all <;> first | grind | tauto | ring", "funext x\nsimp_all <;> first | ring | omega",
+                         "apply le_antisymm <;> first | omega | linarith | gcongr"])
+    }
+    if t.starts_with("¬") { out.push("intro h\nfirst | contradiction | omega | linarith | aesop") }
+    if t.starts_with("∃") { out.append_move(existential_scripts(aim)) }
+    if t.starts_with("Even ") || t.starts_with("Odd ") {
+        let values: Vec<str> = ["0", "1", "2", "-1"]
+        for v in aim.variables { if values.len() < 12 { values.push(v.name.clone()) } }
+        for v in values { out.push("exact ⟨$v, by first | (norm_num; done) | (simp; done) | omega | positivity | nlinarith | grind⟩") }
+    }
+    if t.contains("if ") { out.push("split_ifs <;> simp_all <;> first | omega | linarith | aesop") }
+    out
+}
+
+priv fn hypothesis_scripts(aim: Aim) -> Vec<str> {
+    let out: Vec<str> = []
+    let split = goal_split(aim)
+    for v in aim.facts {
+        let h = v.name
+        if v.kind == aim.target { out.push("exact $h") }
+        if v.kind.contains(" = ") {
+            out.push("rw [$h] <;> first | simp | ring | omega | linarith")
+            out.push("rw [← $h] <;> first | simp | ring | omega | linarith")
+        }
+        if v.kind.contains(" ∨ ") || v.kind.contains(" ∧ ") {
+            out.push("rcases $h with h | h <;> first | omega | aesop | linarith")
+            out.push("rcases $h with ⟨a, b⟩\nfirst | omega | aesop | linarith")
+        }
+        if v.kind.starts_with("∃ ") { out.push("obtain ⟨x, hx⟩ := $h\nfirst | aesop | omega | nlinarith") }
+        if v.kind.contains(" → ") || v.kind.starts_with("∀") {
+            out.push("apply $h <;> first | assumption | omega | aesop")
+            for x in aim.variables {
+                if out.len() >= 32 { break }
+                out.push("have hstep := $h ${x.name}\nfirst | omega | nlinarith | aesop")
+            }
+        }
+        for part in v.kind.split("∧") {
+            let b = part.split_whitespace()
+            if b.len() != 3 || (b[1] != "<" && b[1] != "≤") || !simple_query(b[0]) { continue }
+            let bound = std.num.parse_u64(b[2]) ?? 1000
+            if bound > 200 { continue }
+            out.push("${split}interval_cases ${b[0]} <;> omega")
+            if bound <= 64 { out.push("${split}interval_cases ${b[0]} <;> norm_num at *") }
+        }
+        if out.len() >= 32 { break }
+    }
+    out
+}
+
+priv fn goal_scripts(goal: str, lemmas: Vec<str>) -> Vec<str> {
+    if goal.len() > 32768 { return ["exact?"] }
+    let aim = goal_intro(goal)
+    let citation: Vec<str> = []
+    for name in lemmas {
+        if !usable_lemma(name) { continue }
+        citation.push("first | exact $name | (apply $name <;> assumption) | simpa using $name")
+        citation.push("simp only [$name] at * <;> first | omega | linarith | ring | aesop")
+        if citation.len() >= 16 { break }
+    }
+    let families: Vec<Vec<str>> = [sequence_scripts(aim), sum_scripts(aim), known_sums(aim), calculated_scripts(aim) ?? [],
+                                    inequality_scripts(aim), function_scripts(aim), order_scripts(aim),
+                                    logic_scripts(aim), computation_scripts(aim.target), induction_scripts(aim),
+                                    citation, algebra_scripts(aim), hypothesis_scripts(aim)]
+    let scripts: Vec<str> = []
+    if !aim.given.is_empty() {
+        for tactic in ["simp_all", "omega", "positivity", "nlinarith", "grind", "aesop"] {
+            let tried = "${aim.given}$tactic"
+            if (try guard_source(tried, true)).is_ok() { scripts.push(move tried) }
+        }
+    }
+    let bytes = 0u64
+    for i in 0..32 {
+        let any = false
+        for group in families {
+            if i >= group.len() { continue }
+            any = true
+            let s = "${aim.given}${group[i]}"
+            if s.len() <= 8192 && !scripts.contains(s) && (try guard_source(s, true)).is_ok() {
+                bytes += s.len()
+                scripts.push(move s)
+            }
+            if scripts.len() >= 2 && !scripts.contains("exact?") { scripts.push("exact?") }
+            if scripts.len() >= 96 || bytes >= 98304 { return scripts }
+        }
+        if !any { break }
+    }
+    if !scripts.contains("exact?") { scripts.push("exact?") }
+    scripts
+}
+
+test "goal strategies combine in-scope facts, structured steps and induction" {
+    let goal = "n : ℕ\nh : n < 8\n⊢ ∑ i ∈ Finset.range n, i = n * (n - 1) / 2"
+    let scripts = goal_scripts(goal, ["Finset.sum_range_id"])
+    assert scripts.contains("exact?")
+    assert scripts.any({ s => s.contains("Finset.sum_range_id") })
+    assert scripts.any({ s => s.contains("interval_cases n") })
+    assert scripts.any({ s => s.contains("induction n") })
+    assert holes(outlines("⊢ True ↔ False")[0]).len() == 2
+    assert goal_scripts("⊢ True", ["run_cmd"] ) == ["exact?"]
+}

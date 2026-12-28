@@ -1,0 +1,309 @@
+// A single catalog drives schema export and request validation.
+namespace prover
+
+priv struct Tool {
+    name: str, description: str, required: Vec<str> = [], optional: Vec<str> = [],
+    effects: Vec<str> = ["lean"],
+}
+
+priv fn catalog() -> Vec<Tool> {
+    [
+        Tool { name: "prove_theorem", description: "Search for a proof with Lean automation and audit the resulting theorem.",
+               required: ["statement"], optional: ["statement_sha256", "use_model", "max_steps", "goal_feedback", "hint",
+               "max_model_calls", "cost_budget_usd", "token_budget", "reserve_input", "seconds"] },
+        Tool { name: "benchmark_score", description: "Score up to 100 local benchmark problems with the selected proof options.",
+               optional: ["limit", "problems", "max_steps"] },
+        Tool { name: "problems", description: "List the local benchmark problems by difficulty.", optional: ["difficulty"], effects: [] },
+        Tool { name: "validate_proof", description: "Audit a complete Lean file supplied as text and optionally check its expected theorem.",
+               required: ["lean_code"], optional: ["statement"] },
+        Tool { name: "loogle_search", description: "Search Mathlib by name or type. Offline mode reads the local keyword index.",
+               required: ["query"], optional: ["limit"], effects: ["network"] },
+        Tool { name: "project_status", description: "Rank gaps by the theorems that depend on them in a compiled Lake project.",
+               required: ["path"] },
+        Tool { name: "fill_gaps", description: "Preview a checked gap fill. Writing also requires explicit permission and a trusted workspace.",
+               required: ["path"], optional: ["line", "declaration", "base_sha256", "write", "use_model",
+               "max_steps", "hint", "max_model_calls", "cost_budget_usd", "token_budget", "reserve_input", "seconds"] },
+        Tool { name: "try_proofs", description: "Try tactics at a gap or continue them with bounded local search. Never writes.",
+               required: ["path", "line"], optional: ["base_sha256", "proofs", "search", "beam_width", "attempts", "seconds"] },
+        Tool { name: "check_file", description: "Compile and audit a saved Lean file. Optionally compare to a saved specification.",
+               required: ["path"], optional: ["against"] },
+        Tool { name: "disprove", description: "Look for a Lean-checked counterexample.", required: ["statement"] },
+        Tool { name: "find_lemmas", description: "Search imported lemma names and print Lean signatures.",
+               required: ["query"], optional: ["path", "limit"] },
+        Tool { name: "refactor", description: "Preview checked formatting or a project theorem rename.", required: ["path", "action"],
+               optional: ["base_sha256", "width", "declaration", "new_name", "source", "proof", "kind"] },
+        Tool { name: "proof_steps", description: "Show goals, errors and premises for each tactic row.",
+               required: ["path"], optional: ["line", "declaration"] },
+        Tool { name: "shorten_proofs", description: "Preview shorter proofs without modifying the saved file.",
+               required: ["path"], optional: ["declaration", "seconds"] },
+        Tool { name: "formalize", description: "Draft one statement with a configured model for human review. Never proves it.",
+               required: ["text"], optional: ["max_attempts"], effects: ["model", "lean"] },
+        Tool { name: "inspect_position", description: "Query the Lean language server at a 1-based position. Results use UTF-16 offsets.",
+               required: ["path", "action"], optional: ["line", "column", "end_line", "end_column", "encoding", "source", "new_name", "base_sha256"] },
+        Tool { name: "diagnostics", description: "Compile a file or in-memory revision and return Lean diagnostics.",
+               required: ["path"], optional: ["source", "base_sha256", "seconds"] },
+        Tool { name: "review_patch", description: "Compare a candidate with a saved specification. Never writes.",
+               required: ["path", "source"], optional: ["base_sha256", "dependents", "repair_declaration"] },
+        Tool { name: "build_project", description: "Run lake build in an authorized project.",
+               required: ["path"], optional: ["seconds"], effects: ["build"] },
+        Tool { name: "compare_challenge", description: "Run the installed Lake comparator against the project challenge.",
+               required: ["path"], optional: ["seconds"], effects: ["build"] },
+        Tool { name: "code_mode", description: "Compose read-only tools with a bounded expression language.",
+               required: ["script"], effects: ["nested"] },
+        Tool { name: "workflow", description: "Run at most 16 read-only steps. Use $$ref for prior results.",
+               required: ["steps"], effects: ["nested"] },
+    ]
+}
+
+priv fn server_info() -> std.json.Value {
+    object([("name", string("lean-prover")), ("version", string(version_string()))])
+}
+
+priv fn property(tool: str, key: str, models: bool = false, writes: bool = false, default_model: bool = false) -> std.json.Value {
+    if tool == "read" && key == "offset" {
+        return object([("type", string("integer")), ("minimum", number(0)), ("default", number(0))])
+    }
+    if tool == "bash" && key == "timeout" {
+        return object([("type", string("integer")), ("minimum", number(1)), ("maximum", number(3600)), ("default", number(120))])
+    }
+    if tool == "edit" && key == "edits" {
+        let props = object([("old_string", object([("type", string("string"))])),
+                            ("new_string", object([("type", string("string"))]))])
+        let pair = object([("type", string("object")), ("properties", props), ("additionalProperties", boolean(false)),
+                           ("required", encode<Vec<str>>(["old_string", "new_string"]))])
+        return object([("type", string("array")), ("items", pair), ("minItems", number(1)), ("maxItems", number(128))])
+    }
+    let schema = std.json.object()
+    let kind = match key {
+        "cost_budget_usd" => "number",
+        "max_attempts" | "max_model_calls" | "token_budget" | "line" | "column" | "end_line" | "end_column" | "seconds" | "width" | "limit" | "max_steps" | "beam_width" | "attempts" => "integer",
+        "reserve_input" | "write" | "use_model" | "goal_feedback" | "dependents" => "boolean",
+        "steps" | "proofs" => "array",
+        _ => "string",
+    }
+    schema.push("type", string(kind))
+    match key {
+        "hint" => { schema.push("maxLength", number(20000)) },
+        "max_steps" => { schema.push("default", number(if tool == "fill_gaps" { 8 } else { 20 })) },
+        "goal_feedback" => { schema.push("default", boolean(true)) },
+        "use_model" => { schema.push("default", boolean(models && default_model && tool == "prove_theorem")) },
+        "write" => { schema.push("default", boolean(false)) },
+        "problems" => { schema.push("default", string("benchmark/problems.json")) },
+        "limit" => { schema.push("default", number(if tool == "find_lemmas" { 8 } else { 5 })) },
+        _ => {},
+    }
+    if kind == "integer" {
+        let max: u64 = match key {
+            "max_attempts" => 10, "max_model_calls" => 10000, "token_budget" => 10000000,
+            "limit" => if tool == "loogle_search" { 20 } else if tool == "find_lemmas" { 30 } else { 100 },
+            "width" => 160, "line" | "column" | "end_line" | "end_column" => 0, "beam_width" => 8, "attempts" => 24,
+            "max_steps" => if tool == "fill_gaps" { 100 } else { 0 },
+            "seconds" => if tool == "try_proofs" { 120 } else if tool == "prove_theorem" || tool == "fill_gaps" { 7200 } else { 900 }, _ => 100,
+        }
+        let min: u64 = match key { "width" => 40, "max_model_calls" | "token_budget" => 0, _ => 1 }
+        schema.push("minimum", number(min))
+        if max > 0 { schema.push("maximum", number(max)) }
+    }
+    if kind == "number" { schema.push("minimum", number(0)) }
+    if kind == "array" {
+        schema.push("minItems", number(1))
+        schema.push("maxItems", number(if key == "proofs" { 24 } else { 16 }))
+        if key == "proofs" { schema.push("items", object([("type", string("string"))])) }
+        else {
+            let props = object([("name", object([("type", string("string"))])),
+                                ("arguments", object([("type", string("object"))]))])
+            schema.push("items", object([("type", string("object")), ("properties", props),
+                                         ("required", encode<Vec<str>>(["name"]))]))
+        }
+    }
+    if key == "difficulty" { schema.push("enum", encode<Vec<str>>(["trivial", "easy", "medium", "hard"])) }
+    if key == "search" { schema.push("enum", encode<Vec<str>>(["best_of_n", "beam", "sketch"])) }
+    if key == "kind" { schema.push("enum", encode<Vec<str>>(["theorem", "lemma"])) }
+    if key == "encoding" { schema.push("enum", encode<Vec<str>>(["unicode", "utf16"])) }
+    if key == "action" && tool == "inspect_position" {
+        schema.push("enum", encode<Vec<str>>(["goals", "term", "hover", "definition", "references", "symbols", "completion", "actions", "rename"]))
+    } else if key == "action" { schema.push("enum", encode<Vec<str>>(["extract", "factor", "rename", "normalize", "format", "merge", "exercise", "repair", "rename_project"])) }
+    if (key == "write" && !writes) || (key == "use_model" && !models) { schema.push("enum", array([boolean(false)])) }
+    schema.finish()
+}
+
+priv fn schema(t: Tool, models: bool = false, writes: bool = false, default_model: bool = false) -> std.json.Value {
+    let props = std.json.object()
+    for key in t.required { props.push(key, property(t.name, key, models, writes, default_model)) }
+    for key in t.optional { props.push(key, property(t.name, key, models, writes, default_model)) }
+    let result = object([("type", string("object")), ("properties", props.finish()), ("additionalProperties", boolean(false))])
+    if t.required.is_empty() { return result }
+    merged(result, object([("required", encode(t.required))]))
+}
+
+priv fn output_schema(name: str) -> std.json.Value {
+    let fields = match name {
+        "prove_theorem" => "proved:boolean outcome:string proof:string steps:integer budget:object termination:string",
+        "benchmark_score" => "score:integer total:integer results:array",
+        "problems" => "problems:array", "loogle_search" => "hits:array", "project_status" => "gaps:array",
+        "fill_gaps" => "gaps:array written:boolean budget:object termination:string",
+        "try_proofs" => "results:array base_sha256:string source:string termination:string attempts_used:integer",
+        "disprove" => "verdict:string", "find_lemmas" => "lemmas:array", "proof_steps" => "proofs:array",
+        "refactor" => "ok:boolean source:string written:boolean revision:string files:array width:integer declarations:integer changed_lines:array",
+        "shorten_proofs" => "changes:array", "formalize" => "compiled:boolean proved:boolean",
+        "inspect_position" => "action:string", "diagnostics" => "compiled:boolean",
+        "review_patch" => "ok:boolean check:object", "code_mode" | "workflow" => "trace:array",
+        _ => "ok:boolean",
+    }
+    let props = std.json.object()
+    for item in fields.split_whitespace() {
+        if (try item.split_once(":")) is .Ok(pair) {
+            props.push(pair.before, object([("type", string(pair.after))]))
+        }
+    }
+    object([("type", string("object")), ("properties", props.finish())])
+}
+
+priv fn definition(t: Tool, models: bool = false, writes: bool = false, record: bool = false, default_model: bool = false) -> std.json.Value {
+    let effects = t.effects.clone()
+    if models && (t.name == "prove_theorem" || t.name == "benchmark_score") { effects.push("model") }
+    if record && (t.name == "prove_theorem" || t.name == "benchmark_score") { effects.push("session") }
+    if models && t.name == "fill_gaps" { effects.push("optional_model") }
+    if writes && t.name == "fill_gaps" { effects.push("optional_write") }
+    let meta = object([("version", string("1")), ("effects", encode(effects))])
+    object([("name", string(t.name)), ("description", string(t.description)), ("inputSchema", schema(t, models, writes, default_model)),
+            ("outputSchema", output_schema(t.name)), ("_meta", meta), ("effects", encode(effects))])
+}
+
+priv fn capabilities(models: bool = false, writes: bool = false, record: bool = false, default_model: bool = false) -> std.json.Value {
+    object([("schema_version", string("1")), ("server", server_info()), ("tools", array([definition(t, models, writes, record, default_model) for t in catalog()]))])
+}
+
+// Clients sometimes encode numeric fields as strings. Normalize them once,
+// before applying bounds, permissions, and the tool's execution budget.
+priv fn numeric_argument(kind: str, value: std.json.Value) -> std.json.Value {
+    if kind == "integer" && value.as_u64().is_none() {
+        if value.as_str() is .Some(raw) {
+            let s = raw.trim()
+            let digits = s.strip_prefix("+") ?? s.clone()
+            let n: Option<u64> = try std.num.parse_u64(digits)
+            if n is .Some(v) { return number(v) }
+        } else if value.is_number() && value.as_f64() is .Some(n) && n >= 0.0 && n <= 9007199254740991.0 && n == n.floor() {
+            return number(n.to_u64())
+        }
+    } else if kind == "number" && value.as_str() is .Some(raw) {
+        let n = std.num.parse_f64(raw.trim()) ?? -1.0
+        if n >= 0.0 && n.is_finite() { return std.json.Value.from_f64(n) }
+    }
+    value.clone()
+}
+
+priv fn validate_arguments(name: str, args: std.json.Value, models: bool = false, writes: bool = false) -> std.json.Value fails { Problem } {
+    if !args.is_object() { fail problem("expected a JSON object") }
+    let t = for item in catalog() {
+        if item.name == name { break item.clone() }
+    } else { fail problem("unknown tool: $name") }
+    for key in t.required {
+        if args.get_view(key).is_none() { fail problem("missing required argument: $key") }
+    }
+    let seen = Set.new<str>()
+    let normalized = std.json.object()
+    for key in keys(args) {
+        if !seen.insert(key.clone()) { fail problem("duplicate argument $key") }
+        if !t.required.contains(key) && !t.optional.contains(key) { fail problem("unexpected argument $key") }
+        let spec = property(name, key, models, writes)
+        let kind = text(spec, "type")
+        let value = numeric_argument(kind, field(args, key))
+        let valid = match kind {
+            "number" => value.as_f64() is .Some(n) && n >= 0.0 && n.is_finite(),
+            "integer" => value.as_u64() is .Some(n) && n >= count(spec, "minimum") && (!has_key(spec, "maximum") || n <= count(spec, "maximum")),
+            "string" => value.is_str() && !(value.as_str() ?? "").contains("\x00"),
+            "boolean" => value.is_bool(),
+            "array" => value.is_array() && value.len() >= 1 && value.len() <= count(spec, "maxItems"),
+            _ => false,
+        }
+        if !valid { fail problem("invalid argument $key") }
+        if has_key(spec, "maxLength") && (value.as_str() ?? "").char_count() > count(spec, "maxLength") {
+            fail problem("argument $key exceeds the character limit")
+        }
+        if key == "proofs" || key == "steps" {
+            for item in elements(value)? {
+                if key == "proofs" && !item.is_str() { fail problem("proofs must be strings") }
+                if key == "proofs" { guard_argument(item.as_str() ?? "", key)? }
+                if key == "steps" && (!item.is_object() || !field(item, "name").is_str() ||
+                   (has_key(item, "arguments") && !field(item, "arguments").is_object())) {
+                    fail problem("expected a workflow step with a name and optional arguments object")
+                }
+            }
+        }
+        if spec.get_view("enum").is_some() {
+            let allowed = elements(field(spec, "enum"))?
+            if !allowed.any({ v => v.encode() == value.encode() }) { fail problem("unsupported value for $key") }
+        }
+        if key == "statement" || key == "lean_code" || key == "source" || key == "proof" ||
+           (key == "query" && name == "find_lemmas") {
+            guard_argument(value.as_str() ?? "", key)?
+        }
+        normalized.push(key, value)
+    }
+    if name == "try_proofs" && !has_key(args, "search") {
+        if !has_key(args, "proofs") { fail problem("supply proofs or a search mode") }
+        if has_key(args, "attempts") || has_key(args, "seconds") { fail problem("attempts and seconds require search") }
+    }
+    if has_key(args, "beam_width") && text(args, "search") != "beam" { fail problem("beam_width requires beam search") }
+    if flag(args, "reserve_input") && !has_key(args, "token_budget") && !has_key(args, "cost_budget_usd") {
+        fail problem("reserve_input requires a token or cost budget")
+    }
+    if name == "refactor" {
+        let action = text(args, "action")
+        if action != "format" && action != "merge" && text(args, "declaration").is_empty() {
+            fail problem("this action requires a declaration")
+        }
+        let rename = action == "rename" || action == "rename_project" || action == "factor"
+        if rename != has_key(args, "new_name") || (action != "format" && has_key(args, "width")) ||
+           (action != "normalize" && has_key(args, "kind")) || ((action == "merge") != has_key(args, "source")) ||
+           (action != "factor" && action != "repair" && has_key(args, "proof")) {
+            fail problem("invalid arguments for $action")
+        }
+    }
+    if has_key(args, "repair_declaration") && (text(args, "repair_declaration").is_empty() || flag(args, "dependents")) {
+        fail problem("a declaration repair requires a name and single-file review")
+    }
+    if has_key(args, "declaration") && has_key(args, "line") { fail problem("choose a declaration or a line") }
+    normalized.finish()
+}
+
+priv fn has_key(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+test "catalog validates required fields, tool boundaries and ranges" {
+    assert (try validate_arguments("missing", object([]))).is_err()
+    assert (try validate_arguments("fill_gaps", object([("path", string("x")), ("write", boolean(true))]))).is_err()
+    assert (try validate_arguments("check_file", object([]))).is_err()
+    assert (try validate_arguments("check_file", object([("path", string("a.lean")), ("other", boolean(true))]))).is_err()
+    assert (try validate_arguments("benchmark_score", object([("limit", number(101))]))).is_err()
+    assert (try validate_arguments("problems", object([("difficulty", string("no"))]))).is_err()
+    let _ = validate_arguments("problems", object([("difficulty", string("hard"))]))?
+    assert field(capabilities(), "tools").len() == catalog().len()
+}
+
+test "numeric clients normalize values before range and search checks" {
+    let raw = parse(r#"{"statement":"theorem t : True","max_steps":" +003 ","seconds":1.0,"token_budget":"0","cost_budget_usd":"1.25e-2"}"#)?
+    let args = validate_arguments("prove_theorem", raw)?
+    assert count(args, "max_steps") == 3 && count(args, "seconds") == 1
+    assert field(args, "token_budget").as_u64() == .Some(0u64)
+    assert field(args, "cost_budget_usd").as_f64() == .Some(0.0125)
+    for invalid in ["1.2", "1e3", "18446744073709551616", "∞", "1x", "-1", ""] {
+        let candidate = merged(raw, object([("max_steps", string(invalid))]))
+        assert (try validate_arguments("prove_theorem", candidate)).is_err()
+    }
+    let target = object([("path", string("t.lean")), ("line", number(2))])
+    assert (try validate_arguments("try_proofs", target)).is_err()
+    let attempts = merged(target, object([("attempts", number(1)), ("proofs", encode<Vec<str>>(["rfl"]))]))
+    assert (try validate_arguments("try_proofs", attempts)).is_err()
+    let _ = validate_arguments("try_proofs", merged(attempts, object([("search", string("beam"))])))?
+}
+
+test "tool input allows Lean notation and comments but rejects program constructs" {
+    guard_argument("-- run_cmd\n/- #eval /- unsafe -/ -/\n#check Nat\ntheorem t : #{1, 2} = 2 := by sorry", "source")?
+    guard_argument("example : \"unsafe\" = \"unsafe\" := rfl", "source")?
+    for value in ["#eval! 0", "#exit", "«run_cmd» do", "open Mathlib IO", "IO.println", "def x := include_str \"file\""] {
+        assert (try guard_argument(value, "source")).is_err()
+    }
+    let args = object([("path", string("t.lean")), ("line", number(1)), ("proofs", encode<Vec<str>>(["simp", "run_tac skip"]))])
+    assert (try validate_arguments("try_proofs", args)).is_err()
+}

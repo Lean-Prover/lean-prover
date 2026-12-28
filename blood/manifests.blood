@@ -1,0 +1,188 @@
+namespace prover
+
+priv fn manifest_name(name: str) fails { Problem } {
+    if name.is_empty() || name == "." || name.contains("/") || name.contains("\\") || name.contains("..") ||
+       name.contains("\x00") || name.contains("\r") || name.contains("\n") { fail problem("unsafe manifest name") }
+}
+
+// Basic TOML strings share JSON's escapes. Use a multi-line basic string for a
+// normal Lean declaration and fall back to quoted escapes for control bytes.
+priv fn toml_quote(source: str) -> str {
+    if !source.contains("\n") || source.contains("\"\"\"") { return std.json.encode(source).replace("\x7f", "\\u007f") }
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if (b < 32 && b != 10 && b != 9) || b == 127 { return std.json.encode(source).replace("\x7f", "\\u007f") }
+    }
+    let escaped = source.replace("\\", "\\\\")
+    if escaped.ends_with("\"") { escaped = "${escaped[0..escaped.len()-1]}\\\"" }
+    "\"\"\"\n$escaped\"\"\""
+}
+
+priv fn problem_manifest(item: std.json.Value) -> str fails { Problem } {
+    let id = text(item, "id")
+    manifest_name(id)?
+    let revision = field(item, "statement_revision").as_u64() ?? 1
+    let lines: Vec<str> = ["id = ${std.json.encode(id)}", "difficulty = ${field(item, "difficulty").encode()}",
+                 "statement_revision = $revision"]
+    if has_key(item, "tags") {
+        let tags = decode<Vec<str>>(field(item, "tags"))?
+        if !tags.is_empty() {
+            let values = [std.json.encode(tag) for tag in tags]
+            lines.push("tags = [${std.text.join(values, ", ")}]")
+        }
+    }
+    if !text(item, "source").is_empty() { lines.push("source = ${field(item, "source").encode()}") }
+    if !(field(item, "visible").as_bool() ?? true) { lines.push("visible = false") }
+    if has_key(item, "status") && text(item, "status") != "active" {
+        if !field(item, "status").is_str() { fail problem("invalid problem status") }
+        lines.push("status = ${field(item, "status").encode()}")
+    }
+    lines.push("statement = ${toml_quote(text(item, "statement"))}")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn export_manifests(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let problems = restore_revisions(load_problems(read(cli.args[0])?, false)?)?
+    let dir = cli.args[1]
+    let name = opt(cli, "set")
+    if !name.is_empty() { manifest_name(name)? }
+    let entries: Vec<str> = []
+    let files: Vec<(str, str)> = []
+    for item in problems {
+        let id = text(item, "id")
+        let revision = field(item, "statement_revision").as_u64() ?? 1
+        entries.push("{ id = ${std.json.encode(id)}, revision = $revision },")
+        files.push(("$dir/$id.toml", problem_manifest(item)?))
+    }
+    // Validate every name before creating a file, including the frozen set.
+    if !name.is_empty() {
+        let path = "${parent(dir)}/sets/$name.toml"
+        let header = "# Frozen eval set: append-only once published. A revision here that\n# no longer matches its problem invalidates old scores loudly.\n"
+        let pins = "${header}name = ${std.json.encode(name)}\nfrozen = true\nproblems = [\n${std.text.join(entries, "\n")}\n]\n"
+        files.push((path, pins))
+    }
+    prepare_outputs([cli.args[0].clone()], [path.clone() for (path, _) in files])?
+    mkdir(dir)?
+    for (path, raw) in files { write_mode(path, raw, 384)? }
+    put_line("wrote ${problems.len()} manifests to $dir")?
+    if !name.is_empty() { put_line("frozen set: ${parent(dir)}/sets/$name.toml")? }
+    0
+}
+
+// Decode the two layouts used by the repository and benchmark/export_toml.py.
+// Only the pinned fields are needed when rebuilding the original problem set.
+priv fn manifest_fields(raw: str, id: str) -> std.json.Value fails { Problem } {
+    let problem_id = ""
+    let difficulty = ""
+    let revision = 0u64
+    let statement = ""
+    let offset = 0u64
+    for row in raw.lines() {
+        if row.starts_with("statement = ") {
+            let value = raw[offset+12..raw.len()].trim_end()
+            if value.starts_with("\"\"\"") && value.ends_with("\"\"\"") && value.len() >= 6 {
+                let body = value[3..value.len()-3]
+                if body.contains("\"\"\"") { fail problem("invalid quoted statement for $id") }
+                let content = body.strip_prefix("\n") ?? body.clone()
+                let cursor = 0u64
+                while cursor < content.len() {
+                    let ch = std.text.decode_char(content, cursor)
+                    if ch.c == 92 {
+                        cursor += 1
+                        if cursor >= content.len() || (content.byte(cursor) != 92 && content.byte(cursor) != 34) {
+                            fail problem("invalid escape in manifest for $id")
+                        }
+                    }
+                    statement.push(content[cursor..cursor+ch.len])
+                    cursor += ch.len
+                }
+            } else { statement = decode<str>(parse(value)?)? }
+            break
+        }
+        let .Ok(pair) = (try row.split_once(" = ")) else { fail problem("invalid benchmark manifest for $id") }
+        if pair.before == "statement_revision" { revision = natural(pair.after, "statement_revision")? }
+        else if pair.before == "id" || pair.before == "difficulty" {
+            let value = pair.after
+            let unquoted = if value.len() >= 6 && value.starts_with("\"\"\"") && value.ends_with("\"\"\"") {
+                value[3..value.len()-3].clone()
+            } else { decode<str>(parse(value)?)? }
+            if pair.before == "id" { problem_id = move unquoted } else { difficulty = move unquoted }
+        }
+        offset += row.len()+1
+    }
+    if problem_id != id || difficulty.is_empty() || statement.is_empty() || revision == 0 { fail problem("invalid benchmark manifest for $id") }
+    object([("id", string(id)), ("difficulty", string(difficulty)), ("statement", string(statement)),
+            ("statement_revision", number(revision))])
+}
+
+// Legacy JSON omits statement_revision even for problems revised after the
+// initial release. Only recover a value from an identical bundled problem.
+priv fn restore_revisions(rows: Vec<std.json.Value>) -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
+    let root = "${resources()?}/benchmark"
+    let pins = Map.new<str, u64>()
+    for line in read("$root/sets/core.toml")?.lines() {
+        if !line.trim().starts_with("{") { continue }
+        let id = line.split("\"").get(1) ?? ""
+        manifest_name(id)?
+        let parts = line.split("=")
+        if parts.len() != 3 { fail problem("invalid benchmark pin") }
+        let rev = natural(parts[2].replace(",", "").replace("}", "").trim(), "revision")?
+        if rev > 1 { pins.insert(id.clone(), rev) }
+    }
+    let items: Vec<std.json.Value> = []
+    for row in rows {
+        let id = text(row, "id")
+        if !has_key(row, "statement_revision") && pins.lookup(id) is .Some(rev) {
+            let pin = manifest_fields(read("$root/problems/$id.toml")?, id)?
+            if count(pin, "statement_revision") == rev && text(pin, "difficulty") == text(row, "difficulty") &&
+               text(pin, "statement") == text(row, "statement") {
+                items.push(merged(row, object([("statement_revision", number(rev))])))
+                continue
+            }
+        }
+        items.push(row.clone())
+    }
+    items
+}
+
+priv fn generate_problems(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let path = cli.args.get(0) ?? "benchmark/problems.json"
+    let root = "${resources()?}/benchmark"
+    let seen = Set.new<str>()
+    let rows: Vec<std.json.Value> = []
+    // The first 100 pins correspond to the four tiers in gen_problems.py.
+    for row in read("$root/sets/core.toml")?.lines() {
+        if !row.trim().starts_with("{") { continue }
+        if rows.len() == 100 { break }
+        let parts = row.split("\"")
+        if parts.len() != 3 { fail problem("invalid benchmark pin") }
+        let id = parts[1]
+        manifest_name(id)?
+        if !seen.insert(id.clone()) { fail problem("duplicate benchmark pin") }
+        let item = manifest_fields(read("$root/problems/$id.toml")?, id)?
+        check_core(row, [item.clone()])?
+        rows.push(merged(item, object([]), ["statement_revision"]))
+    }
+    if rows.len() != 100 { fail problem("missing original problems") }
+    if exists(path) {
+        for item in elements(json_document(path)?)? {
+            let id = text(item, "id")
+            if id.is_empty() { fail problem("missing problem id") }
+            if !seen.contains(id) { rows.push(item.clone()) }
+        }
+    }
+    data_write(path, "${encode(rows).encode()}\n")?
+    put_line("wrote $path (${rows.len()} problems)")?
+    0
+}
+
+test "TOML export retains revision, Lean text and metadata" {
+    let item = parse(r#"{"id":"p","difficulty":"easy","statement_revision":3,"statement":"theorem p : True := by\n  sorry","source":"src","tags":["a","b"],"visible":false,"status":"paused"}"#)?
+    let raw = problem_manifest(item)?
+    assert raw.contains("tags = [\"a\", \"b\"]\n")
+    assert raw.contains("visible = false\nstatus = \"paused\"")
+    let back = manifest_fields(raw, "p")?
+    assert text(back, "statement") == text(item, "statement") && count(back, "statement_revision") == 3
+    assert (try manifest_name("../escape")).is_err()
+    assert (try manifest_name("x\\bad")).is_err()
+}

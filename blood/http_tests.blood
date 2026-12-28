@@ -1,0 +1,80 @@
+namespace prover
+
+test "HTTP rejects duplicate headers, transfer coding and malformed lengths" {
+    let start = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n"
+    assert (try http_head("${start}HOST: other")).is_err()
+    assert (try http_head("${start}Transfer-Encoding: chunked")).is_err()
+    assert (try http_head("${start}Content-Length: -1")).is_err()
+    assert http_head("${start}Content-Length: 19")?.size == 19
+}
+
+test "HTTP request and response over simulated sockets" {
+    provide { std.sim.SimNetStore(), std.sim.SimClockStore(), std.sim.SimTapeStore() } {
+        provide { std.sim.SimNet, std.sim.SimClock } {
+            std.sim.Env.seed(17)
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move server)
+            let body = "λ".repeat(4100)
+            let raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+            assert http_send(client, raw)
+            let frame = http_read(server)?
+            assert frame.target == "/mcp" && frame.body == body
+            let denied = http_frame(http_error(401, "bearer token required"))
+            assert http_send(server, denied)
+            let answer = std.bytes.Bytes.new()
+            http_chunk(client, mut answer, std.sys.Clock.now()+1000000, 4096)?
+            assert answer.to_str()? == denied && denied.contains("WWW-Authenticate")
+        }
+    }
+}
+
+test "HTTP gateway authorizes endpoints and restricts tools, source revisions and project configuration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let vars = std.sys.EnvMap.from([("PROVER_SANDBOX", "strict"), ("PROVER_CONFIG_DIR", root.clone())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            save("$root/lakefile.toml", "name = \"sample\"")?
+            save("$root/A.lean", "theorem t : True := by trivial")?
+            let server = gateway(root, "a".repeat(32), 8765, ["check_file", "find_lemmas"])?
+            let jobs = std.sync.Mutex.new(JobQueue {})
+            defer { let _ = std.sync.Mutex.into_inner(move jobs) }
+            let head = "GET /v1/tools HTTP/1.1\r\nHost: 127.0.0.1:8765"
+            assert gateway_request(server, jobs, http_head(head)?)?.status == 401
+            let auth = "Authorization: Bearer ${"a".repeat(32)}"
+            let forbidden = http_head("$head\r\n$auth\r\nOrigin: https://example.com")?
+            assert gateway_request(server, jobs, forbidden)?.status == 403
+            let req = http_head("$head\r\n$auth\r\nContent-Type: application/json")?
+            let tools = gateway_request(server, jobs, req)?
+            assert tools.status == 200 && field(tools.data, "tools").len() == 2
+            req.method = "POST"
+            req.target = "/mcp"
+            req.body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+            assert field(gateway_request(server, jobs, req)?.data, "result").encode().contains("find_lemmas")
+            req.target = "/v1/jobs"
+            req.body = r#"{"tool":"check_file","arguments":{"path":"A.lean"}}"#
+            let queued = gateway_request(server, jobs, req)?
+            assert queued.status == 202
+            let id = text(queued.data, "id")
+            let args = object([("path", string("A.lean"))])
+            assert (try gateway_sources(server, "proof_steps", args)).is_err()
+            assert (try gateway_sources(server, "check_file", merged(args, object([("source", string("x"))])))).is_err()
+            assert !simple_query("a b") && simple_query("Nat.add_comm")
+            assert (try gateway_sources(server, "check_file", object([("path", string("../A.lean"))]))).is_err()
+            req.method = "GET"
+            req.target = "/v1/jobs/$id/report"
+            assert gateway_request(server, jobs, req)?.status == 409
+            let .Some(job) = jobs.with({ mut q => take_job(mut q) }) else { fail problem("missing queued job") }
+            save("$root/A.lean", "theorem changed : True := by trivial")?
+            assert (try execute_job(server, job)).is_err()
+            jobs.with { mut q => finish_job(mut q, id, object([("ok", boolean(true))])) }
+            assert gateway_request(server, jobs, req)?.status == 200
+            req.target = "/v1/jobs/$id/events"
+            assert gateway_request(server, jobs, req)?.stream
+            save("$root/lakefile.toml", "name = \"other\"")?
+            assert (try gateway_sources(server, "check_file", args)).is_err()
+        }
+    }
+}

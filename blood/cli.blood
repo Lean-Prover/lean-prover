@@ -1,0 +1,268 @@
+namespace prover
+
+priv struct Cli {
+    command: str, args: Vec<str> = [], options: Map<str, str>, lists: Map<str, Vec<str>>, routes: Vec<(str, str)> = [],
+}
+
+priv fn repeated(cli: Cli, key: str) -> Vec<str> { cli.lists.lookup(key) ?? [] }
+
+priv fn has(cli: Cli, key: str) -> bool { cli.options.contains(key) }
+priv fn opt(cli: Cli, key: str, fallback: str = "") -> str { cli.options.lookup(key) ?? fallback.clone() }
+priv fn numeric(cli: Cli, key: str, fallback: u64, max: u64 = 86400) -> u64 fails { Problem } {
+    if has(cli, key) { natural(opt(cli, key), "--$key", max)? } else { fallback }
+}
+
+priv fn flag_list(cmd: str) -> str {
+    match cmd {
+        "login" => "offline key=",
+        "update" => "check install version= offline from= prefix= sha256=",
+        "inbox" => "wait= turn=",
+        "reply" => "message= candidate= search= attempts= seed= no-model offline",
+        "code" | "chat" => "model= provider= cwd= continue session-id= max-turns= no-record no-model offline timeout= json text-tools images",
+        "tui" => "extensions= problems= offline no-model no-record timeout= max-steps= model= provider= parallel= line",
+        "prove" | "ask" => {
+            let flags = "models= offline no-model no-record timeout= max-steps= hint= model= provider= no-goal-feedback no-hammers context= adaptive n-attempts= full-file"
+            if cmd == "prove" { flags.push(" output= link") }
+            flags
+        },
+        "verify-function" => "spec= timeout=",
+        "tactic-ranker" => "out= timeout=",
+        "compare-search" => "ranker= attempts= seconds= candidates= explore beam-width= proposal= timeout=",
+        "lean-baseline" => "problems= out= tactic= parallel= timeout= search-budget= search-depth= start= limit= resume results= report-only= validate",
+        "synth-data" => "out= seeds= count= problems= max-steps= model= provider= no-hammers offline no-model timeout= parallel=",
+        "rl-data" => "out= problems= n-attempts= max-steps= limit= model= provider= offline no-model timeout=",
+        "search" => "out= problems= beam= max-steps= limit= model= provider= offline no-model timeout= no-hammers",
+        "synth-lean" => "out= report= templates parallel= timeout=",
+        "datagen" => "out= corpus= report=",
+        "finetune" => "prepare fidelity sft= chat= chat-out= report= launcher= timeout=",
+        "leaderboard" => "run show problems= set= max-steps= name= results= board= parallel= no-model no-record offline model= provider= timeout=",
+        "bench" => "set= full-file offline no-model no-record problems= report= results= parallel= start= limit= timeout= max-steps= model= provider= validate json no-goal-feedback no-hammers n-attempts= adaptive",
+        "check" => "json against= timeout= no-replay github",
+        "fill" => "json dry-run output= timeout= no-model offline parallel= max-steps= hint= model= provider= context=",
+        "shorten" => "json dry-run output= seconds= timeout=",
+        "disprove" => "json cases= timeout= offline no-model model= provider= max-steps= no-record",
+        "steps" => "json timeout=",
+        "status" => "json timeout= map=",
+        "format" => "json check width= declaration= timeout=",
+        "rename" => "json apply=",
+        "review" => "json apply project dependents timeout=",
+        "project" => "out= workers= skip= control= events= decompose export-traces= max-model-calls= token-budget= cost-budget-usd= reserve-input seconds= timeout= max-steps= plan resume fill check-merged use-model no-model offline model= provider=",
+        "init" => "demo dir=",
+        "doctor" => "json offline provider= model= route= require= live repair",
+        "formalize" => "review= save-project= confirm= json model= provider= no-model offline max-attempts= timeout=",
+        "local" => "url= key= model= offline json",
+        "providers" => "json offline models=",
+        "sessions" => "raw limit=",
+        "export" => "output= format=",
+        "capabilities" => "json",
+        "acp" => "workspace= no-model offline no-record model= provider= max-steps= timeout=",
+        "mcp" | "rpc" | "call" | "codemode" => "workspace= no-model offline model= provider= use-model",
+        "serve" => "workspace= port= allow-tool= check",
+        "connect" => "workspace= offline test check-file= against= use-model provider= model=",
+        "bench import-standard" => "src= split= limit= dest= verify lean-dir= timeout= parallel=",
+        "bench export-toml" => "set=",
+        "bench holdout" => "pin= seconds=",
+        "bench mine-corpus" => "modules= out= binary= jobs= timeout= append-corpus lean-dir=",
+        _ => "",
+    }
+}
+
+priv fn parse_cli(argv: Vec<str>) -> Cli fails { Problem } {
+    let command = argv.get(0) ?? "help"
+    if command == "-h" || command == "--help" { command = "help" }
+    if command == "--version" { command = "version" }
+    let subcommand = command == "bench" && argv.len() > 1 && !argv[1].starts_with("-")
+    if subcommand {
+        command = "bench ${argv[1]}"
+        if data_usage(command).is_empty() { fail problem("unknown benchmark utility. See prover bench --help") }
+    }
+    let flags = flag_list(command).split_whitespace()
+    let cli = Cli { command, options: Map.new<str, str>(), lists: Map.new<str, Vec<str>>() }
+    let literal = false
+    let i = if subcommand { 2u64 } else { 1u64 }
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if literal || !arg.starts_with("-") || arg == "-" { cli.args.push(move arg); continue }
+        if arg == "--" { literal = true; continue }
+        if arg == "--help" || arg == "-h" {
+            if cli.command != "help" { cli.args = [cli.command.clone()] }
+            cli.command = "help"
+            return cli
+        }
+        if arg == "-o" { arg = "--output" }
+        if arg == "-p" { arg = "--parallel" }
+        if !arg.starts_with("--") { fail problem("unknown option ${arg[0..(arg.find("=") ?? arg.len())]}") }
+        let eq = arg.find("=") ?? arg.len()
+        let key = arg[2..eq].clone()
+        let repeat = (cli.command == "datagen" && key == "report") || key == "modules" || key == "context" || key == "seed" ||
+                     key == "extensions" || key == "allow-tool" || key == "skip" || key == "require" || key == "route"
+        if !repeat && cli.options.contains(key) { fail problem("duplicate option --$key") }
+        if flags.contains("$key=") {
+            let value = if eq < arg.len() { arg[eq+1..arg.len()].clone() } else {
+                if i >= argv.len() || argv[i].starts_with("--") { fail problem("expected a value after --$key") }
+                i += 1
+                argv[i-1].clone()
+            }
+            if value.is_empty() { fail problem("empty --$key value") }
+            if key == "modules" {
+                let names = repeated(cli, key)
+                names.push(value.clone())
+                while i < argv.len() && !argv[i].starts_with("-") { names.push(argv[i].clone()); i += 1 }
+                cli.lists.insert(key.clone(), move names)
+            } else if key == "route" {
+                if i >= argv.len() || argv[i].starts_with("-") || argv[i].trim().is_empty() {
+                    fail problem("expected --route PROVIDER MODEL")
+                }
+                cli.routes.push((value.clone(), argv[i].clone()))
+                i += 1
+            } else if repeat {
+                let values = repeated(cli, key)
+                values.push(value.clone())
+                cli.lists.insert(key.clone(), move values)
+            }
+            cli.options.insert(move key, move value)
+        } else if flags.contains(key) && eq == arg.len() {
+            cli.options.insert(move key, "1")
+        } else {
+            fail problem("unknown option --$key for ${cli.command}")
+        }
+    }
+    let n = cli.args.len()
+    let valid = match cli.command {
+        "bench import-standard" => n == 1 && has(cli, "src"),
+        "bench holdout" => n == 1,
+        "bench make-report" | "bench merge-reports" => n <= 2,
+        "bench gen-problems" => n <= 1,
+        "bench export-toml" => n == 2,
+        "bench mine-corpus" => n == 0 && has(cli, "modules"),
+        "version" | "update" | "tui" | "init" | "doctor" | "providers" | "bench" | "leaderboard" | "lean-baseline" | "synth-lean" | "synth-data" | "rl-data" | "search" | "datagen" | "finetune" | "acp" | "serve" | "mcp" | "rpc" | "capabilities" => n == 0,
+        "inbox" | "verify-function" | "login" => n == 1,
+        "reply" => n == 2,
+        "tactic-ranker" => n >= 2 && n <= 3,
+        "rename" => n == 3,
+        "check" => n >= 1,
+        "prove" | "ask" | "fill" | "disprove" | "shorten" | "steps" | "format" | "review" | "project" | "export" | "compare-search" => n == 1,
+        "sessions" | "local" | "chat" | "code" | "status" | "connect" | "usage" | "formalize" | "codemode" => n <= 1,
+        "call" => n == 1 || n == 2,
+        "help" => n <= 1,
+        _ => fail problem("unknown command ${cli.command}. See prover --help"),
+    }
+    if !valid { fail problem("invalid arguments for ${cli.command}. See prover ${cli.command} --help") }
+    if has(cli, "model") && has(cli, "models") { fail problem("choose either --model or --models") }
+    cli
+}
+
+priv fn help() -> str {
+    r#"Lean Prover (Blood)
+Usage: prover COMMAND [options]
+
+  tui                  Browse problems and enter Lean theorems interactively
+  chat                 Discuss a Lean project [--cwd DIR] [--continue] [--session-id NAME]
+  code [TASK|-]        Run a project task with model tools [--json] [--max-turns N]
+  formalize [PASSAGE]  Draft or review one theorem [--review FILE|-] [--json]
+  prove STATEMENT      Search and audit a Lean proof [--output text|json|transcript]
+  ask STATEMENT        Emit a single JSON result to stdout
+  check FILE...        Audit finished proofs [--against SPEC] [--no-replay] [--github]
+  fill TARGET          Fill gaps [--dry-run] [-o FILE] [--parallel N]
+  disprove TARGET      Test a proposition or file [--cases N]
+  steps TARGET         Show goals and premises after tactics
+  shorten TARGET       Minimize checked proofs [--seconds N] [--dry-run] [-o FILE]
+  status [PATH]        Rank gaps using compiled project dependencies [--map FILE.html]
+  rename FILE OLD NEW  Preview an indexed theorem rename [--apply REVISION]
+  format FILE          Preview checked formatting [--width N] [--check]
+  project DIR|JSON     Plan or run a queue [--plan] [--fill] [--check-merged] [--out FILE] [--resume]
+  review PATCH         Recheck a proposal [--project] [--dependents] [--apply]
+  verify-function FILE  Check a Python integer function against --spec EXPR
+  tactic-ranker        Train, suggest or serve local arithmetic tactics
+  compare-search FILE  Compare tactic orderings [--explore] [--attempts N] [--proposal NAME]
+  bench                Score a JSON benchmark [--problems FILE] [--limit N] [--report FILE]
+  leaderboard          Compare scores [--run | --show] [--name NAME] [--board FILE]
+  lean-baseline        Measure Lean automation or native tactics [--tactic NAME] [--resume]
+  search               Try model proofs in rounds [--beam N] [--limit N] [--out FILE]
+  synth-data           Prove seeds and write verified training rows [--seeds FILE] [--out FILE]
+  rl-data              Score model completions with Lean [--n-attempts N] [--limit N]
+  synth-lean           Append a report or verified templates to a corpus [--templates] [--out FILE]
+  datagen              Create training JSONL [--corpus FILE] [--report FILE]... [--out FILE]
+  finetune             Prepare chat data or check its proofs [--prepare | --fidelity]
+  inbox DIR            Read a local workspace question [--turn ID] [--wait SECONDS]
+  reply DIR TURN       Post a local reply [--message TEXT] [--candidate FILE | --search MODE]
+  sessions [ID]        List or replay JSONL sessions [--raw] [--limit N]
+  export SESSION       Save a transcript [--format html|md|jsonl] [-o FILE]
+  usage [ID|all]       Summarize proof session usage
+  init                 Prepare a Lean project [--demo] [--dir PATH]
+  doctor               Check the local Lean environment
+  local [ACTION]       Configure or inspect llama.cpp [status | configure | use | doctor | reset]
+  providers            List endpoints or discover model IDs [--models NAME] [--offline]
+  capabilities         List supported agent tools
+  codemode [FILE|-]    Evaluate a bounded tool script
+  call TOOL [JSON|-]   Run one tool
+  connect [CLIENT]     Print a client configuration
+  serve                Run restricted HTTP tools on loopback --workspace DIR [--check]
+  acp                  Serve editor proof sessions on stdio
+  mcp                  Serve the Model Context Protocol on stdio
+  rpc                  Serve native JSONL requests on stdio
+  login PROVIDER       Sign in with openai-codex, anthropic or github-copilot
+  update               Check PyPI releases [--check] [--install] [--version PIN]
+  version              Print the version
+
+Use prover COMMAND --help to see available options.
+TARGET is File.lean, File.lean:LINE or File.lean:theorem.
+Use --json for file commands, doctor, bench and capabilities.
+Use --no-model --offline for Lean automation only. Select a model with --model ID.
+Project files and Lean inputs can execute code. Only use trusted workspaces."#
+}
+
+priv fn render_check(report: Report, github: bool) -> str {
+    let lines: Vec<str> = []
+    if report.ok {
+        if github { return "::notice file=${report.file},title=prover check::verified, ${report.theorems.len()} theorems" }
+        lines.push("verified: ${report.file} (${report.theorems.len()} theorems)")
+        for theorem in report.theorems { lines.push("  ${theorem.name}") }
+        let axioms = if report.axioms.is_empty() { "none" } else { std.text.join(report.axioms, ", ") }
+        lines.push("  axioms: $axioms")
+        if report.spec is .Some(path) { lines.push("  statements: same as $path") }
+        lines.push(if report.replayed == .Some(true) { "  kernel: every declaration checked again" } else { "  kernel: not replayed" })
+    } else {
+        if !github { lines.push("not verified: ${report.file} (${report.findings.len()} problems)") }
+        for f in report.findings {
+            let line = f.line ?? 1
+            if github {
+                let message = f.text.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+                lines.push("::error file=${report.file},line=$line,title=prover check::$message")
+            } else { lines.push("  ${report.file}:$line: ${f.text}") }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn check_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let reports: Vec<std.json.Value> = []
+    let ok = true
+    for path in cli.args {
+        let report = check_file(path, opt(cli, "against"), !has(cli, "no-replay"), numeric(cli, "timeout", 600)?)?
+        ok = ok && report.ok
+        if has(cli, "json") { reports.push(encode(report)) }
+        else { put_line(render_check(report, has(cli, "github")))? }
+    }
+    if reports.len() == 1 { put_line(reports[0].encode())? }
+    else if !reports.is_empty() { put_line(array(move reports).encode())? }
+    if ok { 0 } else { 1 }
+}
+
+priv fn disprove_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let s = cli.args[0]
+    let file = !s.contains("\n") && (try target(s)).is_ok()
+    let fallback: Option<Options> = if opt(cli, "max-steps", "0") == "0" { .None } else { .Some(options(cli)?) }
+    let verdicts = disprove(s, numeric(cli, "cases", 2000, 1000000)?, numeric(cli, "timeout", 600)?, file, fallback)?
+    if has(cli, "json") { put_line(std.json.encode(verdicts))? }
+    else {
+        if verdicts.is_empty() { put_line("No gaps to test.")? }
+        for v in verdicts {
+            put_line("${text(v, "declaration")}: ${text(v, "verdict")}")?
+            if text(v, "verdict") == "false" { put_line(text(v, "proof"))? }
+            if text(v, "verdict") == "true" { put_line(text(v, "closed_by"))? }
+        }
+    }
+    if verdicts.any({ v => text(v, "verdict") == "false" }) { 0 } else { 1 }
+}

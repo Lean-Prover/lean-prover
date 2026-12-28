@@ -1,0 +1,23 @@
+namespace prover
+
+priv struct Input { chunk: std.bytes.Bytes, offset: u64 = 0 }
+
+// Always drain an oversized frame through its newline to preserve the next request.
+priv fn next_line(mut input: Input, limit: u64 = 4194304)
+    -> Option<std.bytes.Bytes> needs { std.sys.Stdio } fails { Problem } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        if input.offset >= input.chunk.len() {
+            input.offset = 0
+            input.chunk.clear()
+            let n = try { std.sys.Stdio.read_in(mut input.chunk)? } catch {
+                std.sys.IoError { .. } => fail problem("cannot read stdin"),
+            }
+            if n == 0 { return if line.is_empty() { .None } else { .Some(move line) } }
+        }
+        let byte = input.chunk.view_of()[input.offset]
+        input.offset += 1
+        if byte == 10 { return .Some(move line) }
+        if line.len() <= limit { line.push_byte(byte) }
+    }
+}

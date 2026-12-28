@@ -1,0 +1,87 @@
+// A scratch import path is shared only by this queue invocation. Workers may
+// import a selected module once its producer has passed replay and exported it.
+namespace prover
+
+priv struct QueueStage { root: str = "", dir: str = "", revision: str = "" }
+
+priv fn stage_queue(mut tasks: Vec<std.json.Value>) -> QueueStage needs { Runtime } fails { Problem } {
+    let cwd = absolute(".")?
+    let root = lake_root(project_file(cwd, text(tasks[0], "path"))?)?
+    if root.is_empty() || (root != cwd && !root.starts_with("$cwd/")) { fail problem("expected one Lake project in the workspace") }
+    if permission(policy()?, "project_status", object([("path", string(root))]), cwd) == "deny" {
+        fail problem("permission denied for dependency discovery")
+    }
+    let build = load_build(root, Set.new<str>())?
+    let selected = Map.new<str, str>()
+    let indices: Vec<u64> = []
+    let ids: Vec<str> = []
+    for task in tasks {
+        let path = project_file(cwd, text(task, "path"))?
+        if lake_root(path)? != root { fail problem("expected all tasks in one Lake project") }
+        let i = for j in 0..build.paths.len() {
+            if build.paths[j] == path { break j }
+        } else { fail problem("build all selected modules with Lake before combined review") }
+        let module = build.modules[i]
+        if selected.contains(module) { fail problem("duplicate project file $path") }
+        indices.push(i)
+        ids.push(text(task, "id"))
+        selected.insert(module.clone(), text(task, "id"))
+    }
+    let deps: Vec<Vec<str>> = []
+    let imports: Vec<std.json.Value> = []
+    let producers = Set.new<str>()
+    for i in 0..tasks.len() {
+        let names = decode<Vec<str>>(field(tasks[i], "depends_on"))?
+        let edges = std.json.object()
+        for j in indices {
+            let module = build.modules[j]
+            if !build.setups[indices[i]].imports.contains(module) { continue }
+            let id = selected.lookup(module) ?? ""
+            producers.insert(module.clone())
+            edges.push(module, string(id))
+            if !names.contains(id) { names.push(id.clone()) }
+        }
+        names.sort()
+        deps.push(move names)
+        imports.push(edges.finish())
+    }
+    let ordered: Vec<std.json.Value> = []
+    let revisions = Map.new<str, str>()
+    for i in dependency_order(ids, deps)? {
+        let module = build.modules[indices[i]]
+        let row = merged(tasks[i], object([("depends_on", encode(deps[i]))]), ["revision", "status"])
+        let stage = object([("module", string(module)), ("imports", imports[i].clone()),
+                            ("producer", boolean(producers.contains(module)))])
+        ordered.push(merged(revision_task(row, deps[i], mut revisions), stage))
+    }
+    tasks = move ordered
+    let dir = scratch("$root/.lake/prover")?
+    QueueStage { root, dir, revision: build.revision.clone() }
+}
+
+priv fn stage_inputs(task: std.json.Value, hashes: Map<str, str>) -> std.json.Value fails { Problem } {
+    let imports = field(task, "imports")
+    let shared = std.json.object()
+    for module in keys(imports) {
+        let .Some(hash) = hashes.lookup(text(imports, module)) else { fail problem("missing verified result for $module") }
+        shared.push(module, string(hash))
+    }
+    shared.finish()
+}
+
+priv fn queue_project(p: Project, task: std.json.Value, overlay: str) -> Project needs { std.sys.Fs } fails { Problem } {
+    let name = text(task, "module")
+    let path = "${p.root}/.lake/build/ir/${module_path(name)?}.setup.json"
+    let setup = read_setup(read(path)?)?
+    if text(setup.meta, "name") != name { fail problem("module configuration changed for $name") }
+    let imports = keys(field(task, "imports"))
+    let plan = staged_setup(setup, imports, "${p.root}/.lake/build/lib/lean", overlay)?
+    let project = Project { setup: plan, ..p.clone() }
+    let prior = p.vars.lookup("LEAN_PATH") ?? ""
+    project.vars.insert("LEAN_PATH", if prior.is_empty() { overlay.clone() } else { "$overlay:$prior" })
+    project
+}
+
+priv fn stage_current(stage: QueueStage) needs { std.sys.Fs } fails { Problem } {
+    if !stage.dir.is_empty() && fingerprint(stage.root)? != stage.revision { fail problem("project changed during staging. Rebuild and retry") }
+}

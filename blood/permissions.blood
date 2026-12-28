@@ -1,0 +1,160 @@
+namespace prover
+
+priv fn policy() -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let path = "${configuration()}/permissions.json"
+    if !exists(path) { return .Null }
+    let data = parse(read(path)?)?
+    if !data.is_object() || (has_key(data, "rules") && !field(data, "rules").is_object()) {
+        fail problem("invalid permission store")
+    }
+    data
+}
+
+priv fn permission(data: std.json.Value, name: str, args: std.json.Value, root: str) -> str needs { std.sys.Env } {
+    let rules = field(data, "rules")
+    let path = text(args, "path")
+    let relative = if path.is_empty() { "" } else { std.path.relative(root, path) }
+    let raw = args.encode()
+    let choice = 0u64
+    for id in keys(rules) {
+        let rule = field(rules, id)
+        if text(rule, "tool") != name { continue }
+        let allow = flag(rule, "allow")
+        if allow && has_key(rule, "pattern") && !field(rule, "pattern").is_str() { continue }
+        let pattern = text(rule, "pattern")
+        if pattern.is_empty() {
+            choice = std.num.max(choice, if allow { 1u64 } else { 2u64 })
+            continue
+        }
+        if name == "bash" && allow {
+            // A grant for one shell command must never authorize a different command.
+            if text(args, "command") == pattern { choice = std.num.max(choice, 3u64) }
+            continue
+        }
+        if pattern.starts_with("~/") { pattern = "${env("HOME")}${pattern[1..pattern.len()]}" }
+        let matches = !path.is_empty() && (path.starts_with(pattern) || (!relative.starts_with("..") && relative.contains(pattern)))
+        if !allow || path.is_empty() {
+            matches = matches || raw.contains(pattern) || relative.contains(pattern)
+            for key in keys(args) {
+                let value = text(args, key)
+                if value.contains(pattern) || std.text.join(value.split_whitespace(), " ").contains(pattern) { matches = true }
+            }
+        }
+        if matches { choice = std.num.max(choice, if allow { 3u64 } else { 4u64 }) }
+    }
+    if choice == 0 { "" } else if choice == 4 || choice == 2 { "deny" } else { "allow" }
+}
+
+priv fn authorize(name: str, args: std.json.Value, root: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let data = policy()?
+    for key in ["path", "against"] {
+        if has_key(args, key) && permission(data, "read", object([("path", field(args, key))]), root) == "deny" {
+            fail problem("permission denied for reading this file")
+        }
+    }
+    let decision = permission(data, name, args, root)
+    if decision == "deny" { fail problem("permission denied for $name") }
+    if decision == "allow" { return }
+    let mode = permission_mode(data)?
+    if mode == "auto" || mode == "yolo" { return }
+    if !data.is_null() || !mode.is_empty() || name == "build_project" || name == "compare_challenge" ||
+       (name == "fill_gaps" && flag(args, "write")) {
+        fail problem("permission required for $name")
+    }
+}
+
+priv fn may_write(path: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let data = policy()?
+    let resolved = if exists(path) { absolute(path)? }
+                   else { std.path.join(absolute(parent(path))?, std.path.file_name(path) ?? "") }
+    let args = object([("path", string(resolved)), ("write", boolean(true))])
+    for name in ["edit", "write", "fill_gaps"] {
+        if permission(data, name, args, absolute(".")?) == "deny" { fail problem("file changes denied by permissions") }
+    }
+}
+
+priv fn permission_mode(data: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let mode = env("PROVER_PERMISSION_MODE").trim().lower()
+    if mode.is_empty() { mode = text(data, "mode") }
+    if mode.is_empty() {
+        let settings = "${configuration()}/settings.json"
+        if exists(settings) { mode = text(parse(read(settings)?)?, "permission_mode") }
+    }
+    mode = mode.lower().trim()
+    if mode.is_empty() || mode == "auto" || mode == "yolo" { mode } else { "ask" }
+}
+
+priv fn split_arg(input: str) -> (str, str) {
+    if (try input.split_once(" ")) is .Ok(pair) { (pair.before.clone(), pair.after.trim()) }
+    else { (input.clone(), "") }
+}
+
+priv fn rule_id(tool: str, pattern: str) -> str {
+    let hash = digest("$tool\x00$pattern")
+    hash[0..16].clone()
+}
+
+priv fn change_policy(before: std.json.Value, action: str, arg: str) -> std.json.Value fails { Problem } {
+    let rules = before.get("rules") ?? object([])
+    match action {
+        "mode" => {
+            if arg != "ask" && arg != "auto" && arg != "yolo" { fail problem("use /permissions mode ask|auto|yolo") }
+            return merged(before, object([("mode", string(arg)), ("rules", rules)]))
+        },
+        "remember" => {
+            let (choice, rest) = split_arg(arg)
+            let (tool, pattern) = split_arg(rest)
+            if (choice != "allow" && choice != "deny") || tool.is_empty() {
+                fail problem("use /permissions remember allow|deny TOOL [PATTERN]")
+            }
+            let id = rule_id(tool, pattern)
+            let rule = object([("tool", string(tool)), ("pattern", string(pattern)),
+                               ("allow", boolean(choice == "allow")), ("note", string(""))])
+            rules = merged(rules, object([(id, rule)]))
+        },
+        "revoke" => {
+            if !has_key(rules, arg) { fail problem("unknown permission rule") }
+            rules = merged(rules, object([]), [arg.clone()])
+        },
+        _ => fail problem("use /permissions list|mode|remember|revoke"),
+    }
+    merged(before, object([("rules", rules)]))
+}
+
+priv fn permission_command(line: str) needs { Runtime } fails { Problem } {
+    let (action, arg) = split_arg(clean_text(line)?)
+    if action != "list" && !action.is_empty() && !(action == "mode" && arg.is_empty()) {
+        let dir = configuration()
+        mkdir(dir)?
+        try {
+            let fd = std.sys.Fs.open(dir, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .Exclusive)?
+            let after = change_policy(policy()?, action, arg)?
+            write_mode("$dir/permissions.json", "${after.encode()}\n", 384)?
+        } catch {
+            std.sys.IoError { .. } => fail problem("cannot lock permissions"),
+            _ => ?
+        }
+    }
+    let data = policy()?
+    let mode = permission_mode(data)?
+    put_line("Permission mode  ${if mode.is_empty() { "ask" } else { mode.clone() }}")?
+    let rules = field(data, "rules")
+    for id in keys(rules) {
+        let rule = field(rules, id)
+        let effect = if flag(rule, "allow") { "allow" } else { "deny" }
+        put_line(clean_text("$id  $effect  ${text(rule, "tool")}  ${text(rule, "pattern")}")?)?
+    }
+}
+
+test "permission rules stay revocable when the decision changes" {
+    let first = change_policy(.Null, "remember", "deny fill_gaps item one.lean")?
+    let second = change_policy(first, "remember", "allow fill_gaps item one.lean")?
+    let id = rule_id("fill_gaps", "item one.lean")
+    assert !flag(field(field(first, "rules"), id), "allow")
+    assert flag(field(field(second, "rules"), id), "allow")
+    assert field(second, "rules").len() == 1
+    assert field(change_policy(second, "revoke", id)?, "rules").len() == 0
+    assert (try change_policy(first, "mode", "bogus")).is_err()
+}

@@ -1,0 +1,127 @@
+// Python's project queue hashes a sorted JSON document using json.dumps
+// defaults. Preserve those exact bytes so both CLIs can resume the same work.
+namespace prover
+
+priv fn checkpoint_string(s: str) -> str {
+    let out = "\""
+    let i = 0u64
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        let c = ch.c.to_u64()
+        match c {
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ => {
+                if c >= 32 && c < 127 { out.push_char(ch.c) }
+                else if c < 65536 {
+                    out.push("\\u")
+                    out.push_hex_u64(c, 4)
+                } else {
+                    let pair = c-65536
+                    out.push("\\u")
+                    out.push_hex_u64(55296 + pair/1024, 4)
+                    out.push("\\u")
+                    out.push_hex_u64(56320 + pair%1024, 4)
+                }
+            },
+        }
+        i += ch.len
+    }
+    out.push("\"")
+    out
+}
+
+// Revision inputs are constructed from validated fields in plan_project or
+// stage_queue. No raw checkpoint fields are serialized into the new revision.
+priv fn checkpoint_json(value: std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return checkpoint_string(s) }
+    if value.is_object() {
+        let names = keys(value)
+        names.sort()
+        let fields: Vec<str> = []
+        for key in names { fields.push("${checkpoint_string(key)}: ${checkpoint_json(field(value, key))}") }
+        return "{${std.text.join(fields, ", ")}}"
+    }
+    if value.is_array() {
+        let rows: Vec<str> = []
+        for i in 0..value.len() { rows.push(checkpoint_json(value.at(i) ?? .Null)) }
+        return "[${std.text.join(rows, ", ")}]"
+    }
+    value.encode()
+}
+
+test "queue revision encoding matches sorted ASCII JSON and Python punctuation" {
+    let doc = object([("β", array([string("𝔸"), boolean(true)])), ("a", string("a:\t\n/\"\\"))])
+    assert checkpoint_json(doc) == r#"{"a": "a:\t\n/\"\\", "\u03b2": ["\ud835\udd38", true]}"#
+    assert checkpoint_string("\x7f") == "\"\\u007f\""
+}
+
+// Only proof text and proposed source are reusable. Verification results in
+// a checkpoint are historical evidence, never an input to the current verdict.
+priv fn previous_task(old: std.json.Value) -> std.json.Value {
+    let saved = field(old, "unverified_cache")
+    if !saved.is_object() { return old.clone() }
+    let fields = std.json.object()
+    if field(saved, "proof").is_str() { fields.push("proof", field(saved, "proof")) }
+    if field(saved, "candidate").is_object() { fields.push("candidate", field(saved, "candidate")) }
+    merged(old, fields.finish())
+}
+
+priv fn annotate_checkpoint(mut tasks: Vec<std.json.Value>, cached: Map<str, std.json.Value>) {
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        let .Some(old) = cached.lookup(text(task, "id")) else { continue }
+        let stale = text(old, "revision") != text(task, "revision")
+        let prior = std.json.object()
+        for key in ["status", "revision", "error", "open_goals", "proof"] {
+            let value = field(old, key)
+            if value.is_str() || value.is_array() { prior.push(key, value) }
+        }
+        let candidate = field(old, "candidate")
+        for key in ["diff", "gaps"] {
+            let value = field(candidate, key)
+            if value.is_str() || value.is_array() { prior.push(key, value) }
+        }
+        let extra = std.json.object()
+        extra.push("stale", boolean(stale))
+        extra.push("previous", prior.finish())
+        if !stale && text(task, "split") != "evaluation" {
+            if has_key(task, "statement") && field(old, "proof").is_str() {
+                extra.push("unverified_cache", object([("proof", field(old, "proof"))]))
+            } else if has_key(task, "path") && field(candidate, "source").is_str() {
+                let proposal = object([("source", field(candidate, "source"))])
+                extra.push("unverified_cache", object([("candidate", proposal)]))
+            }
+        }
+        tasks[i] = merged(task, extra.finish())
+    }
+}
+
+priv fn snapshot(tasks: Vec<std.json.Value>, start: u64, complete: bool, extra: std.json.Value, cli: Cli)
+    -> str needs { std.sys.Clock } fails { Problem } {
+    let totals = UsageTotals {}
+    let evaluation = std.json.object()
+    let has_evaluation = false
+    for task in tasks {
+        add_usage(mut totals, task)
+        if text(task, "split") == "evaluation" {
+            has_evaluation = true
+            evaluation.push(text(task, "id"), field(task, "status"))
+        }
+    }
+    let state = object([("schema_version", string("1")), ("tasks", encode(tasks)), ("complete", boolean(complete)),
+        ("wall_seconds", std.json.Value.from_f64(elapsed(start))), ("total_tokens", number(totals.tokens)), ("paused", boolean(false)),
+        ("total_cost_usd", aggregate_price(totals)), ("model_calls", number(totals.calls)), ("pricing_status", string(totals.status))])
+    if has_evaluation {
+        let details = object([("retrieval", boolean(false)), ("reuse_proofs", boolean(false)), ("corpus_growth", boolean(false)),
+            ("workers", number(numeric(cli, "workers", 1, 16)?)), ("max_steps", number(numeric(cli, "max-steps", 20, 1000)?)),
+            ("seconds", number(numeric(cli, "seconds", 3600)?)), ("outcomes", evaluation.finish())])
+        state = merged(state, object([("evaluation", details)]))
+    }
+    merged(state, extra).encode()
+}

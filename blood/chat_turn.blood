@@ -1,0 +1,120 @@
+namespace prover
+
+priv struct ChatTurn { answer: str = "", calls: Vec<std.json.Value> = [], reason: str = "stop" }
+
+priv fn tool_call(id: str, name: str, args: std.json.Value) -> std.json.Value {
+    object([("type", string("toolCall")), ("id", string(id)), ("name", string(name)), ("arguments", args.clone())])
+}
+
+priv fn valid_call(id: str, name: str, args: std.json.Value) -> bool {
+    if !args.is_object() || id.is_empty() || id.len() > 256 || name.is_empty() || name.len() > 64 { return false }
+    for token in [id.clone(), name.clone()] {
+        for i in 0..token.len() {
+            let b = token.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+        }
+    }
+    true
+}
+
+// Validate a complete model turn before allowing even its first action.
+priv fn push_call(mut turn: ChatTurn, id: str, name: str, input: std.json.Value) fails { Problem } {
+    let args = if input.is_str() { parse(input.as_str() ?? "") ?? .Null } else { input.clone() }
+    if !valid_call(id, name, args) { fail problem("invalid tool call or arguments") }
+    if turn.calls.len() >= 16 { fail problem("too many tool calls in a single turn") }
+    for call in turn.calls {
+        if text(call, "id") == id { fail problem("duplicate tool call id") }
+    }
+    turn.calls.push(tool_call(id, name, args))
+    turn.reason = "toolUse"
+}
+
+priv fn chat_answer(s: str) -> str fails { Problem } {
+    let answer = s.trim()
+    if (try answer.rsplit_once("</think>")) is .Ok(pair) { answer = pair.after.trim() }
+    if answer.starts_with("<think>") { return "" }
+    clean_text(answer)?
+}
+
+priv fn read_turn(wire: str, response: std.json.Value) -> ChatTurn fails { Problem } {
+    let turn = ChatTurn {}
+    if wire == "anthropic" {
+        let stop = text(response, "stop_reason")
+        if stop == "max_tokens" { return ChatTurn { reason: "length" } }
+        if stop == "refusal" { fail problem("the model declined this request") }
+        for part in elements(field(response, "content"))? {
+            if text(part, "type") == "text" { turn.answer.push(text(part, "text")) }
+            if text(part, "type") == "tool_use" {
+                if !field(part, "input").is_object() { fail problem("invalid tool input") }
+                push_call(mut turn, text(part, "id"), text(part, "name"), field(part, "input"))?
+            }
+        }
+    } else if wire == "responses" {
+        let status = text(response, "status")
+        if status == "incomplete" { return ChatTurn { reason: "length" } }
+        if !status.is_empty() && status != "completed" { fail problem("model request did not complete") }
+        for item in elements(field(response, "output"))? {
+            if text(item, "type") == "function_call" {
+                push_call(mut turn, text(item, "call_id"), text(item, "name"), field(item, "arguments"))?
+            } else if text(item, "type") == "message" {
+                for part in elements(field(item, "content"))? {
+                    if text(part, "type") == "output_text" { turn.answer.push(text(part, "text")) }
+                    if text(part, "type") == "refusal" { fail problem("the model declined this request") }
+                }
+            }
+        }
+    } else {
+        let choice = field(response, "choices").at(0) ?? .Null
+        let stop = text(choice, "finish_reason")
+        if stop == "length" { return ChatTurn { reason: "length" } }
+        if stop == "content_filter" { fail problem("the model declined this request") }
+        let message = field(choice, "message")
+        if has_key(message, "role") && text(message, "role") != "assistant" { fail problem("invalid response role") }
+        turn.answer = chat_content(message)
+        for call in elements(field(message, "tool_calls")) ?? [] {
+            if text(call, "type") != "function" { fail problem("unsupported tool call") }
+            let entry = field(call, "function")
+            push_call(mut turn, text(call, "id"), text(entry, "name"), field(entry, "arguments"))?
+        }
+    }
+    turn.answer = chat_answer(turn.answer)?
+    turn
+}
+
+priv fn next_chat_turn(chat: Conversation, route: Route, instructions: str, timeout: u64, mut budget: Budget)
+    -> ChatTurn needs { Runtime } fails { Problem } {
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let messages = chat_window(chat)?
+    if chat.plain {
+        let raw = complete_at(tmp, timeout, route, text_conversation(messages), mut budget, instructions)?
+        let reply = chat_answer(raw)?
+        let request = chat_request(reply)
+        if request.is_null() { return ChatTurn { answer: reply } }
+        let (_, seed) = std.sys.Fs.temp_seed("call")
+        let turn = ChatTurn {}
+        push_call(mut turn, "call_$seed", text(request, "tool"), field(request, "arguments"))?
+        return turn
+    }
+    let wire = wire_name(route)
+    let body = chat_payload(wire, route.model, instructions, messages)
+    let before = budget
+    let response = model_request(tmp, timeout, route, body, mut budget)?
+    add_tokens(wire, field(response, "usage"), mut budget)?
+    charge(route, before, mut budget)
+    read_turn(wire, response)?
+}
+
+test "parse whole provider replies without treating a JSON example or a partial reply as a tool invocation" {
+    let entry = tool_call("c_1", "read", object([("path", string("Demo.lean"))]))
+    let turn = ChatTurn {}
+    push_call(mut turn, "c_1", "read", field(entry, "arguments"))?
+    assert (try push_call(mut turn, "c_1", "bash", object([]))).is_err()
+    assert (try push_call(mut turn, "c_2", "read", string("[]"))).is_err()
+    assert (try push_call(mut turn, "", "bash", object([]))).is_err()
+    let example = parse(r#"{"choices":[{"message":{"role":"assistant","content":"{\"tool\":\"bash\",\"arguments\":{}}"}}]}"#)?
+    assert read_turn("openai", example)?.calls.is_empty()
+    let truncated = parse(r#"{"content":[{"type":"tool_use","id":"abc","name":"write","input":{}}],"stop_reason":"max_tokens"}"#)?
+    let stopped = read_turn("anthropic", truncated)?
+    assert stopped.calls.is_empty() && stopped.reason == "length"
+    assert chat_answer("<think>omit</think>\nanswer")? == "answer"
+}

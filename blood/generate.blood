@@ -1,0 +1,156 @@
+namespace prover
+
+priv fn selected_problems(path: str, limit: u64) -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
+    let rows = problem_set(path, read(path)?)?
+    if rows.is_empty() { fail problem("no active problems in $path") }
+    rows.slice(0, std.num.min(limit, rows.len()))
+}
+
+priv fn training_path(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let dot = name.rfind(".") ?? name.len()
+    if dot == 0 || dot == name.len() { return "${path}_train" }
+    let base = path.len()-name.len()+dot
+    "${path[0..base]}_train${path[base..path.len()]}"
+}
+
+priv fn synth_data(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let path = opt(cli, "seeds", opt(cli, "problems", benchmark_path()?))
+    let seeds: Vec<std.json.Value> = []
+    if has(cli, "seeds") {
+        for line in read(path)?.split("\n") {
+            if !line.trim().is_empty() {
+                seeds.push(object([("statement", string(line.trim())), ("id", string("synth_${seeds.len()+1}"))]))
+            }
+        }
+    } else { seeds = selected_problems(path, numeric(cli, "count", 20, 1000000)?)? }
+    if seeds.is_empty() { std.sys.Stdio.eprintln("no seed statements"); return 1 }
+    let out = opt(cli, "out", "synth.jsonl")
+    let train = training_path(out)
+    prepare_outputs([path.clone()], [out.clone(), train.clone()])?
+    let opts = options(cli)?
+    opts.record = false
+    opts.feedback = false
+    let rows: Vec<std.json.Value> = []
+    let proved: Vec<std.json.Value> = []
+    let held = evaluation_keys()?
+    let runs = prove_group(seeds, opts, numeric(cli, "parallel", 1, 16)?)
+    let errors = 0u64
+    for run in runs {
+        let ok = !run.proof.is_empty()
+        let row = object([("statement", string(run.statement)), ("proof", optional_string(run.proof)),
+                          ("proved", boolean(ok)), ("steps", number(run.budget.calls)),
+                          ("tokens", number(run.budget.input+run.budget.output)),
+                          ("seconds", std.json.Value.from_f64(run.seconds)), ("attempts", number(run.attempts))])
+        if !run.error.is_empty() {
+            errors += 1
+            row = merged(row, object([("error", string(run.error))]))
+        }
+        if ok && !held.contains(training_statement(run.statement).key) { proved.push(row.clone()) }
+        rows.push(move row)
+    }
+    if errors == rows.len() { fail problem("all seed checks failed: ${runs[0].error}") }
+    write_rows(out, rows)?
+    write_rows(train, proved)?
+    put_line("total=${rows.len()} training=${proved.len()} errors=$errors\nall: $out\ntrain: $train")?
+    0
+}
+
+priv fn rollouts(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let path = opt(cli, "problems", benchmark_path()?)
+    let out = opt(cli, "out", "benchmark/train_grpo.jsonl")
+    let problems = selected_problems(path, numeric(cli, "limit", 1000000, 1000000)?)?
+    let held = evaluation_keys()?
+    let n = numeric(cli, "n-attempts", 3, 100)?
+    let opts = options(cli)?
+    opts.record = false
+    opts.skip_hammers = true
+    opts.attempts = 1
+    if opts.route.is_none() { std.sys.Stdio.eprintln("rl-data needs a model for rollouts. $out left unchanged"); return 1 }
+    prepare_outputs([path.clone()], [out.clone()])?
+    let rows: Vec<std.json.Value> = []
+    let solved = 0u64
+    let errors = 0u64
+    for item in problems {
+        let id = text(item, "id")
+        let statement = text(item, "statement")
+        if held.contains(training_statement(statement).key) { continue }
+        let replies: Vec<str> = []
+        let rewards: Vec<u64> = []
+        for pass in 1..n+1 {
+            opts.hint = "Independent attempt $pass of $n."
+            let run = prove(statement, opts, id)
+            if !run.error.is_empty() {
+                errors += 1
+                std.sys.Stdio.eprintln("$id: ${run.error}")
+                continue
+            }
+            let body = ""
+            for event in run.events {
+                if text(event, "event") == "attempt" { body = text(event, "tactic") }
+                if text(event, "event") == "rejected" { body = "" }
+            }
+            if body.is_empty() { continue }
+            replies.push(move body)
+            rewards.push(if run.proof.is_empty() { 0 } else { 1 })
+        }
+        if replies.is_empty() { continue }
+        if rewards.contains(1) { solved += 1 }
+        rows.push(object([("id", string(id)), ("prompt", string("${proof_instructions()}\n\n$statement")),
+                          ("completions", encode(replies)), ("rewards", encode(rewards))]))
+    }
+    if rows.is_empty() {
+        std.sys.Stdio.eprintln("no rollouts produced. $out left unchanged")
+        return if errors > 0 { 2 } else { 1 }
+    }
+    write_rows(out, rows)?
+    put_line("wrote ${rows.len()} GRPO rollout groups to $out  solved=$solved")?
+    0
+}
+
+priv fn model_search(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let path = opt(cli, "problems", benchmark_path()?)
+    let out = opt(cli, "out", "benchmark/search_report.json")
+    let problems = selected_problems(path, numeric(cli, "limit", 1000000, 1000000)?)?
+    prepare_outputs([path.clone()], [out.clone()])?
+    let opts = options(cli)?
+    opts.record = false
+    opts.width = numeric(cli, "beam", 3, 16)?
+    let rows: Vec<std.json.Value> = []
+    let solved = 0u64
+    let errors = 0u64
+    for item in problems {
+        let id = text(item, "id")
+        let run = prove(text(item, "statement"), opts, id)
+        let ok = !run.proof.is_empty()
+        let diagnostics = 0u64
+        let goals = if ok || run.refutation.is_object() { 0u64 } else { run.goals.count("⊢") }
+        if ok { solved += 1 }
+        else if !run.error.is_empty() { errors += 1; diagnostics = 1; std.sys.Stdio.eprintln("$id: ${run.error}") }
+        else {
+            let found = false
+            for e in run.events {
+                if text(e, "event") != "attempt" { continue }
+                let d = if text(e, "error").is_empty() { 0u64 } else { 1u64 }
+                let n = field(e, "goals").len()
+                if !found || d < diagnostics || (d == diagnostics && n < goals) {
+                    found = true
+                    diagnostics = d
+                    goals = n
+                }
+            }
+        }
+        let proof = if ok { training_statement(run.proof).tactic } else { "" }
+        rows.push(object([("id", string(id)), ("proved", boolean(ok)), ("proof", string(proof)),
+                          ("false", boolean(run.refutation.is_object())), ("error", string(run.error)),
+                          ("diag_count", number(diagnostics)), ("goal_count", number(goals))]))
+    }
+    write_mode(out, "${std.json.encode(rows)}\n", 384)?
+    put_line("beam search: $solved/${rows.len()} proved (beam=${opts.width})\nreport: $out")?
+    if errors == rows.len() { 2 } else { 0 }
+}
+
+test "derived training files remain beside their inputs" {
+    assert training_path("d.a/out.x.jsonl") == "d.a/out.x_train.jsonl"
+    assert training_path(".file") == ".file_train"
+}

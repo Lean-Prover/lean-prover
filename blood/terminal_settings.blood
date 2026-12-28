@@ -1,0 +1,138 @@
+namespace prover
+
+priv fn terminal_model(mut t: Terminal, arg: str) needs { Runtime } fails { Problem } {
+    if arg == "off" { t.opts.route = .None }
+    else if !arg.is_empty() {
+        if t.disabled { fail problem("model access is disabled at launch") }
+        let model = clean_text(arg)?
+        let name = ""
+        if (try model.rsplit_once("@")) is .Ok(pair) {
+            name = pair.after.clone()
+            model = pair.before.clone()
+        }
+        if model.is_empty() || model.split_whitespace().len() != 1 { fail problem("use /model ID[@provider] or /model off") }
+        let argv: Vec<str> = ["tui", "--model", model.clone()]
+        if !name.is_empty() { argv.append_move(["--provider", name.clone()]) }
+        if t.opts.offline { argv.push("--offline") }
+        let .Some(r) = route(parse_cli(argv)?)? else { fail problem("model access is disabled") }
+        t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() })
+    }
+    if t.opts.route is .Some(r) { put_line(clean_text("${r.name}  ${r.model}")?)? }
+    else { put_line("Lean automation only")? }
+}
+
+priv fn terminal_settings(mut t: Terminal, command: str, arg: str) needs { Runtime } fails { Problem } {
+    match command {
+        "/model" => return terminal_model(mut t, arg)?,
+        "/models" => return profiles_command(mut t, arg)?,
+        "/theme" => {
+            if !arg.is_empty() {
+                let styles = theme_styles(arg)?
+                save_preference("theme", string(arg))?
+                t.theme = arg.clone()
+                t.styles = move styles
+            }
+            if arg.is_empty() { return put_line("Theme  ${t.theme}\nAvailable  ${available_themes()}")? }
+            return put_line("Theme  ${t.theme}")?
+        },
+        "/thinking" => {
+            if !arg.is_empty() {
+                t.thinking = thinking_level(arg)?
+                save_preference("thinking_level", string(t.thinking))?
+                if t.opts.route is .Some(r) { t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() }) }
+            }
+            return put_line("Thinking  ${t.thinking}")?
+        },
+        "/settings" => {
+            terminal_model(mut t, "")?
+            put_line("Workers  ${t.workers}\nProof steps  ${t.opts.max_steps}\nReply tokens  ${setting("max_tokens", 4096)?}")?
+            put_line("Theme  ${t.theme}\nThinking  ${t.thinking}\nOffline  ${t.opts.offline}\nRecord sessions  ${t.opts.record}")?
+            put_line("Use /workers N, /model ID@PROVIDER, /theme NAME, /thinking LEVEL or /permissions.")?
+        },
+        _ => fail problem("unknown setting"),
+    }
+}
+
+priv fn terminal_resources(mut t: Terminal, command: str, arg: str) needs { Runtime } fails { Problem } {
+    if command == "/tools" {
+        put_line("list_files  List Lean files\nread  Read a project text file\nedit  Replace unique matches\nwrite  Write a project file\nbash  Run a command in the project")?
+        for tool in catalog() {
+            if chat_tools().contains(tool.name) { put_line("${tool.name}  ${tool.description}")? }
+        }
+        return
+    }
+    if command == "/contexts" {
+        let found = false
+        for path in ["AGENTS.md", ".prover.md"] {
+            if exists(path) { put_line(path)?; found = true }
+        }
+        if !found { put_line("No project context files.")? }
+        return
+    }
+    let kind = if command == "/prompts" { "prompts" } else { "skills" }
+    if kind == "prompts" && arg == "off" { t.opts.hint = ""; put_line("Cleared prompt.")?; return }
+    let paths: Vec<str> = []
+    let home = if kind == "prompts" { std.sys.Env.var_non_empty("PROVER_PROMPTS_DIR") ?? "${configuration()}/prompts" }
+               else { "${configuration()}/skills" }
+    for dir in [".prover/$kind", home.clone()] {
+        if !exists(dir) { continue }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail problem("cannot list $dir") }
+        for file in entries {
+            let path = "$dir/${file.name}"
+            if kind == "skills" && file.kind is .Dir && exists("$path/SKILL.md") { path.push("/SKILL.md") }
+            else if !(file.kind is .File) || !file.name.ends_with(".md") { continue }
+            let key = file.name.strip_suffix(".md") ?? file.name.clone()
+            if arg == key && kind == "prompts" {
+                let hint = clean_text(bounded_read(path, 20000)?)?
+                put_line("Using $path as proof hints\n$hint")?
+                t.opts.hint = move hint
+                return
+            }
+            let resolved = absolute(path)?
+            if !paths.contains(resolved) { paths.push(move resolved) }
+        }
+    }
+    if kind == "prompts" && !arg.is_empty() { fail problem("unknown prompt") }
+    paths.sort()
+    if paths.is_empty() { put_line("No $kind found.")? }
+    for path in paths { put_line(clean_text(path)?)? }
+}
+
+priv fn forget_key(name: str) needs { Runtime } fails { Problem } {
+    if name.is_empty() { fail problem("use /logout PROVIDER") }
+    let path = key_file()
+    if !exists(path) { put_line("No stored API key. Manage client sign-ins with the provider CLI.")?; return }
+    try {
+        let fd = std.sys.Fs.open(parent(path), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let before = config_object(path)?
+        if !has_key(before, name) { put_line("No stored key for $name.")?; return }
+        let after = merged(before, object([]), [name.clone()])
+        write_mode(path, "${after.encode()}\n", 384)?
+        put_line("Removed the saved $name API key. Environment variables and provider sign-ins are unchanged.")?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the settings directory"),
+        _ => ?
+    }
+}
+
+priv fn terminal_service(t: Terminal, command: str, arg: str) needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let argv: Vec<str> = [command[1..command.len()].clone()]
+    if command == "/login" {
+        if arg.is_empty() { put_line("Use /login openai-codex, /login anthropic or /login github-copilot.")?; return }
+        if t.opts.offline { fail problem("offline mode prevents sign-in") }
+        argv.push(arg.clone())
+    } else if command == "/update" {
+        if !arg.is_empty() { fail problem("/update only checks for available updates") }
+        argv.push("--check")
+    } else if command == "/local" {
+        if arg.contains("--key") { fail problem("use the standalone local command to supply a key on stdin") }
+        argv.append_move(arg.split_whitespace())
+    } else if command == "/doctor" {
+        if !arg.is_empty() { fail problem("use the standalone doctor command for live checks") }
+        if t.opts.route is .Some(r) { argv.append_move(["--route", r.name.clone(), r.model.clone()]) }
+    }
+    if t.opts.offline { argv.push("--offline") }
+    let _ = dispatch(parse_cli(argv)?)?
+}

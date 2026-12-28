@@ -1,0 +1,76 @@
+namespace prover
+
+// Identify a supported image by its header. Avoid format conversion, network
+// URLs, and external decoders when handling files selected by the model.
+priv fn image_kind(bytes: std.bytes.Bytes) -> str {
+    let header = std.enc.hex_str(bytes.view_range(0, std.num.min(bytes.len(), 12)))
+    if header.starts_with("89504e470d0a1a0a") { return "image/png" }
+    if header.starts_with("ffd8ff") { return "image/jpeg" }
+    if header.starts_with("474946383761") || header.starts_with("474946383961") { return "image/gif" }
+    if header.starts_with("52494646") && header.len() == 24 && header.ends_with("57454250") { return "image/webp" }
+    ""
+}
+
+priv fn chat_image(kind: str, data: str) -> std.json.Value {
+    object([("type", string("image")), ("data", string(data)), ("mimeType", string(kind))])
+}
+
+priv fn image_read(path: str, bytes: std.bytes.Bytes, kind: str, images: bool) -> std.json.Value {
+    let result = object([("path", string(path)), ("mime_type", string(kind)), ("bytes", number(bytes.len()))])
+    let info = if !images { "image content omitted. Use --images with a compatible model" }
+               else if bytes.len() > 2097152 { "image content omitted. Maximum size is 2 MiB" } else { "" }
+    if !info.is_empty() {
+        return merged(result, object([("content", string("($kind, ${bytes.len()} bytes, $info)"))]))
+    }
+    let block = chat_image(kind, std.enc.base64_str(bytes.view_of(), .Standard))
+    merged(result, object([("content", string("Image from $path")), ("image", block)]))
+}
+
+priv fn valid_image(block: std.json.Value) -> bool {
+    let data = text(block, "data")
+    let mime = text(block, "mimeType")
+    if mime.is_empty() || data.is_empty() || data.len() > 2796204 { return false }
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_str(data)
+    let .Ok(decoded) = (try std.enc.base64_decode_vec(encoded.view_of(), .Standard)) else { return false }
+    let bytes = std.bytes.Bytes.from_vec(move decoded)
+    bytes.len() <= 2097152 && image_kind(bytes) == mime
+}
+
+priv fn safe_content(row: std.json.Value, images: bool) -> Vec<std.json.Value> {
+    let value = chat_content(row)
+    let blocks: Vec<std.json.Value> = []
+    if !value.is_empty() { blocks.push(chat_text(value)) }
+    for part in elements(field(row, "content")) ?? [] {
+        if text(part, "type") != "image" { continue }
+        if images && valid_image(part) {
+            blocks.push(chat_image(text(part, "mimeType"), text(part, "data")))
+        } else { blocks.push(chat_text("[image omitted]")) }
+    }
+    blocks
+}
+
+priv fn wire_image(wire: str, part: std.json.Value) -> std.json.Value {
+    let mime = text(part, "mimeType")
+    let data = text(part, "data")
+    if wire == "anthropic" {
+        let source = object([("type", string("base64")), ("media_type", string(mime)), ("data", string(data))])
+        return object([("type", string("image")), ("source", source)])
+    }
+    let url = "data:$mime;base64,$data"
+    if wire == "responses" { return object([("type", string("input_image")), ("image_url", string(url))]) }
+    object([("type", string("image_url")), ("image_url", object([("url", string(url))]))])
+}
+
+test "imported image blocks require opt-in, the declared MIME type and a matching signature" {
+    let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+    let good = chat_image("image/gif", gif)
+    assert valid_image(good)
+    assert !valid_image(chat_image("image/png", gif))
+    assert !valid_image(chat_image("image/gif", "invalid"))
+    let message = object([("role", string("user")), ("content", array([good.clone()]))])
+    assert text(safe_content(message, false)[0], "type") == "text"
+    assert text(safe_content(message, true)[0], "type") == "image"
+    assert text(wire_image("responses", good), "type") == "input_image"
+    assert text(field(wire_image("anthropic", good), "source"), "data") == gif
+}

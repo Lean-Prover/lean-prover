@@ -1,0 +1,56 @@
+// Mathlib setups contain many thousands of artifact arrays. Preserve the raw JSON
+// of each import, decoding only the paths that must be redirected for a batch.
+namespace prover
+
+priv struct LakeSetup { meta: std.json.Value, imports: Map<str, str> }
+
+priv fn read_setup(data: str) -> LakeSetup fails { Problem } {
+    let meta = std.json.object()
+    let imports = Map.new<str, str>()
+    let keys = Set.new<str>()
+    try {
+        let cursor = std.json.Cursor.new(data)
+        while cursor.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if !keys.insert(key.clone()) { fail problem("duplicate Lake setup field $key") }
+            if key == "importArts" {
+                let entries = f.value
+                while entries.next_field()? is .Some(entry) {
+                    let name = entry.key_str()?
+                    if imports.contains(name) { fail problem("duplicate Lake import: $name") }
+                    imports.insert(move name, std.text.from_utf8_slice(entry.value.raw()?)?)
+                }
+            } else {
+                meta.push(key, f.value.decode<std.json.Value>()?)
+            }
+        }
+        if !cursor.at_end() { fail problem("trailing data in Lake setup") }
+    } catch {
+        std.json.Bad { at, .. } => fail problem("invalid Lake setup at byte $at"),
+        std.Malformed { .. } => fail problem("invalid UTF-8 in Lake setup"),
+        _ => ?
+    }
+    let setup = LakeSetup { meta: meta.finish(), imports }
+    if !field(setup.meta, "options").is_object() { fail problem("invalid lake setup-file response") }
+    setup
+}
+
+priv fn setup_text(setup: LakeSetup, target: bool) -> str {
+    let meta = if target { merged(setup.meta, object([("name", string("ProverTarget"))]), ["package"]) }
+               else { setup.meta.clone() }
+    let out = "{"
+    for key in keys(meta) {
+        out.push("${std.json.encode(key)}:${field(meta, key).encode()},")
+    }
+    out.push("\"importArts\":{")
+    let first = true
+    for name in setup.imports.keys_view() {
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(name))
+        out.push(":")
+        if setup.imports.get_view(name) is .Some(raw) { out.push(raw) }
+    }
+    out.push("}}")
+    out
+}

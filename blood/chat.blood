@@ -1,0 +1,160 @@
+namespace prover
+
+priv fn ask_chat(mut chat: Conversation, route: Route, task: str, turns: u64, timeout: u64)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    if task.trim().is_empty() || task.len() > 65536 { fail problem("expected a coding task up to 64 KiB") }
+    remember_user(mut chat, task)
+    let tools: Vec<std.json.Value> = []
+    let budget = Budget {}
+    let instructions = chat_instructions(chat.root, chat.plain)
+    let answer = ""
+    let error = "turn limit reached before a final answer"
+    for _ in 0..turns {
+        let before = budget
+        let result = try next_chat_turn(chat, route, instructions, timeout, mut budget)
+        let .Ok(turn) = result else {
+            if result is .Err(e) { error = e.message.clone() }
+            break
+        }
+        remember_assistant(mut chat, route, turn, before, budget)
+        if turn.reason == "length" {
+            error = "reply reached the output limit, increase PROVER_MAX_TOKENS"
+            break
+        }
+        if turn.calls.is_empty() {
+            answer = turn.answer.clone()
+            error = if answer.is_empty() { "model returned an empty answer" } else { "" }
+            break
+        }
+        for call in turn.calls { tools.push(use_chat_tool(mut chat, call)) }
+        persist_chat(mut chat)?
+    }
+    persist_chat(mut chat)?
+    object([("answer", string(answer)), ("session_id", string(chat.name)), ("model", string(route.model)),
+            ("tools", array(move tools)), ("error", optional_string(error)), ("model_calls", number(budget.calls)),
+            ("tokens", number(budget.input + budget.output))])
+}
+
+priv fn apply_chat(mut chat: Conversation, hash: str, timeout: u64) needs { Runtime } fails { Problem } {
+    if chat.proposal.is_null() { fail problem("no pending proposal") }
+    let path = within_workspace(chat.root, text(chat.proposal, "path"))?
+    let proposed = text(chat.proposal, "source")
+    let original = require_base(path, text(chat.proposal, "base_sha256"))?
+    let revision = digest(proposed)
+    if hash.is_empty() {
+        put_line(clean_text(diff(path, original, proposed))?)?
+        put_line("To recheck and apply this change, enter /apply $revision")?
+        return
+    }
+    if hash != revision { fail problem("different proposal revision") }
+    may_read(chat.root, path)?
+    let patch = review_patch(path, proposed, digest(original), timeout)?
+    if !patch.ok { fail problem("the proposal failed Lean review") }
+    save_patch(patch, path)?
+    chat.proposal = .Null
+    remember_user(mut chat, "I applied the checked file $path with SHA-256 $revision.")
+    persist_chat(mut chat)?
+    put_line("Wrote $path")?
+}
+
+priv fn run_chat(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let root = absolute(opt(cli, "cwd", "."))?
+    let stat = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => fail problem("cannot access $root") }
+    if !(stat.kind is .Dir) { fail problem("expected a project directory") }
+    if !trusted_project(root)? { fail problem("chat requires a trusted workspace") }
+    let turns = numeric(cli, "max-turns", 12, 100)?
+    if turns == 0 { fail problem("--max-turns must be at least 1") }
+    if has(cli, "json") && cli.args.is_empty() { fail problem("give a coding task or use - to read it from stdin") }
+    let .Some(r) = route(cli)? else { fail problem("chat needs a model. Use --model or PROVER_MODEL") }
+    let timeout = numeric(cli, "timeout", 600)?
+    if has(cli, "images") && (has(cli, "text-tools") || client_provider(wire_name(r))) {
+        fail problem("--images requires native HTTP tool support")
+    }
+    let chat = open_chat(cli, root, r)?
+    if client_provider(wire_name(r)) { chat.plain = true }
+    chat.interactive = !has(cli, "json") && (cli.args.get(0) ?? "") != "-" &&
+                       std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if !chat.record { return converse(cli, mut chat, r, turns, timeout)? }
+    mkdir(parent(chat.path))?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(chat.path), .ReadWriteCreateNoFollow, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is .File) || stat.nlink != 1 { fail problem("expected an ordinary private chat file") }
+        chat.inode = stat.inode
+        chat.device = stat.dev
+        if chat.previous.is_empty() && stat.len == 0 {
+            let header = "${chat.header.encode()}\n"
+            std.sys.Fs.write_all(fd, header)?
+            chat.previous = digest(header)
+        } else if chat.previous != digest(bounded_read(chat.path, 16777216)?) {
+            fail problem("chat changed while it was opening")
+        }
+        converse(cli, mut chat, r, turns, timeout)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot open chat ${chat.name} exclusively. Check if it is open in another terminal"),
+        _ => ?
+    }
+}
+
+priv fn converse(cli: Cli, mut chat: Conversation, r: Route, turns: u64, timeout: u64)
+    -> u8 needs { Runtime } fails { Problem } {
+    if !cli.args.is_empty() || has(cli, "json") {
+        let prompt = cli.args.get(0) ?? ""
+        if prompt == "-" { prompt = stdin_text()? }
+        let result = ask_chat(mut chat, r, prompt, turns, timeout)?
+        let error = text(result, "error")
+        if has(cli, "json") { put_line(result.encode())? }
+        else {
+            if !text(result, "answer").is_empty() { put_line(text(result, "answer"))? }
+            if !error.is_empty() { std.sys.Stdio.eprintln("prover code: $error") }
+        }
+        return if error.is_empty() { 0 } else { 1 }
+    }
+    let tty = chat.interactive
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    put_line("Lean Prover   ${r.model}   ${chat.name}   /diff  /apply  /quit")?
+    loop {
+        if tty {
+            try { std.sys.Stdio.write_out("> ")? } catch { std.sys.IoError { .. } => fail problem("cannot write prompt") }
+        }
+        let .Some(line) = next_line(mut input, 65536)? else { break }
+        let prompt = (line.to_str() ?? "").trim()
+        if prompt == "/quit" || prompt == "/exit" { break }
+        if prompt.is_empty() { continue }
+        try {
+            if prompt == "/diff" || prompt == "/apply" || prompt.starts_with("/apply ") {
+                if !tty && prompt.starts_with("/apply ") { fail problem("use prover review --apply outside an interactive chat") }
+                apply_chat(mut chat, (prompt.strip_prefix("/apply ") ?? "").trim(), timeout)?
+            } else if prompt == "/help" {
+                put_line("Ask about a Lean project, inspect the latest proposal with /diff, or leave with /quit.")?
+            } else {
+                let result = ask_chat(mut chat, r, prompt, turns, timeout)?
+                let error = text(result, "error")
+                if !error.is_empty() { put_line("Error: $error")? }
+                else { put_line(text(result, "answer"))? }
+                if !chat.proposal.is_null() { put_line("Use /diff to review the pending proposal.")? }
+            }
+        } catch { Problem { message } => put_line("Error: $message")? }
+    }
+    0
+}
+
+priv fn chat_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    try { run_chat(cli)? } catch {
+        Problem { message } => {
+            if !has(cli, "json") { fail problem(message) }
+            let failure = object([("answer", string("")), ("session_id", std.json.Value.Null), ("model", string(opt(cli, "model"))),
+                                  ("tools", array([])), ("error", string(message))])
+            put_line(failure.encode())?
+            2
+        }
+    }
+}
+
+test "structured tool requests are distinguished from prose" {
+    let raw = r#"{"tool":"read","arguments":{"path":"Test.lean"}}"#
+    assert text(chat_request("\x60\x60\x60json\n$raw\n\x60\x60\x60"), "tool") == "read"
+    assert chat_request("For example $raw").is_null()
+}

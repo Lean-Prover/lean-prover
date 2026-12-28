@@ -1,0 +1,54 @@
+namespace prover
+
+// The helper depends on the Lean distribution. Keep its object separate from
+// the project's modules and add it to LEAN_PATH only for helper invocations.
+priv fn helper_search(p: Project, extra: str = "") -> str {
+    if p.helper_dir.is_empty() { return extra.clone() }
+    if extra.is_empty() { return p.helper_dir.clone() }
+    "${p.helper_dir}:$extra"
+}
+
+priv fn helper_hash(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 134217728)) else { return "" }
+    if bytes.is_empty() { return "" }
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn cached_helper(mut p: Project) needs { Runtime } fails { Problem } {
+    if env("PROVER_LEAN_CACHE") == "0" || p.root.contains(":") { return }
+    let folder = parent(p.dir)
+    if absolute(folder)? != folder { return }
+    let .Ok(stat) = (try std.sys.Fs.stat(p.lean)) else { return }
+    let compiler = "${p.lean}\n${stat.modified.ns}\n${stat.len}\n${stat.inode}\n${env("ELAN_TOOLCHAIN")}"
+    let stamp = input_stamp(p.root, "$compiler\n${digest(read(p.helper)?)}", ["lean-toolchain"])
+    let home = "$folder/blood-helper-${stamp[0..24]}"
+    mkdir(home)?
+    if absolute(home)? != home { fail problem("invalid Lean helper directory") }
+    let entry = "$home/Run.lean"
+    let module = "$home/ProverTool.olean"
+    let code = "import ProverTool\n"
+    try {
+        let fd = std.sys.Fs.open(home, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let saved = bounded_read("$home/checksum", 64) ?? ""
+        if saved.len() != 64 || helper_hash(module) != saved {
+            // Compile in this run's private work area. A failure must never
+            // leave a partial object that the next run could import.
+            let staging = "${p.dir}/ProverTool.olean"
+            let args: Vec<str> = ["--root=${parent(p.helper)}", "-o", staging.clone(), p.helper.clone()]
+            let out = run_process(p.root, p.vars, p.lean, args, p.timeout)?
+            if !succeeded(out) { fail problem("cannot compile ProverTool with ${p.lean}: ${detail(out)}") }
+            let hash = helper_hash(staging)
+            if hash.is_empty() { fail problem("Lean produced no usable ProverTool object") }
+            std.sys.Fs.rename(staging, module)?
+            write_mode("$home/checksum", hash, 384)?
+        }
+        if (bounded_read(entry, 64) ?? "") != code { write_mode(entry, code, 384)? }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot write Lean helper cache under $home"),
+        _ => ?
+    }
+    p.helper = move entry
+    p.helper_dir = move home
+}
