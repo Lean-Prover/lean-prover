@@ -21,17 +21,10 @@ PASS_ON_STEP2 = 3
 
 
 @pytest.fixture
-def hermetic(tmp_path: Path, monkeypatch):
-    """Point all ~/.prover writes and the Lean dir at tmp_path.
-
-    The Lean toolchain (``lean.check_file``) is mocked by these control-flow
-    tests, so the kernel `#print axioms` audit cannot produce real output and
-    would fail-closed on every success. Skip it here; the audit-gate tests
-    below re-enable it explicitly (PROVER_SKIP_AXIOM_AUDIT unset) and mock the
-    audit probe. The cheap injection scan and statement check still run."""
+def hermetic(tmp_path: Path, monkeypatch, scripted_audit):
+    """Script Lean and isolate all sessions and projects under tmp_path."""
     monkeypatch.setenv("PROVER_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("PROVER_LOGS_DIR", str(tmp_path / "logs"))
-    monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")
     monkeypatch.setattr(loop, "LEAN_DIR", tmp_path)
     # Far above any realistic history so auto-compaction never fires via tokens.
     monkeypatch.setattr(llm, "context_window_tokens", lambda model_name=None: 1_000_000)
@@ -580,6 +573,42 @@ def test_router_selects_model_for_difficulty(hermetic, monkeypatch) -> None:
     assert r.steps == 3
 
 
+@pytest.mark.parametrize(("budget", "mode"), [(0, ""), (2, "yes"), (2, " TRUE "), (2, "1")])
+def test_no_model_budget_is_final(hermetic, monkeypatch, budget, mode):
+    install_check(monkeypatch, ok_on=None)
+    monkeypatch.setenv("PROVER_STEPS_EASY", "3")
+    monkeypatch.setenv("PROVER_NO_MODEL", mode)
+    monkeypatch.setenv("PROVER_LEMMA_PLAN", "1")
+    for name in ("model", "chat", "provider_for_run"):
+        monkeypatch.setattr(loop.llm, name, lambda *a, **k: pytest.fail("model route used"))
+    result = loop.prove(STATEMENT, max_steps=budget, verbose=False, problem_id="local-only",
+                        goal_feedback=False, record_session=False, difficulty="easy")
+    assert result.steps == result.model_calls == result.total_tokens == 0
+    assert not result.model and result.provider is None and not result.proved
+    assert "llm_start" not in _event_names(result)
+
+
+@pytest.mark.parametrize(("failure", "status"), [
+    ("(failed to launch: missing lake)", "unavailable"),
+    ("(strict sandbox failed: unavailable)", "unavailable"),
+    ("unknown module prefix 'Mathlib'", "unavailable"),
+    ("the audit could not run: missing leanchecker", "unavailable"),
+    ("(process group killed: timeout after 60s)", "timed_out"),
+])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_no_inference_or_score_when_automation_cannot_run(hermetic, monkeypatch, failure, status, fallback):
+    from agent.prover_loop import proof_outcome
+
+    monkeypatch.setenv("PROVER_AUTOMATION", "0")
+    outputs = iter((["unknown module prefix 'ProverSupport'"] if fallback else []) + [failure])
+    monkeypatch.setattr(loop.lean, "check_file", lambda *a: (False, next(outputs)))
+    monkeypatch.setattr(loop.llm, "chat", lambda *a, **kw: pytest.fail("attempted repair"))
+    result = loop.prove_best_of(STATEMENT, max_steps=0, n_attempts=3, verbose=False, record_session=False)
+    assert result.error and proof_outcome(result, STATEMENT) == status
+    assert len(result.attempts) == 1 and result.model_calls == 0
+    assert "llm_start" not in _event_names(result)
+
+
 def test_router_unset_difficulty_uses_default_model(hermetic, monkeypatch) -> None:
     install_check(monkeypatch, ok_on=None)
     monkeypatch.delenv("PROVER_MODEL", raising=False)
@@ -803,8 +832,17 @@ def _audit_says(monkeypatch, *problems: str) -> None:
     from agent import check, validate
 
     monkeypatch.setattr(loop.lean, "check_file", lambda *_a, **_k: (True, ""))
-    report = check.Report(file="t.lean", findings=[check.Finding("axiom", p) for p in problems])
-    monkeypatch.setattr(validate, "_examine", lambda *_a, **_k: report)
+    report = check.Report(file="t.lean", findings=[check.Finding("axiom", p) for p in problems],
+                          theorems=[{"name": "prover_loop", "axioms": []}], targets=["prover_loop"],
+                          target_matched=True, audit_ok=not problems, replayed=not problems)
+    def examine(text, _root, statement, _timeout):
+        from agent.proofkit import digest
+
+        source, spec = validate.checked_inputs(text, statement)
+        report.source_sha256, report.spec_sha256 = digest(source), digest(spec)
+        return report
+
+    monkeypatch.setattr(validate, "_examine", examine)
 
 
 def _audit_run(monkeypatch, body: str, max_steps: int = 2) -> loop.Result:
@@ -920,12 +958,12 @@ def test_audit_gate_rejects_sorry(hermetic, monkeypatch) -> None:
     assert appended == []
 
 
-def test_audit_clean_proof_is_proved_and_appended(hermetic, monkeypatch) -> None:
+def test_audit_clean_proof_is_proved_and_appended(hermetic, monkeypatch, scripted_audit) -> None:
     """An audit-clean proof passes the gate and IS recorded: the native hammer
     closes it in one call with no offending axioms."""
     monkeypatch.delenv("PROVER_SKIP_AXIOM_AUDIT", raising=False)
     monkeypatch.delenv("PROVER_CORPUS_GROW", raising=False)
-    _audit_says(monkeypatch)
+    monkeypatch.setattr(loop.lean, "check_file", lambda *_a, **_k: (True, ""))
     _chat_with(monkeypatch, ["```lean\n  simp\n```"])
     r = loop.prove(STATEMENT, max_steps=5, verbose=False,
                    problem_id="audit-clean", goal_feedback=False,
@@ -938,18 +976,14 @@ def test_audit_clean_proof_is_proved_and_appended(hermetic, monkeypatch) -> None
     assert STATEMENT.split(":=")[0].strip() in corpus.read_text()
 
 
-def test_audit_skip_env_restores_old_behavior(hermetic, monkeypatch) -> None:
-    """PROVER_SKIP_AXIOM_AUDIT=1 restores the old non-audited behavior: a
-    native_decide proof that would fail the kernel audit is accepted."""
+def test_audit_skip_env_cannot_record_a_proof(hermetic, monkeypatch) -> None:
+    """An unsupported verification mode cannot populate the proof corpus."""
+    monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")
     monkeypatch.delenv("PROVER_CORPUS_GROW", raising=False)
     _audit_says(monkeypatch, "`t` depends on `Lean.ofReduceBool` (compiled code is trusted)")
     _chat_with(monkeypatch, ["```lean\n  native_decide\n```"])
     r = loop.prove(STATEMENT, max_steps=3, verbose=False,
                    problem_id="audit-skip", goal_feedback=False,
                    record_session=False, skip_hammers=True)
-    # step 1 (sorry placeholder) is rejected by the always-on injection scan;
-    # step 2's native_decide body is accepted because the kernel audit is off.
-    assert r.proved
-    corpus = retrieval.corpus_path(hermetic / "lean")
-    assert corpus.exists()
-    assert STATEMENT.split(":=")[0].strip() in corpus.read_text()
+    assert not r.proved
+    assert not retrieval.corpus_path(hermetic / "lean").exists()

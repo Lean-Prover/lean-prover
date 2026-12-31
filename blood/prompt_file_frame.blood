@@ -1,0 +1,89 @@
+namespace prover
+
+priv fn source_rows(mut pane: FilePane, width: u64) {
+    if width == pane.width { return }
+    let anchor = pane.offset
+    while anchor > 0 && anchor < pane.rows.len() && pane.rows[anchor].number == 0 {
+        anchor -= 1
+    }
+    let keep = if anchor < pane.rows.len() { pane.rows[anchor].number } else { 0u64 }
+    pane.rows = []
+    pane.offset = 0
+    pane.width = width
+    let text = if pane.reference { pane.item.reference } else { pane.item.source }
+    let n = 0u64
+    for line in text.lines() {
+        n += 1
+        if keep == n { pane.offset = pane.rows.len() }
+        let first = true
+        for piece in screen_lines(line,width) {
+            pane.rows.push(SourceRow { number:if first { n } else { 0u64 },body:piece.clone() })
+            first = false
+        }
+    }
+}
+
+priv fn draw_source(mut frame: PromptCanvas, mut ui: Screen, t: Terminal) {
+    // screen_frame guarantees at least 32 columns and 9 rows.
+    let width = ui.cols-4
+    let page = ui.rows-6
+    let gutter = if width >= 48 { 8u64 } else { 5u64 }
+    source_rows(mut ui.prompt.file,width-gutter)
+    let total = ui.prompt.file.rows.len()
+    let first = std.num.min(ui.prompt.file.offset,total-std.num.min(total,page))
+    ui.prompt.file.offset = first
+    let view = ui.prompt.file
+    let paired = !view.other.is_empty()
+    let path = if view.reference { view.other } else { view.name }
+    let which = if view.reference { "Reference" } else { "Source" }
+    let title = if width >= 62 { "◆  File preview   /   $which   /   $path" } else { "$which   $path" }
+    let end = std.num.min(first+page,total)
+    let count = "$end/$total"
+    let space = if width > 45 { width-count.len()-2 } else { width }
+    draw(mut frame,ui,t,1,3,space,"strong",title)
+    if space < width { draw(mut frame,ui,t,1,ui.cols-count.len()-1,count.len(),"muted",count) }
+    let tag = if paired { "tab  switch" } else { "a  add reference" }
+    let action = if paired { "Tab" } else { "a" }
+    link_label(mut frame,ui,t,2,3,17,"accent",tag,action)
+    if paired {
+        link_label(mut frame,ui,t,2,17,8,"accent","d  diff","d")
+        if width >= 54 {
+            let other = if view.reference { "Source   ${view.name}" } else { "Reference   ${view.other}" }
+            draw(mut frame,ui,t,2,27,width-24,"muted",other)
+        }
+    } else if width >= 47 {
+        draw(mut frame,ui,t,2,23,width-20,"muted","Read only   ·   local audit")
+    }
+    draw(mut frame,ui,t,3,3,width,"border","─".repeat(width))
+    for i in 0..page {
+        let y = 4+i
+        draw(mut frame,ui,t,y,3,gutter,"subtle","")
+        draw(mut frame,ui,t,y,gutter+1,1,"rail","│")
+        draw(mut frame,ui,t,y,gutter+2,width-gutter+1,"prompt","")
+        if first+i >= end { continue }
+        let row = view.rows[first+i]
+        let n = if row.number == 0 { "" } else { "${row.number}" }
+        let blank = gutter-2-std.num.min(n.len(),gutter-2)
+        draw(mut frame,ui,t,y,3,gutter-2,"subtle","${" ".repeat(blank)}$n")
+        draw(mut frame,ui,t,y,gutter+3,width-gutter,"prompt",row.body)
+        paint_source(mut frame,ui,t,y,gutter+3,width-gutter,row.body)
+    }
+    let status = if ui.stopping && view.running { "Stopping after current check…" }
+                 else if view.running { "Checking file with Lean 4${".".repeat(ui.tick%4)}" }
+                 else if !ui.notice.is_empty() { ui.notice.clone() }
+                 else if no_lean(ui) { "Lean missing   ·   preview only" }
+                 else if width < 60 { "Trust project before running Lean" }
+                 else if paired { "Only check trusted projects   ·   compare statements and replay in Lean" }
+                 else { "Only check trusted projects   ·   add a reference to verify statements" }
+    draw(mut frame,ui,t,ui.rows-2,3,width,"muted",status)
+    if view.running {
+        link_label(mut frame,ui,t,ui.rows-1,3,width,"warn","esc  cancel after current check","Escape")
+        return
+    }
+    let verb = if no_lean(ui) { "setup" } else if paired { "check" } else { "audit" }
+    link_label(mut frame,ui,t,ui.rows-1,3,13,"accent","enter  $verb","Enter")
+    link_label(mut frame,ui,t,ui.rows-1,ui.cols-11,10,"muted","esc  close","Escape")
+    if width >= 40 { link_label(mut frame,ui,t,ui.rows-1,18,10,"muted","r  reload","r") }
+    if width >= 55 && view.checked { link_label(mut frame,ui,t,ui.rows-1,30,12,"muted","v  evidence","v") }
+    if width >= 68 { draw(mut frame,ui,t,ui.rows-1,44,12,"muted","↑↓  scroll") }
+}

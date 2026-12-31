@@ -1,5 +1,7 @@
 """Send real curl requests to a temporary HTTP server on the loopback interface."""
 
+import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -30,7 +32,10 @@ class Endpoint(BaseHTTPRequestHandler):
         history = self.server.received[wire]
         history.append((dict(self.headers.items()), body))
         status = 200
-        if len(history) == 1:
+        if body["model"] == "proof-test":
+            attempt = sum(row["model"] == "proof-test" for _, row in history)
+            reply = chat_reply(wire, "sorry" if attempt == 1 else "rfl")
+        elif len(history) == 1:
             status = 429
             reply = {"error": {"type": "rate_limit_error"}}
         elif len(history) == 2:
@@ -47,7 +52,7 @@ class Endpoint(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def check(server, workspace):
+def check(server, workspace, lean=False):
     config = workspace / ".prover"
     config.mkdir()
     name = "Demo α.lean"
@@ -102,9 +107,101 @@ def check(server, workspace):
         assert "theorem checkLoopback" in json.dumps(final[1])
         assert "private-block" not in json.dumps(final[1])
         print(f"{wire} completed a retry and tool round trip with real curl")
+        if lean:
+            proof_round_trip(server, workspace, config, wire)
+
+
+def proof_round_trip(server, workspace, config, wire):
+    """Real Lean and curl. Only the HTTP response is scripted."""
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(workspace),
+        "ELAN_HOME": os.environ.get("ELAN_HOME", str(Path.home() / ".elan")),
+        "PROVER_CONFIG_DIR": str(config),
+        "PROVER_ROOT": str(ROOT.parent),
+        "PROVER_LLM_TIMEOUT": "10",
+        "PROVER_NO_SESSIONS": "1",
+        "PROVER_OFFLINE": "1",
+    }
+    receipt = workspace / f"{wire}.json"
+    run = subprocess.run(
+        [
+            BINARY,
+            "setup",
+            "--offline",
+            "--live",
+            "--json",
+            "--provider",
+            "fixture",
+            "--model",
+            "proof-test",
+            "--max-steps",
+            "2",
+            "--save-certificate",
+            receipt,
+        ],
+        cwd=workspace,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=600,
+        check=False,
+    )
+    assert run.returncode == 0 and not run.stderr, run
+    report = json.loads(run.stdout)
+    assert report["ok"] and report["checker"]["ok"], report
+    assert len(report["checker"]["cases"]) == 6
+    proof = report["proof"]
+    for key in ("verified", "seed_rejected", "replayed", "target_matched", "audited"):
+        assert proof[key], proof
+    assert proof["model_calls"] == 2 and proof["replies_rejected"] == 1, proof
+    first, second = [
+        body for _, body in server.received[wire] if body["model"] == "proof-test"
+    ]
+    assert "exact True.intro" in json.dumps(first) and "probe_repair" in json.dumps(
+        first
+    )
+    assert "private-block" not in json.dumps(second) and "tools" not in second
+    assert "checkLoopback" not in json.dumps([first, second])
+    record = json.loads(receipt.read_text())
+    assert proof["proof"] == record["source"]
+    assert (
+        proof["source_sha256"] == hashlib.sha256(record["source"].encode()).hexdigest()
+    )
+    src, ref = workspace / "Proof.lean", workspace / "Reference.lean"
+    src.write_text(record["source"])
+    ref.write_text(record["reference"])
+    check_result = subprocess.run(
+        [
+            BINARY,
+            "check",
+            src,
+            "--against",
+            ref,
+            "--stdlib",
+            "--json",
+            "--expect-certificate",
+            receipt,
+        ],
+        cwd=workspace,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=300,
+        check=True,
+    )
+    assert json.loads(check_result.stdout)["verified"] and not check_result.stderr, (
+        check_result
+    )
+    print(f"{wire} completed a bounded repair and a fresh certificate check with Lean")
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--lean", action="store_true", help="also verify a repair with installed Lean"
+    )
+    options = parser.parse_args()
     if not shutil.which("curl"):
         raise SystemExit("Install curl to run the loopback transport test.")
     try:
@@ -116,7 +213,7 @@ def main():
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            check(server, Path(folder))
+            check(server, Path(folder), options.lean)
         finally:
             server.shutdown()
             worker.join()

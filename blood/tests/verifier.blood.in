@@ -1,0 +1,335 @@
+// A controlled process fixture. This executable tests the verifier protocol.
+// It has no knowledge of Lean and must never be installed as a checker.
+namespace verifier_fixture
+
+priv bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+priv struct Failure { message: str }
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn write(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, body)?
+}
+
+priv fn fixture(args: Vec<str>) -> u8 needs { Host } fails { std.sys.IoError, Failure } {
+    let dir = std.sys.Fs.resolve(".")?
+    let base = std.sys.Env.var("TMPDIR") ?? ""
+    let control = !base.is_empty() && dir.starts_with("$base/run-") &&
+                  read("$base/fixture-marker") == "protocol test only" && read("lakefile.toml").contains("ProverCheckerTest")
+    require(control || read("fixture-marker") == "protocol test only", "fixture must run inside the test directory")?
+    if control { dir = base.clone() }
+    let folder = (std.sys.Env.var("LEAN_PATH") ?? "").split(":").get(0) ?? ""
+    let source = read("$folder/ProverTarget.olean")
+    let command = args.get(0) ?? ""
+    match command {
+        "--version" => std.sys.Stdio.write_out("Lean (version 4.33.0, fixture)\n")?,
+        "env" => std.sys.Stdio.write_out("LEAN=$dir/lean\nLEAN_PATH=$dir\n")?,
+        "setup-file" => std.sys.Stdio.write_out(r#"{"options":{},"name":"Sample","importArts":{}}"#)?,
+        "--json" => {
+            require(args.len() == 6 && args[3] == "-o", "unexpected compilation command")?
+            let code = read(args[5])
+            if control && code.contains("Nat.zero") {
+                std.sys.Stdio.write_out("{\"severity\":\"error\",\"data\":\"fixture type error\"}\n")?
+                return 1
+            }
+            write(args[4], code)?
+        },
+        "--run" => {
+            require(args.len() == 4 && read(args[2]).contains("inspect") && !source.is_empty(), "unexpected inspection")?
+            let response = r#"{"constants":[{"name":"goal","kind":"theorem","line":1,"levels":0,"shape":"","parts":[],
+                "type":{"text":"True","used":[]},"value":null,"hole":false,"axioms":[]}],"axioms":[]}"#
+            if control && source.contains("True ∧ True") { response = response.replace("True","True ∧ True") }
+            if control && source.contains("sorry") && read("$dir/accept-gap").is_empty() {
+                response = response.replace("\"hole\":false","\"hole\":true").replace("\"axioms\":[]","\"axioms\":[\"sorryAx\"]")
+            }
+            if control && source.contains("axiom unapproved") {
+                response = response.replace("\"axioms\":[]","\"axioms\":[\"unapproved\"]")
+            }
+            write(args[3], if source.contains(": False") { response.replace("True", "False") } else { response.clone() })?
+        },
+        "ProverTarget" => {
+            require(!source.is_empty() && args.len() > 1 && args[1] == "--" && args.contains("goal") &&
+                    args.contains("Quot.sound") && args.contains("Nat.add"), "incorrect export targets")?
+            std.sys.Stdio.write_out("fixture export\n$source")?
+        },
+        "--verbose" => {
+            require(args.len() == 2 && args[1] == "ProverTarget" && !source.is_empty(), "unexpected replay command")?
+            if source.contains("silent") { return 0 }
+            if source.contains("slow") { std.sys.Clock.sleep(std.time.millis(2500)) }
+            std.sys.Stdio.write_out("replaying ProverTarget\n")?
+            if source.contains("rejected") {
+                std.sys.Stdio.eprintln("leanchecker found a problem in ProverTarget")
+                return 1
+            }
+            if source.contains("unavailable") { return 2 }
+            if source.contains("mutate") { write("$folder/ProverTarget.olean", "changed")? }
+        },
+        "comparator" => {
+            require(args.len() == 7 && args[1] == "--config" && args[3] == "--challenge-from-export" &&
+                    args[5] == "--solution-from-export", "comparator must use both exported modules")?
+            let config = read(args[2])
+            let original = read(args[4])
+            let solution = read(args[6])
+            require(config.contains(r#""theorem_names":["goal"]"#) && config.contains("Classical.choice") &&
+                    original.starts_with("fixture export\n") && original.contains("sorry") &&
+                    solution.starts_with("fixture export\n") && solution.contains("trivial") &&
+                    !solution.contains("sorry"), "comparison is not bound to this pair")?
+            if solution.contains("cmp-failure") { return 1 }
+            if solution.contains("cmp-empty") { return 0 }
+            if config.contains("lean4lean") && !solution.contains("skip-independent") {
+                require(config.contains(r#""lean4lean":["lean4lean","--import"]"#), "unexpected external checker")?
+                std.sys.Stdio.write_out("lean4lean kernel accepts the solution\n")?
+            }
+            std.sys.Stdio.write_out("Lean default kernel accepts the solution\nYour solution is okay!\n")?
+        },
+        _ => fail Failure { message: "unexpected invocation $command" },
+    }
+    0
+}
+
+priv struct Probe { binary: str, dir: str }
+
+priv fn Probe.check(probe: Probe, tag: str, profile: str, expected: str, disabled: bool = false,
+                    record: str = "", pin: str = "", error: str = "")
+    -> str needs { Host } fails { Failure, std.sys.IoError } {
+    let dir = probe.dir.clone()
+    let source = "theorem goal : True := by trivial -- $tag\n"
+    write("$dir/Candidate.lean", source)?
+    let cmd = std.sys.command(probe.binary)
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 15000000000
+    cmd.args = ["check", "Candidate.lean", "--against", "Reference.lean", "--json", "--timeout", "1"]
+    if disabled { cmd.args.push("--no-replay") }
+    if !record.is_empty() { cmd.args.push("--$record-certificate"); cmd.args.push("record.json") }
+    let root = std.sys.Fs.resolve("..")?
+    let vars: Vec<str> = ["HOME=$dir", "PATH=$dir:/usr/bin:/bin", "PROVER_ROOT=$root", "PROVER_LEAN_DIR=$dir",
+                         "PROVER_LEAN_CACHE=0", "PROVER_COMPARATOR=$profile", "PROVER_OFFLINE=1"]
+    if !pin.is_empty() { vars.push("PROVER_SPEC_SHA256=$pin") }
+    cmd.env = .Some(move vars)
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = expected == "verified"
+    if !error.is_empty() {
+        require(out.status is .Code { code: 2 } && out.stderr.contains(error) && out.stdout.is_empty(),
+                "$tag/$profile expected error $error. Got ${out.stderr} ${out.stdout}")?
+        return ""
+    }
+    let report = std.json.Value.parse(out.stdout) ?? .Null
+    let verdict = (report.get("verdict") ?? .Null).as_str() ?? ""
+    let verified = (report.get("verified") ?? .Null).as_bool()
+    require((report.get("ok") ?? .Null).as_bool() == .Some(ok), "wrong success flag for $tag/$profile")?
+    let code = if ok { out.status is .Code { code: 0 } } else { out.status is .Code { code: 1 } }
+    require(code && !out.timed_out && out.stderr.is_empty() && verdict == expected && verified == .Some(ok),
+            "$tag/$profile expected $expected. Got ${out.stderr} ${out.stdout}")?
+    let cert = report.get("certificate") ?? .Null
+    let hash = (cert.get("sha256") ?? .Null).as_str() ?? ""
+    require(hash.len() == 64 && (cert.get("source_sha256") ?? .Null).as_str() == .Some(std.enc.hex_32(std.crypto.sha256(source))),
+            "certificate did not cover the checked bytes")?
+    if tag == "slow" { require(out.stdout.contains("timeout"), "missing timeout evidence: ${out.stdout}")? }
+    if profile == "lean4lean" && ok { require(out.stdout.contains(r#""independent":true"#), "no independent evidence")? }
+    hash
+}
+
+priv fn signed_command(probe: Probe, options: Vec<str>, failure: str = "") -> std.json.Value
+    needs { Host } fails { Failure, std.sys.IoError } {
+    let cmd = std.sys.command(probe.binary)
+    let dir = probe.dir.clone()
+    let root = std.sys.Fs.resolve("..")?
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 15000000000
+    cmd.env = .Some(["HOME=$dir", "PATH=$dir:/usr/bin:/bin", "PROVER_ROOT=$root", "PROVER_LEAN_DIR=$dir",
+                     "PROVER_LEAN_CACHE=0", "PROVER_COMPARATOR=off", "PROVER_OFFLINE=1"])
+    cmd.args = ["check", "--json"]
+    cmd.args.append_cloned(options)
+    let out = std.sys.Process.run_status(cmd)?
+    require(!out.timed_out && !out.stdout.contains("ed25519-secret") && !out.stderr.contains("ed25519-secret"),
+            "key setup timed out or printed private material")?
+    if !failure.is_empty() {
+        require(out.status is .Code { code: 2 } && out.stderr.contains(failure) && out.stdout.is_empty(),
+                "expected $failure, got ${out.stderr}")?
+        return .Null
+    }
+    require(out.status is .Code { code: 0 } && out.stderr.is_empty(), "signed evidence failed ${out.stderr}")?
+    std.json.Value.parse(out.stdout) ?? fail Failure { message: "expected JSON for signed evidence" }
+}
+
+priv fn check_signing(probe: Probe) needs { Host } fails { Failure, std.sys.IoError } {
+    let created = signed_command(probe, ["--generate-signing-key", "local.key"])?
+    let id = (created.get("key_id") ?? .Null).as_str() ?? ""
+    require(id.len() == 64, "missing public identifier")?
+    let key = "${probe.dir}/local.key"
+    require(std.sys.Fs.lstat(key)?.mode.to_u32() & 63 == 0, "signing key was not private")?
+    let _ = signed_command(probe, ["--generate-signing-key", "local.key"], "new key paths")?
+    let save = signed_command(probe, ["Candidate.lean", "--against", "Reference.lean", "--save-certificate", "signed.json",
+                                      "--sign-key", "local.key"])?
+    require((save.get("verified") ?? .Null).as_bool() == .Some(true), "did not verify before signing")?
+    let auth: Vec<str> = ["--signature-only", "--expect-certificate", "signed.json", "--verify-key", "local.key.pub"]
+    let result = signed_command(probe, auth)?
+    require((result.get("authenticated") ?? .Null).as_bool() == .Some(true) &&
+            (result.get("verified") ?? .Null).as_bool() == .Some(false) &&
+            (result.get("key_id") ?? .Null).as_str() == .Some(id.clone()), "authentication was confused with verification")?
+    let again = signed_command(probe, ["Candidate.lean", "--against", "Reference.lean", "--expect-certificate", "signed.json",
+                                       "--verify-key", "local.key.pub"])?
+    require((again.get("verified") ?? .Null).as_bool() == .Some(true), "signed recheck failed")?
+    let _ = signed_command(probe, ["Candidate.lean", "--against", "Reference.lean", "--expect-certificate", "signed.json"],
+                           "trusted public key")?
+    let path = "${probe.dir}/signed.json"
+    write(path, read(path).replace("by trivial", "by sorry"))?
+    let _ = signed_command(probe, auth, "invalid proof signature")?
+}
+
+priv fn exercise_doctor(probe: Probe, expected: str, controls: u64, version: str = "4.33.0")
+    needs { Host } fails { Failure, std.sys.IoError } {
+    let dir = probe.dir.clone()
+    let root = std.sys.Fs.resolve("..")?
+    write("$dir/lean-toolchain","leanprover/lean4:v$version\n")?
+    let cmd = std.sys.command(probe.binary)
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 30000000000
+    cmd.args = ["doctor","--verify","--json","--offline","--timeout","4"]
+    cmd.env = .Some(["HOME=$dir","PATH=$dir","TMPDIR=$dir","PROVER_ROOT=$root","PROVER_LEAN_DIR=$dir",
+                     "PROVER_LEAN_CACHE=0","PROVER_NO_MODEL=1","PROVER_OFFLINE=1"])
+    let out = std.sys.Process.run_status(cmd)?
+    let answer = std.json.Value.parse(out.stdout) ?? .Null
+    let success = expected == "passed"
+    let code = if success { out.status is .Code { code:0 } } else { out.status is .Code { code:1 } }
+    require(code && out.stderr.is_empty() && !out.timed_out &&
+            (answer.get("ok") ?? .Null).as_bool() == .Some(success) &&
+            (answer.get("status") ?? .Null).as_str() == .Some(expected.clone()) &&
+            (answer.get("cases") ?? .Null).len() == controls && (answer.get("model_calls") ?? .Null).as_u64() == .Some(0u64),
+            "doctor expected $expected with $controls cases. Got ${out.stderr} ${out.stdout}")?
+    for f in std.sys.Fs.list(dir)? {
+        require(!f.name.starts_with("run-"),"doctor did not clean up its private workspace")?
+    }
+}
+
+priv fn exercise(binary: str) needs { Host } fails { Failure, std.sys.IoError } {
+    let tool = std.sys.Process.self_path()?
+    let (pid, seed) = std.sys.Fs.temp_seed("verification")
+    let dir = "/tmp/blood verification-$pid-$seed"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    write("$dir/fixture-marker", "protocol test only")?
+    write("$dir/lean-toolchain", "leanprover/lean4:v4.33.0\n")?
+    write("$dir/lakefile.toml", "name = \"test\"\n")?
+    write("$dir/Reference.lean", "theorem goal : True := by sorry\n")?
+    for name in ["lake", "lean"] { std.sys.Fs.symlink(tool, "$dir/$name")? }
+    let probe = Probe { binary: binary.clone(), dir: dir.clone() }
+    let pin = std.enc.hex_32(std.crypto.sha256(read("$dir/Reference.lean")))
+    let _ = probe.check("missing", "off", "unverified", false, "save", pin)?
+    require(read("$dir/record.json").is_empty(), "unverified proof was saved")?
+    exercise_doctor(probe,"blocked",0,"4.32.0")?
+    exercise_doctor(probe,"blocked",1)?
+    std.sys.Fs.symlink(tool, "$dir/leanchecker")?
+    exercise_doctor(probe,"passed",6)?
+    write("$dir/accept-gap","simulate a checker that accepted sorry")?
+    exercise_doctor(probe,"failed",3)?
+    std.sys.Fs.remove("$dir/accept-gap")?
+    let _ = probe.check("silent", "off", "unverified", false, "save", pin)?
+    require(read("$dir/record.json").is_empty(), "silent process saved a proof record")?
+    let a = probe.check("same", "off", "verified", false, "save", pin)?
+    check_signing(probe)?
+    let record = read("$dir/record.json")
+    let parsed = std.json.Value.parse(record) ?? .Null
+    require((parsed.get("format") ?? .Null).as_str() == .Some("lean-prover-proof/v1") &&
+            (parsed.get("source") ?? .Null).as_str() == .Some(read("$dir/Candidate.lean")) &&
+            (parsed.get("reference") ?? .Null).as_str() == .Some(read("$dir/Reference.lean")), "wrong proof record")?
+    let b = probe.check("same", "off", "verified", false, "expect")?
+    require(a == b, "receipt changed on identical replay")?
+    let _ = probe.check("same", "off", "error", false, "save", "", "Choose a new file")?
+    let _ = probe.check("changed", "off", "error", false, "expect", "", "certificate inputs differ")?
+    let _ = probe.check("same", "off", "error", false, "expect", a, "specification digest does not match")?
+    require(read("$dir/record.json") == record, "changed an earlier proof record")?
+    write("$dir/record.json", record.replace(a, "tampered"))?
+    let _ = probe.check("same", "off", "error", false, "expect", pin, "certificate evidence differs")?
+    write("$dir/record.json", record)?
+    let _ = probe.check("disabled", "off", "unverified", true)?
+    let _ = probe.check("rejected", "off", "rejected")?
+    let _ = probe.check("slow", "off", "unverified")?
+    let _ = probe.check("unavailable", "off", "unverified")?
+    let _ = probe.check("mutate", "off", "error", false, "", "", "changed during verification")?
+    let _ = probe.check("missing-export", "required", "unverified")?
+    std.sys.Fs.symlink(tool, "$dir/leanexport")?
+    let _ = probe.check("cmp-empty", "required", "unverified")?
+    let _ = probe.check("cmp-failure", "required", "rejected")?
+    let _ = probe.check("same", "required", "error", false, "expect", pin, "certificate evidence differs")?
+    let c = probe.check("same", "required", "verified")?
+    require(a != c, "checker profile missing from certificate")?
+    let _ = probe.check("missing-independent", "lean4lean", "unverified")?
+    std.sys.Fs.symlink(tool, "$dir/lean4lean")?
+    let _ = probe.check("skip-independent", "lean4lean", "unverified")?
+    let _ = probe.check("independent", "lean4lean", "verified")?
+    std.sys.Stdio.write_out("Blood verifier protocol tests passed (controlled tools, no Lean semantics).\n")?
+}
+
+// This separate mode only uses installed tools. It never creates replacement executables.
+priv fn installed_check(probe: Probe, candidate: str, expected: str, extra: Vec<str>)
+    needs { Host } fails { Failure, std.sys.IoError } {
+    let root = std.sys.Fs.resolve("..")?
+    let dir = probe.dir.clone()
+    write("$dir/Candidate.lean", candidate)?
+    let cmd = std.sys.command(probe.binary)
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 300000000000
+    cmd.args = ["check", "Candidate.lean", "--against", "Reference.lean", "--json", "--timeout", "120"]
+    cmd.args.append_cloned(extra)
+    let vars: Vec<str> = ["PROVER_ROOT=$root", "PROVER_LEAN_DIR=$dir", "PROVER_CONFIG_DIR=$dir/config",
+                         "PROVER_NO_MODEL=1", "PROVER_OFFLINE=1", "PROVER_LEAN_CACHE=0"]
+    for key in ["PATH", "HOME", "LANG", "ELAN_HOME", "XDG_CACHE_HOME", "PROVER_COMPARATOR", "PROVER_SANDBOX"] {
+        if std.sys.Env.var(key) is .Some(value) { vars.push("$key=$value") }
+    }
+    cmd.env = .Some(move vars)
+    let out = std.sys.Process.run_status(cmd)?
+    let report = std.json.Value.parse(out.stdout) ?? .Null
+    let success = expected == "verified"
+    let status = if success { out.status is .Code { code: 0 } } else { out.status is .Code { code: 1 } }
+    require(status && !out.timed_out && (report.get("verdict") ?? .Null).as_str() == .Some(expected.clone()) &&
+            (report.get("verified") ?? .Null).as_bool() == .Some(success) &&
+            (!success || (report.get("replayed") ?? .Null).as_bool() == .Some(true)),
+            "Expected $expected from installed Lean. ${out.stderr} ${out.stdout}")?
+}
+
+priv fn exercise_installed(binary: str) needs { Host } fails { Failure, std.sys.IoError } {
+    let base = std.sys.Env.var_non_empty("PROVER_LEAN_DIR") ?? "../lean"
+    let pin = read("$base/lean-toolchain").trim()
+    require(!pin.is_empty(), "Missing Lean version in $base/lean-toolchain")?
+    require(std.sys.which("lake", .AllowScripts).is_some() && std.sys.which("lean", .AllowScripts).is_some(),
+            "Install $pin with Lake and leanchecker to run the installed-toolchain tests.")?
+    let (pid, seed) = std.sys.Fs.temp_seed("installed-check")
+    let dir = "/tmp/blood-lean-$pid-$seed"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    write("$dir/lean-toolchain", "$pin\n")?
+    write("$dir/lakefile.toml", "name = \"VerificationProbe\"\n")?
+    let statement = "theorem goal (p : Prop) (hp : p) : p := by"
+    let source = "$statement exact hp\n"
+    write("$dir/Reference.lean", "$statement sorry\n")?
+    let probe = Probe { binary: binary.clone(), dir: dir.clone() }
+    installed_check(probe, source, "verified", ["--save-certificate", "proof.json"])?
+    installed_check(probe, source, "verified", ["--expect-certificate", "proof.json"])?
+    installed_check(probe, source, "unverified", ["--no-replay"])?
+    installed_check(probe, "theorem goal : True := by trivial\n", "rejected", [])?
+    installed_check(probe, "$statement sorry\n", "rejected", [])?
+    installed_check(probe, "axiom extra (p : Prop) : p\n$statement exact extra p\n", "rejected", [])?
+    installed_check(probe, "$statement exact True.intro\n", "rejected", [])?
+    std.sys.Stdio.write_out("Installed Lean tests passed with $pin.\n")?
+}
+
+pub fn main() -> u8 needs { Host } {
+    let args = std.os.args()
+    try {
+        if args.len() == 2 && args[0] == "--installed" {
+            exercise_installed(std.sys.Fs.resolve(args[1])?)?
+            0
+        } else if args.len() == 2 && args[0] == "--probe" {
+            exercise(std.sys.Fs.resolve(args[1])?)?
+            0
+        } else { fixture(args)? }
+    } catch {
+        Failure { message } => { std.sys.Stdio.eprintln(message); 3 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("fixture I/O failed ($kind)"); 3 },
+    }
+}

@@ -1,5 +1,6 @@
 """Exercise the built Blood CLI across actual process boundaries, without a network or Lean."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -15,6 +16,7 @@ from install_scenarios import InstallChecks
 from mcp_scenarios import McpChecks
 from proof_scenarios import ProofChecks
 from retrieval_scenarios import RetrievalChecks
+from setup_scenarios import SetupChecks
 from terminal_pty import ScreenChecks
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +30,7 @@ class CliTest(
     McpChecks,
     ProofChecks,
     RetrievalChecks,
+    SetupChecks,
     ScreenChecks,
     unittest.TestCase,
 ):
@@ -110,6 +113,25 @@ class CliTest(
         bad = self.cli("rename", first, "leftSide", "newSide", "--json", code=1)
         self.assertIn("reference resolution", json.loads(bad.stdout)["error"])
         self.assertIn("theorem leftSide", first.read_text())
+
+    def test_dependent_review_after_save(self):
+        self.built_demo(rename=True)
+        path = self.cwd / "Demo/First.lean"
+        data = path.read_bytes()
+        args = {"path": "Demo/First.lean", "source": data.decode(),
+                "base_sha256": hashlib.sha256(data).hexdigest(), "dependents": True}
+        review = self.call("review_patch", args)["result"]
+        self.assertTrue(review["ok"] and not review["written"], review)
+        self.assertEqual(review["scope"],"built_dependents")
+        self.assertEqual([r["module"] for r in review["files"]],
+                         ["Demo.First", "Demo.Second", "Demo"])
+        checks = [item["check"] for item in review["files"]]
+        self.assertTrue(all(c["ok"] and c["replayed"] and c["audit_ok"] for c in checks))
+        self.assertEqual([c["scope"] for c in checks], ["theorem", "theorem", "declarations"])
+        self.assertEqual([c["verified"] for c in checks], [True, True, False])
+        self.assertEqual([c["theorem_targets"] for c in checks], [["leftSide"], ["rightSide"], []])
+        self.assertEqual(data, path.read_bytes())
+        self.call("review_patch", dict(args,base_sha256="a"*64),2)
 
     def test_batch(self):
         checkpoint = self.built_demo()
@@ -352,6 +374,8 @@ class CliTest(
             "OPENAI_BASE_URL": "http://127.0.0.1:20001/v1",
         }
         (self.cwd / "lean").mkdir()
+        for project in (self.cwd, self.cwd / "lean"):
+            (project / "lean-toolchain").write_text("leanprover/lean4:v4.33.0\n")
         (self.cwd / "lakefile.toml").write_text('name = "test"\n')
         self.file = self.cwd / "Test α.lean"
         self.file.write_text("theorem t : True := by trivial\n")
@@ -446,6 +470,53 @@ class CliTest(
         ]
         self.assertEqual(refuted["verdict"], "false")
         self.assertIn("prover_negation : ¬ (False)", refuted["proof"])
+        self.assertEqual(refuted["scope"], "theorem")
+        self.assertTrue(refuted["evidence"]["check"]["verified"])
+        self.assertTrue(refuted["evidence"]["check"]["replayed"])
+        mismatch = (args[0], "theorem tUNRESOLVED : True", *args[2:])
+        unconfirmed = json.loads(
+            self.cli(*mismatch, "--max-steps", "1", "--no-model", code=1).stdout
+        )[0]
+        self.assertEqual(unconfirmed["verdict"], "unknown")
+        self.assertFalse(unconfirmed["refuted"])
+
+    def test_refutation_requires_original_type_and_replay(self):
+        args = ("ask", "--offline", "--no-record", "--no-model")
+        statement = "theorem tREFUTED : False"
+        item = json.loads(self.cli(*args, statement, code=1).stdout)
+        self.assertEqual(item["outcome"], "refuted")
+        evidence = item["false"]
+        self.assertEqual(item["statement_sha256"], evidence["statement_sha256"])
+        self.assertEqual(
+            hashlib.sha256(evidence["original"].encode()).hexdigest(),
+            evidence["original_sha256"],
+        )
+        self.assertEqual(
+            hashlib.sha256(evidence["negation_spec"].encode()).hexdigest(),
+            evidence["check"]["certificate"]["spec_sha256"],
+        )
+        self.assertEqual(
+            evidence["check"]["certificate"]["targets"], ["prover_negation"]
+        )
+        self.assertTrue(evidence["check"]["replayed"])
+        wrong = json.loads(self.cli(*args, "theorem tREFUTED : True", code=1).stdout)
+        self.assertEqual(wrong["outcome"], "unresolved")
+        self.assertNotIn("false", wrong)
+        (self.cwd / "bin/leanchecker").unlink()
+        absent = json.loads(self.cli(*args, statement, code=1).stdout)
+        self.assertEqual(absent["outcome"], "unresolved")
+        self.assertNotIn("false", absent)
+
+    def test_disprove_keeps_file_counterexample_local(self):
+        self.file.write_text("theorem tREFUTED : False := by sorry\n")
+        item = json.loads(
+            self.cli("disprove", self.file.name, "--json", code=1).stdout
+        )[0]
+        self.assertEqual(item["verdict"], "unknown")
+        self.assertEqual(item["scope"], "goal")
+        self.assertIsNone(item["proof"])
+        self.assertFalse(item["refuted"])
+        self.assertIn("¬ False", item["candidate"])
 
     def test_refactor(self):
         def preview(action, **opts):
@@ -515,6 +586,21 @@ class CliTest(
         res = self.call("loogle_search", {"query": "Nat.mul_one"})["result"]
         self.assertEqual(res["status"], "offline")
         self.assertEqual(res["hits"][0]["name"], "Nat.mul_one")
+        for server in ("rpc", "mcp"):
+            packet = {
+                "id": 1,
+                "method" if server == "mcp" else "type": "tools/call",
+                "params": {"name": "loogle_search", "arguments": {"query": "Nat.mul_one"}},
+            }
+            response = self.cli(
+                server,
+                data=json.dumps(packet) + "\n",
+                env={**self.env, "LOOGLE_API_URL": "https://lookup.invalid/json"},
+            )
+            result = json.loads(response.stdout)["result"]
+            hit = result.get("structuredContent", result)
+            self.assertEqual(hit["status"], "offline")
+            self.assertEqual(hit["hits"][0]["name"], "Nat.mul_one")
         res = self.cli(
             "call",
             "loogle_search",
@@ -560,6 +646,31 @@ class CliTest(
         self.assertEqual(result["budget"]["max_model_calls"], 0)
         self.assertEqual(result["budget"]["exhausted"], "model_call_budget")
         self.assertEqual(result["termination"], "model_call_budget")
+
+    def test_rpc_document_session(self):
+        trace = self.cwd / "trace-lsp"
+        trace.touch()
+        base = hashlib.sha256(self.file.read_bytes()).hexdigest()
+        args = {
+            "path": self.file.name, "action": "goals", "line": 1, "column": 1,
+            "base_sha256": base, "source": "𝔸bλ\ntest"
+        }
+        requests = [args, dict(args, column=2), dict(args, source="𝔸ab\nsecond"),
+                    dict(args, base_sha256="0"*64), args]
+        frames = [json.dumps({"type": "tools/call", "id": i, "params": {
+            "name": "inspect_position", "session": "document", "arguments": query
+        }}) for i, query in enumerate(requests)]
+        out = self.cli("rpc", "--offline", "--no-model", data="\n".join(frames) + "\n")
+        replies = [json.loads(line) for line in out.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], list(range(5)))
+        self.assertEqual([r["success"] for r in replies], [True, True, True, False, True], replies)
+        self.assertIn("base_sha256", replies[3]["error"])
+        self.assertEqual([r["result"]["document_version"] for r in replies if r["success"]],
+                         [1, 1, 2, 1])
+        messages = [json.loads(line) for line in trace.read_text().splitlines()]
+        for method, count in (("initialize", 2), ("textDocument/didOpen", 2),
+                              ("textDocument/didChange", 1), ("shutdown", 2), ("exit", 2)):
+            self.assertEqual(sum(m["method"] == method for m in messages), count)
 
     def test_lsp(self):
         original = self.file.read_text()
@@ -623,6 +734,59 @@ class CliTest(
         )
         self.assertEqual(live["tools"], "ok")
         self.assertEqual(live["streaming"], "ok")
+        repair = live["repair"]
+        header = "import Init\ntheorem probe_repair : (2 : Nat) + 1 = 3 := by\n  "
+        self.assertEqual(repair["target"], "probe_repair")
+        self.assertEqual(repair["tactic"], "rfl")
+        for key, term in (("source_sha256", "rfl"), ("spec_sha256", "sorry")):
+            data = (header + term + "\n").encode()
+            self.assertEqual(repair[key], hashlib.sha256(data).hexdigest())
+        for key in ("target_matched", "replayed", "audited"):
+            self.assertIs(repair[key], True)
+        self.assertEqual(repair["model_calls"], 1)
+        self.assertEqual(repair["tokens"], 10)
+        self.assertIn(repair["pricing_status"], ("estimated", "unknown_price"))
+        if repair["pricing_status"] == "unknown_price":
+            self.assertIsNone(repair["cost_usd"])
+
+    def test_doctor_only_credits_an_exact_replayed_repair(self):
+        (self.cwd / "lean/lakefile.toml").write_text('name = "diagnostics"\n')
+        opts = ("doctor", "--route", "openai", "model-a", "--json", "--offline", "--live", "--repair")
+        for name in ("repair-seed-error", "reject-repair", "repair-other-name", "missing-checker"):
+            with self.subTest(name=name):
+                flag = self.cwd / "bin" / name
+                checker = self.cwd / "bin/leanchecker"
+                if name == "missing-checker":
+                    checker.rename(flag)
+                else:
+                    flag.touch()
+                try:
+                    result = json.loads(self.cli(*opts, code=1).stdout)
+                    self.assertFalse(result["ok"])
+                    reply = result["routes"][0]["live"]["repair"]
+                    self.assertFalse(reply["verified"])
+                    if name == "repair-seed-error":
+                        self.assertFalse((self.cwd / "bin/unexpected-repair").exists())
+                        self.assertEqual(reply["status"], "seed check failed")
+                        self.assertFalse(reply["seed_rejected"])
+                        self.assertEqual(reply["model_calls"], 0)
+                    else:
+                        self.assertTrue(reply["seed_rejected"])
+                        self.assertEqual(reply["model_calls"], 1)
+                        self.assertEqual(reply["tokens"], 10)
+                        self.assertEqual(reply["target_matched"], name != "repair-other-name")
+                        self.assertEqual(reply["status"],
+                                         "checker unavailable" if name == "missing-checker" else "repair failed")
+                finally:
+                    if name == "missing-checker":
+                        flag.rename(checker)
+                    else:
+                        flag.unlink()
+        (self.cwd / "lean/lean-toolchain").write_text("leanprover/lean4:v4.32.0\n")
+        result = json.loads(self.cli(*opts, code=1).stdout)["routes"][0]
+        self.assertEqual(result["live"]["completion"], "skipped")
+        self.assertEqual(result["live"]["repair"]["status"], "blocked")
+        self.assertIn("4.33.0", result["fixes"][0])
 
     def test_serve_checks(self):
         self.cli("init", "--demo")
@@ -686,6 +850,33 @@ class CliTest(
         self.assertNotIn("enum", schema["inputSchema"]["properties"]["use_model"])
         self.assertIn("model", schema["effects"])
         self.assertEqual(response["structuredContent"]["model_calls"], 0)
+        del params["use_model"]
+        query = (
+            json.dumps({"id": 0, "method": "tools/list"})
+            + "\n"
+            + json.dumps(req)
+            + "\n"
+        )
+        listing, response = [
+            json.loads(line)["result"]
+            for line in self.cli(
+                "mcp", "--use-model", "--offline", env=inherited, data=query
+            ).stdout.splitlines()
+        ]
+        schema = next(t for t in listing["tools"] if t["name"] == "prove_theorem")
+        self.assertFalse(schema["inputSchema"]["properties"]["use_model"]["default"])
+        self.assertEqual(response["structuredContent"]["model_calls"], 0)
+        params["use_model"] = True
+        explicit = self.cli(
+            "mcp",
+            "--use-model",
+            "--offline",
+            env=inherited,
+            data=json.dumps(req) + "\n",
+        )
+        self.assertEqual(
+            json.loads(explicit.stdout)["result"]["structuredContent"]["model_calls"], 1
+        )
         self.cli("connect", "--model", "fixture", code=2)
         cmd = self.cli(
             "connect", "--model", "fixture", "--use-model", "--offline", "--test"
@@ -1156,15 +1347,30 @@ class CliTest(
         )
         self.assertIn("empty", self.cli(*args).stdout)
         self.cli(*args, "--run", "--results", "web.json")
-        self.assertEqual(json.loads((self.cwd / "web.json").read_text())["score"], 1)
+        exported = json.loads((self.cwd / "web.json").read_text())
+        self.assertEqual(exported["score"], 1)
         self.cli(*args, "--run", "--parallel", "2")
         first = json.loads(board.read_text())
-        self.assertEqual(len(first), 1)
-        self.assertEqual(first[0]["result_version"], 2)
-        self.assertEqual(first[0]["tiers"]["trivial"]["proved"], 1)
+        self.assertEqual(len(first), 2)
+        indexed = {r["settings"]["parallel"]: r for r in first}
+        self.assertEqual(indexed[1]["settings"], exported["settings"])
+        self.assertEqual(indexed[2]["result_version"], 1)
+        self.assertIn("settings", self.cli(*args, "--show").stdout)
+        self.cli(*args, "--run", "--parallel", "2")
+        first = json.loads(board.read_text())
+        self.assertEqual(len(first), 2)
+        for row in first:
+            self.assertEqual(row["result_version"], row["settings"]["parallel"])
+            self.assertEqual(row["tiers"]["trivial"]["proved"], 1)
+            self.assertTrue(row["complete"])
+            self.assertEqual(row["model_mode"], "disabled")
+            self.assertEqual((row["model_calls"], row["total_tokens"]), (0, 0))
+            self.assertEqual((row["refuted"], row["unresolved"]), (0, 1))
+            self.assertEqual(row["settings"]["profile"], "kernel")
+            self.assertEqual(row["settings"]["engine_binary_sha256"], hashlib.sha256(BINARY.read_bytes()).hexdigest())
         self.cli(*args, "--run", "--max-steps", "5")
         self.assertIn("max_steps", self.cli(*args, "--show").stdout)
-        self.assertEqual(len(json.loads(board.read_text())), 2)
+        self.assertEqual(len(json.loads(board.read_text())), 3)
         before = board.read_text()
         rows[1]["statement"] = "theorem CRASH : True"
         bench.write_text(json.dumps(rows))
@@ -1174,6 +1380,86 @@ class CliTest(
         board.write_text("corrupt")
         self.cli(*args, "--run", code=2)
         self.assertEqual(board.read_text(), "corrupt")
+
+    def test_leaderboard_declines_mismatched_historical_counts(self):
+        bench = self.cwd / "problems.json"
+        bench.write_text(json.dumps([{"id": "t", "difficulty": "easy", "statement": "theorem t : True"}]))
+        board = self.cwd / "leaderboard.json"
+        args = ("leaderboard", "--problems", bench, "--no-model", "--no-record", "--name", "demo")
+        self.cli(*args, "--run")
+        valid = json.loads(board.read_text())[0]
+        invalid = [valid | changes for changes in (
+            {"unresolved": 1}, {"refuted": 1}, {"total_tokens": 1}, {"model_calls": 1}, {"total_cost_usd": 0.1},
+            {"tiers": {}}, {"tiers": {"hard": {"total": 1, "proved": 1}}},
+            {"tiers": {"easy": {"total": 1, "proved": True}}}, {"tiers": {"easy": {"total": 4, "proved": 1}}},
+        )]
+        board.write_text(json.dumps(invalid))
+        shown = self.cli(*args, "--show").stdout
+        self.assertNotIn("1/1", shown)
+        self.assertEqual(shown.count("demo"), len(invalid))
+        self.cli(*args, "--run")
+        records = json.loads(board.read_text())
+        self.assertEqual(len(records), len(invalid) + 1)
+        self.assertTrue(all(row in records for row in invalid))
+        self.assertIn(valid["tiers"], [r["tiers"] for r in records])
+
+    def test_failed_checks_cannot_print_a_validated_benchmark_score(self):
+        bench = self.cwd / "unavailable.json"
+        bench.write_text(json.dumps([{"id": "a", "difficulty": "easy", "statement": "theorem CRASH : True"}]))
+        args = ("bench", "--no-model", "--no-record", "--problems", bench)
+        output = self.cli(*args, "--validate", code=2).stdout
+        self.assertIn("No score", output)
+        self.assertNotIn("Score:", output)
+        self.assertNotIn("Validated score:", output)
+        report = json.loads(self.cli(*args, "--json", code=2).stdout)
+        self.assertFalse(report["complete"])
+        self.assertEqual((report["unjudged"], report["replayed"]), (1, 0))
+
+    def test_missing_tools_are_unavailable_not_a_score(self):
+        problems = self.cwd / "development.json"
+        problems.write_text(json.dumps([{"id": "t", "difficulty": "easy", "statement": "theorem t : True"}]))
+        compact = self.cwd / "result.json"
+        args = ("bench", "--no-model", "--offline", "--no-record", "--problems", problems,
+                "--results", compact, "--validate", "--json")
+        # Deliberately omit even the test toolchain.
+        response = self.cli(*args, env={**self.env, "PATH": str(self.cwd)}, code=2)
+        for doc in (json.loads(response.stdout), json.loads(compact.read_text())):
+            self.assertFalse(doc["complete"])
+            self.assertEqual((doc["unjudged"], doc["model_calls"]), (1, 0))
+            self.assertEqual(doc["results"][0]["outcome"], "unavailable")
+
+    def test_resumed_benchmark_rechecks_identity_verdict_and_usage(self):
+        problems = self.cwd / "development.json"
+        values = [{"id": t, "statement": f"theorem {t} : True", "difficulty": "easy"} for t in ("a", "b")]
+        problems.write_text(json.dumps(values))
+        report, compact = self.cwd / "internal.json", self.cwd / "public.json"
+        args = ("bench", "--no-model", "--no-record", "--problems", problems,
+                "--report", report, "--results", compact, "--json")
+        self.cli(*args, "--limit", "1")
+        seed, saved = report.read_bytes(), compact.read_bytes()
+        for changes in (
+            {"statement_hash": "changed"}, {"difficulty": "hard"}, {"verified": 1},
+            {"attempts": 0}, {"attempts": 4}, {"seconds": -1}, {"model_calls": 1},
+            {"tokens": -1}, {"tokens": 17}, {"total_tokens": 42}, {"completion_tokens": 2},
+            {"provider": {"name": "other"}}, {"model": "guessed"}, {"pricing_status": "partial"},
+            {"cost_usd": 1}, {"attempt_usage": [{"model_calls": 2}]}, {"verification": "skipped"},
+            {"error": "replay failed"}, {"outcome": "verified", "proved": False, "verified": False},
+            {"outcome": "unresolved", "proved": False, "verified": False},
+            {"outcome": "cancelled", "proved": False, "verified": False, "proof": None, "verification": None},
+            {"outcome": "stale", "proved": False, "verified": False, "proof": None, "verification": None},
+        ):
+            with self.subTest(changes=changes):
+                edited = json.loads(seed)
+                edited["results"][0].update(changes)
+                report.write_text(json.dumps(edited))
+                changed = report.read_bytes()
+                self.cli(*args, "--start", "2", code=2)
+                self.assertEqual(report.read_bytes(), changed)
+                self.assertEqual(compact.read_bytes(), saved)
+        report.write_bytes(seed)
+        replayed = json.loads(self.cli(*args, "--start", "2").stdout)
+        self.assertTrue(replayed["complete"])
+        self.assertEqual(replayed["score"], 2)
 
     def test_local_backend(self):
         self.cli("local", "configure", "--url", "http://example.com/", code=2)
@@ -1925,6 +2211,229 @@ class CliTest(
             )
             self.assertEqual(report["findings"][0]["kind"], kind)
 
+    def test_unconfirmed_replay_does_not_accept_or_reject_the_theorem(self):
+        spec = self.cwd / "Spec.lean"
+        spec.write_text("theorem t : True := by sorry\n")
+        trace = "replaying ProverTarget\n"
+        marker = "leanchecker found a problem in ProverTarget\n"
+        checker = self.cwd / "bin/leanchecker"
+        checker.unlink()
+        for code, stdout, stderr in (
+            (0, "", ""),
+            (0, "replaying ProverTarget.More\n", ""),
+            (0, trace + "replaying Other\n", ""),
+            (0, trace, marker),
+            (0, "", trace),
+            (1, "", "Could not find any oleans for: ProverTarget\n"),
+            (1, trace, "leanchecker found a problem in Other\n"),
+            (2, trace, marker),
+        ):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
+                checker.write_text(
+                    "#!/usr/bin/python3 -I\nimport sys\n"
+                    f"sys.stdout.write({stdout!r})\nsys.stderr.write({stderr!r})\nsys.exit({code})\n"
+                )
+                checker.chmod(0o700)
+                report = json.loads(
+                    self.cli("check", self.file, "--against", spec, "--json", code=1).stdout
+                )
+                self.assertTrue(report["target_matched"] and report["audit_ok"])
+                self.assertIsNone(report["replayed"])
+                self.assertFalse(report["verified"] or report["ok"])
+                self.assertEqual(report["verdict"], "unverified")
+                self.assertEqual(report["certificate"]["checkers"][0]["status"], "unavailable")
+
+    def test_declaration_only_review_does_not_certify_an_added_theorem(self):
+        spec = self.cwd / "Spec.lean"
+        definition = "def reviewed_count : Nat := 2\n"
+        spec.write_text(definition)
+        self.file.write_text(definition + "theorem added : True := by trivial\n")
+        args = ["check", self.file, "--against", spec]
+        result = json.loads(self.cli(*args, "--json").stdout)
+        self.assertTrue(result["ok"] and result["replayed"] and result["target_matched"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["verdict"], "unverified")
+        self.assertEqual(result["scope"], "declarations")
+        self.assertEqual(result["certificate"]["targets"], ["reviewed_count"])
+        self.assertEqual(result["certificate"]["theorem_targets"], [])
+        self.assertEqual(result["certificate"]["scope"], "declarations")
+        probe = self.cli("connect", "mcp", "--check-file", self.file.name,
+                         "--against", spec.name, "--offline", code=1)
+        self.assertFalse(json.loads(probe.stdout)["verified"])
+        self.assertNotIn("verified:", self.cli(*args).stdout)
+        self.assertIn("declarations", self.cli(*args, "--github").stdout)
+        self.cli(*args, "--proof-report", code=2)
+        self.cli(*args, "--save-certificate", "assertion.json", code=2)
+        self.assertFalse((self.cwd / "assertion.json").exists())
+
+    def test_report_identifies_all_reference_theorems_only(self):
+        spec = self.cwd / "Spec.lean"
+        source = (
+            "def reviewed_count : Nat := 2\n"
+            "theorem zeta : True := by trivial\n"
+            "theorem alpha : True := by trivial\n"
+        )
+        spec.write_text(source.replace("trivial", "sorry"))
+        self.file.write_text(source + "theorem incidental : True := by trivial\n")
+        args = ["check", self.file, "--against", spec]
+        result = json.loads(self.cli(*args, "--json").stdout)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["scope"], "theorem")
+        self.assertEqual(result["theorem_targets"], ["alpha", "zeta"])
+        cert = result["certificate"]
+        self.assertEqual(cert["scope"], result["scope"])
+        self.assertEqual(cert["targets"], ["alpha", "reviewed_count", "zeta"])
+        self.assertEqual(cert["theorem_targets"], result["theorem_targets"])
+        portable = json.loads(self.cli(*args, "--proof-report").stdout)
+        self.assertEqual(portable["theorem_targets"], ["alpha", "zeta"])
+        probe = self.cli("connect", "mcp", "--check-file", self.file.name,
+                         "--against", spec.name, "--offline")
+        reply = json.loads(probe.stdout)
+        self.assertEqual(reply["scope"], "against")
+        self.assertTrue(reply["verified"])
+        self.assertEqual(reply["check"]["certificate"]["sha256"], cert["sha256"])
+        self.assertNotIn("incidental", self.cli(*args).stdout)
+        self.assertIn("2 theorems", self.cli(*args, "--github").stdout)
+        self.file.write_text(source.split("theorem alpha")[0])
+        rejected = json.loads(self.cli(*args, "--json", code=1).stdout)
+        self.assertFalse(rejected["verified"])
+        self.assertEqual(rejected["theorem_targets"], ["alpha", "zeta"])
+
+    def test_named_answer_requires_the_whole_definition_to_be_open(self):
+        spec = self.cwd / "Spec.lean"
+        source = "def reviewed_count : Nat := 0\ntheorem alpha : reviewed_count = 0 := by rfl\n"
+        self.file.write_text(source)
+        args = ["check", self.file, "--against", spec, "--json"]
+        declared = set()
+        for body in ("sorry", "Nat.succ (by sorry)", "(sorry : Nat → Nat) 0"):
+            with self.subTest(body=body):
+                original = source.replace("Nat := 0", "Nat := " + body).replace("rfl", "sorry")
+                spec.write_text(original)
+                allowed = body == "sorry"
+                result = json.loads(self.cli(*args, code=0 if allowed else 1).stdout)
+                cert = result["certificate"]
+                self.assertEqual(cert["source_sha256"], hashlib.sha256(source.encode()).hexdigest())
+                self.assertEqual(cert["spec_sha256"], hashlib.sha256(original.encode()).hexdigest())
+                self.assertEqual(cert["theorem_targets"], ["alpha"])
+                self.assertEqual(cert["targets"], ["alpha", "reviewed_count"])
+                self.assertEqual(result["verified"], allowed)
+                self.assertEqual(result["target_matched"], allowed)
+                self.assertEqual(result["replayed"] is True, allowed)
+                declared.add(cert["declarations_sha256"])
+                if not allowed:
+                    self.assertEqual(result["verdict"], "rejected")
+                    self.assertEqual([(f["kind"], f["name"]) for f in result["findings"]],
+                                     [("statement", "reviewed_count")])
+        self.assertEqual(len(declared), 3)
+
+    def built_import(self):
+        spec = self.cwd / "Spec.lean"
+        self.file.write_text("import Shared\n" + self.file.read_text())
+        spec.write_text(self.file.read_text().replace("trivial", "sorry"))
+        source = self.cwd / "Shared.lean"
+        source.write_text("def data : Nat := 2\n")
+        lib = self.cwd / ".lake/build/lib/lean"
+        lib.mkdir(parents=True)
+        files = [lib / f"Shared.{suffix}" for suffix in ("olean", "olean.server", "olean.private", "ir")]
+        for item in files:
+            item.write_text("controlled " + item.name)
+        setup = self.cwd / ".lake/build/ir" / self.file.with_suffix(".setup.json").name
+        setup.parent.mkdir(parents=True)
+        setup.write_text(json.dumps({"name": "Sample", "options": {}, "importArts": {"Shared": [[str(files[0])]]}}))
+        return ["check", self.file, "--against", spec, "--json"], [source, *files]
+
+    def test_import_identity_binds_local_modules_and_build_sidecars(self):
+        args, files = self.built_import()
+        def receipt():
+            result = json.loads(self.cli(*args).stdout)
+            self.assertTrue(result["verified"])
+            cert = result["certificate"]
+            self.assertRegex(cert["environment"]["local_imports_sha256"], "^[0-9a-f]{64}$")
+            return cert["sha256"], cert["environment"]["local_imports_sha256"]
+
+        original = receipt()
+        (self.cwd / "Unrelated.lean").write_text("def unrelated := 3\n")
+        self.assertEqual(original, receipt())
+        for path in files:
+            with self.subTest(name=path.name):
+                old = path.read_bytes()
+                path.write_bytes(old + b"\n")
+                changed = receipt()
+                self.assertNotEqual(original[0], changed[0])
+                self.assertNotEqual(original[1], changed[1])
+                path.write_bytes(old)
+        self.assertEqual(original, receipt())
+
+    def test_replacement_during_replay_discards_same_byte_results(self):
+        args, _ = self.built_import()
+        for selected in ("source", "reference", "config", "pin", "import", "artifact", "sidecar", "ir"):
+            with self.subTest(name=selected):
+                (self.cwd / "bin/replace-on-replay").write_text(selected)
+                rejected = self.cli(*args, code=2)
+                self.assertIn("changed", rejected.stderr)
+                self.assertNotIn('"verified":true', rejected.stdout)
+
+    def test_connection_discards_replaced_inputs(self):
+        spec = self.cwd / "Spec.lean"
+        spec.write_text("theorem t : True := by sorry\n")
+        for selected in ("source", "reference"):
+            with self.subTest(name=selected):
+                (self.cwd / "bin/replace-on-replay").write_text(selected)
+                args = ["connect", "mcp", "--check-file", self.file.name, "--offline"]
+                if selected == "reference":
+                    args.extend(["--against", spec.name])
+                response = self.cli(*args, code=2)
+                self.assertNotIn('"verified":true', response.stdout)
+                self.assertIn("changed", response.stderr + response.stdout)
+
+    def test_operator_digest_needs_an_independent_reference(self):
+        env = dict(self.env, PROVER_SPEC_SHA256=hashlib.sha256(self.file.read_bytes()).hexdigest())
+        result = self.cli("check", self.file, "--json", env=env, code=2)
+        self.assertIn("--against", result.stderr)
+        self.assertFalse(result.stdout)
+        diagnostic = json.loads(self.cli("check", self.file, "--json").stdout)
+        self.assertEqual(diagnostic["scope"], "file")
+        self.assertFalse(diagnostic["verified"])
+
+    def test_portable_report(self):
+        spec = self.cwd / "Spec.lean"
+        spec.write_text("theorem t : True := by sorry\n")
+        args = ["check", self.file, "--against", spec, "--proof-report"]
+        data = json.loads(self.cli(*args).stdout)
+        self.assertEqual(data["schema"], "lean-prover-report/v1")
+        self.assertEqual(data["state"], "verified")
+        self.assertEqual(data["outcome"], "verified")
+        self.assertEqual(data["scope"], "theorem")
+        self.assertTrue(
+            data["audit_ok"] and data["target_matched"] and data["replayed"]
+        )
+        self.assertEqual(data["revision"], data["source_sha256"])
+        self.assertEqual(data["source_sha256"], data["certificate"]["source_sha256"])
+        self.assertEqual(data["spec_sha256"], data["certificate"]["spec_sha256"])
+        self.assertNotEqual(data["source_sha256"], data["spec_sha256"])
+        self.assertEqual(len(data["environment_sha256"]), 64)
+        pin = self.cwd / "lean-toolchain"
+        pin.unlink()
+        for value in ("", "leanprover/lean4:v4.32.0"):
+            if value:
+                pin.write_text(value)
+            blocked = json.loads(self.cli(*args, code=1).stdout)
+            self.assertEqual(blocked["outcome"], "unavailable")
+            self.assertFalse(blocked["replayed"])
+        pin.write_text("leanprover/lean4:v4.33.0\n")
+        wrong = self.cwd / "bin/wrong-version"
+        wrong.touch()
+        self.assertIn("does not match", self.cli(*args, code=2).stderr)
+        wrong.unlink()
+        self.file.write_text(spec.read_text())
+        self.assertEqual(
+            json.loads(self.cli(*args, code=1).stdout)["state"], "unresolved"
+        )
+        self.file.write_text("theorem t : False := by trivial")
+        self.assertEqual(json.loads(self.cli(*args, code=1).stdout)["state"], "failed")
+        self.cli("check", self.file, "--proof-report", code=2)
+        self.cli(*args, "--no-replay", code=2)
+
     def test_ask(self):
         for suffix, outcome, code in [
             ("", "verified", 0),
@@ -1938,7 +2447,7 @@ class CliTest(
                 "--offline",
                 "--no-model",
                 "--no-record",
-                f"theorem t{suffix} : True",
+                f"theorem t{suffix} : {'False' if suffix == 'REFUTED' else 'True'}",
                 code=code,
             )
             result = json.loads(p.stdout)
@@ -2104,9 +2613,9 @@ class CliTest(
             if name in ("prove_theorem", "benchmark_score", "fill_gaps"):
                 effects.remove("optional_model" if name == "fill_gaps" else "model")
                 tool["_meta"]["effects"] = effects
-                if name != "benchmark_score":
-                    prop = tool["inputSchema"]["properties"]["use_model"]
-                    prop.update(default=False, enum=[False])
+                prop = tool["inputSchema"]["properties"]["use_model"]
+                self.assertIs(prop["default"], False)
+                prop.update(enum=[False])
             self.assertEqual(tool, dynamic)
 
     def test_tool_argument_contract(self):
@@ -2367,11 +2876,45 @@ class CliTest(
         first = json.loads(report.read_text())
         self.assertEqual(first["solved"], 1)
         self.assertEqual(first["solved_ids"][0]["tactic"], "prover_search 5")
+        self.assertEqual(first["settings"]["max_steps"], 0)
+        self.assertTrue(first["settings"]["offline"])
+        self.assertEqual(first["solved_ids"][0]["verification"], "validated")
+        self.assertEqual(
+            first["problems_sha256"], hashlib.sha256(problems.read_bytes()).hexdigest()
+        )
+        self.assertEqual(len(first["settings"]["engine_binary_sha256"]), 64)
         self.assertIn("prover_search.budget 501", first["solved_ids"][0]["proof"])
         self.cli(*args, "--resume", "--results", "summary.json")
         second = json.loads(report.read_text())
         self.assertEqual(second["tiers"]["easy"], {"total": 2, "solved": 2})
-        self.assertTrue(json.loads((self.cwd / "summary.json").read_text())["complete"])
+        summary = json.loads((self.cwd / "summary.json").read_text())
+        self.assertTrue(summary["complete"])
+        self.assertEqual(summary["settings"], first["settings"])
+        self.assertEqual(
+            summary["results"][0]["statement_sha256"],
+            hashlib.sha256(items[0]["statement"].encode()).hexdigest(),
+        )
+        saved = report.read_bytes()
+        self.cli(*args, "--resume", "--results", "./baseline.json", code=2)
+        self.cli(*args, "--resume", "--timeout", "20", code=2)
+        problems.write_bytes(problems.read_bytes() + b" ")
+        self.cli(*args, "--resume", code=2)
+        problems.write_bytes(problems.read_bytes()[:-1])
+        self.assertEqual(report.read_bytes(), saved)
+        for key, value in (
+            ("proof", "theorem wrong : True := by trivial"),
+            ("verified", False),
+            ("statement_sha256", ""),
+            ("model_calls", 1),
+            ("difficulty", "hard"),
+        ):
+            prior = json.loads(saved)
+            prior["solved_ids"][0][key] = value
+            report.write_text(json.dumps(prior))
+            before = report.read_bytes()
+            self.cli(*args, "--resume", code=2)
+            self.assertEqual(report.read_bytes(), before)
+        report.write_bytes(saved)
         self.assertIn(
             "solved 2/2", self.cli("lean-baseline", "--report-only", report).stdout
         )
@@ -2385,6 +2928,142 @@ class CliTest(
             "prover_finish",
             code=2,
         )
+
+    def test_missing_baseline_tools_remain_retryable(self):
+        tasks = self.cwd / "tasks.json"
+        tasks.write_text(json.dumps([{"id": "demo", "difficulty": "easy", "statement": "theorem demo : True"}]))
+        report, compact = self.cwd / "private.json", self.cwd / "public.json"
+        args = ("lean-baseline", "--problems", tasks, "--out", report, "--results", compact)
+        missing = self.cli(*args, env={**self.env, "PATH": str(self.cwd)}, code=2)
+        self.assertIn("No score", missing.stdout)
+        self.assertNotIn("solved 0/1", missing.stdout)
+        for file, rows in ((report, "unsolved_ids"), (compact, "results")):
+            doc = json.loads(file.read_bytes())
+            self.assertFalse(doc["complete"])
+            self.assertEqual((doc["status"], doc["unjudged"], doc["attempted"]), ("incomplete", 1, 1))
+            self.assertEqual((doc["unresolved"], doc["remaining"], doc["model_calls"]), (0, 0, 0))
+            self.assertEqual(doc[rows][0]["outcome"], "unavailable")
+        self.cli(*args, "--resume")
+        self.assertTrue(json.loads(report.read_bytes())["complete"])
+
+    def test_baseline_disproof_is_replayed_without_counting_a_solution(self):
+        tasks = self.cwd / "tasks.json"
+        tasks.write_text(json.dumps([{"statement": "theorem tREFUTED : False"}]))
+        report = self.cwd / "private.json"
+        compact = self.cwd / "public.json"
+        args = (
+            "lean-baseline",
+            "--problems",
+            tasks,
+            "--out",
+            report,
+            "--results",
+            compact,
+        )
+        self.cli(*args, "--validate")
+        row = json.loads(compact.read_text())
+        self.assertEqual(
+            (row["score"], row["refuted"], row["unresolved"], row["unjudged"]),
+            (0, 1, 0, 0),
+        )
+        self.assertEqual(row["results"][0]["refutation"]["proposition"], "False")
+        self.assertNotIn(str(self.cwd), compact.read_text())
+        self.cli(*args, "--resume")
+        saved = report.read_bytes()
+        public = compact.read_bytes()
+        item = json.loads(saved)
+        item["unsolved_ids"][0]["false"]["proposition"] = "True"
+        report.write_text(json.dumps(item))
+        prior = report.read_bytes()
+        self.cli(*args, "--resume", code=2)
+        self.assertEqual(report.read_bytes(), prior)
+        report.write_bytes(saved)
+        (self.cwd / "bin/leanchecker").unlink()
+        self.cli(*args, "--resume", code=2)
+        self.assertEqual(report.read_bytes(), saved)
+        self.assertEqual(compact.read_bytes(), public)
+        self.assertIn(
+            "No replay", self.cli("lean-baseline", "--report-only", report).stdout
+        )
+
+    def test_refutation_benchmark_replays_exact_negative_source(self):
+        problems = self.cwd / "negative.json"
+        problems.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "first",
+                        "difficulty": "easy",
+                        "statement": "theorem tREFUTED : False",
+                    },
+                    {
+                        "id": "second",
+                        "difficulty": "easy",
+                        "statement": "theorem t : True",
+                    },
+                ]
+            )
+        )
+        report = self.cwd / "private.json"
+        compact = self.cwd / "public.json"
+        args = (
+            "bench",
+            "--problems",
+            problems,
+            "--no-model",
+            "--no-record",
+            "--offline",
+            "--report",
+            report,
+            "--results",
+            compact,
+            "--json",
+        )
+        first = json.loads(self.cli(*args, "--limit", "1", "--validate").stdout)
+        self.assertEqual(
+            (first["score"], first["refuted"], first["replayed"]), (0, 1, 1)
+        )
+        item = first["results"][0]
+        self.assertEqual(item["false"]["proposition"], "False")
+        exported = json.loads(compact.read_text())["results"][0]["refutation"]
+        self.assertEqual(exported["lean"], item["false"]["lean"])
+        self.assertNotIn(str(self.cwd), compact.read_text())
+        good = report.read_bytes()
+        more = (*args, "--start", "2")
+        resumed = json.loads(self.cli(*more).stdout)
+        self.assertEqual(
+            (resumed["score"], resumed["refuted"], resumed["replayed"]), (1, 1, 2)
+        )
+        self.assertEqual(resumed["results"][0]["verification"], "validated")
+        for field in (
+            "original",
+            "original_sha256",
+            "negation_spec",
+            "proposition",
+            "lean",
+            "check",
+        ):
+            data = json.loads(good)
+            del data["results"][0]["false"][field]
+            report.write_text(json.dumps(data))
+            prior = report.read_bytes()
+            self.assertIn(
+                "unbound benchmark refutation", self.cli(*more, code=2).stderr
+            )
+            self.assertEqual(report.read_bytes(), prior)
+        report.write_bytes(good)
+        (self.cwd / "bin/leanchecker").unlink()
+        self.assertIn("refutation replay failed", self.cli(*more, code=2).stderr)
+        self.assertEqual(report.read_bytes(), good)
+
+    def test_export_labels_unchecked_negative_as_unverified(self):
+        session = self.cwd / "record.jsonl"
+        for item in [{"refutation": {"lean": "unverified"}}, {"outcome": "refuted"}]:
+            session.write_text(json.dumps({"event": "result", **item}) + "\n")
+            self.cli("export", session, "--format", "html")
+            output = session.with_suffix(".html")
+            self.assertIn("unverified record", output.read_text())
+            output.unlink()
 
     def test_benchmark(self):
         problems = self.call("problems", {})["result"]["problems"]
@@ -2412,9 +3091,21 @@ class CliTest(
             json.loads((self.cwd / "report.json").read_text()),
             json.loads(result.stdout),
         )
-        next_result = self.cli(
-            "bench", "--start", "2", "--limit", "1", "--report", "report.json", "--json"
+        resume = (
+            "bench",
+            "--start",
+            "2",
+            "--limit",
+            "1",
+            "--report",
+            "report.json",
+            "--json",
         )
+        # A change of solver conditions needs a new run, even on a development set.
+        self.assertIn(
+            "solver settings differ", self.cli(*resume, "--no-model", code=2).stderr
+        )
+        next_result = self.cli(*resume, "--full-file", "--no-model", "--no-record")
         self.assertEqual(json.loads(next_result.stdout)["score"], 2)
 
     def test_terminal_extensions(self):
@@ -2820,6 +3511,39 @@ class CliTest(
             "codemode", data=tool, env={**self.env, "PROVER_TRUST": "never"}, code=2
         )
 
+    def test_agent_session_permissions(self):
+        for server in ("mcp", "rpc", "acp"):
+            self.cli(server, "--use-model", "--no-model", data="", code=2)
+            for denied in ("1", "true", "yes", "on"):
+                self.cli(
+                    server,
+                    "--model",
+                    "fixture",
+                    "--offline",
+                    data="",
+                    code=2,
+                    env={**self.env, "PROVER_NO_MODEL": denied},
+                )
+        generated = self.cli("connect", "acp", "--use-model", "--offline")
+        args = json.loads(generated.stdout)["agent_servers"]["lean-prover"]["args"]
+        self.assertIn("--use-model", args)
+        self.assertNotIn("--no-model", args)
+        self.cli(
+            "acp",
+            "--use-model",
+            "--offline",
+            data="",
+            env={**self.env, "PROVER_MODEL": "fixture"},
+        )
+        # A provider chosen for the interactive user is ignored at agent startup.
+        inherited = {
+            **self.env,
+            "PROVER_MODEL": "fixture",
+            "PROVER_PROVIDER": "not-configured",
+        }
+        self.cli("acp", data="", env=inherited)
+        self.cli("acp", "--use-model", "--offline", data="", env=inherited, code=2)
+
     def test_acp(self):
         config = json.loads(self.cli("connect", "acp").stdout)
         self.assertEqual(config["agent_servers"]["lean-prover"]["args"][0], "acp")
@@ -3009,6 +3733,35 @@ class CliTest(
             code=2,
         )
 
+    def test_search_scores_only_the_approved_theorem(self):
+        self.file.write_text("theorem t : True := by sorry\n-- GAP_BELONGS_TO_HELPER\n")
+        command = ("compare-search", self.file)
+        result = json.loads(self.cli(*command, code=1).stdout)
+        arm = result["strategies"]["guided"]
+        self.assertEqual((arm["closed"], arm["verified"], arm["completed_targets"]), (1, 0, []))
+        self.assertFalse(json.loads(self.cli(*command, "--proposal", "guided", code=1).stdout)["ok"])
+
+    def test_search_rejects_same_byte_file_replacement(self):
+        self.file.write_text("theorem t : True := by sorry\n")
+        (self.cwd / "bin/replace-on-replay").write_text("source")
+        answer = self.cli("compare-search", self.file, "--proposal", "guided", code=2)
+        self.assertIn("changed during search", json.loads(answer.stdout)["error"])
+        self.assertNotIn('"verified":true', answer.stdout)
+
+    def test_search_counts_failed_tactics_and_stops_at_the_winner(self):
+        original = "theorem t : True := by sorry\n-- TIMED_ATTEMPTS\n"
+        self.file.write_text(original)
+        command = ("compare-search", self.file)
+        result = json.loads(self.cli(*command).stdout)["strategies"]
+        for name, used in (("baseline", 4), ("guided", 3)):
+            arm = result[name]
+            self.assertEqual(len(arm["gaps"][0]["attempts"]), used)
+            self.assertEqual(arm["attempts_used"], used)
+        for mutation in ("OUTSIDE_PLAN", "BAD_DURATION"):
+            self.file.write_text(original + "-- " + mutation + "\n")
+            error = self.cli(*command, code=2)
+            self.assertIn("timing", error.stdout + error.stderr)
+
     def test_search_comparison(self):
         self.file.write_text("theorem t : True := by sorry\n")
         command = ("compare-search", self.file)
@@ -3034,6 +3787,7 @@ class CliTest(
         self.assertEqual(len(report["strategies"]), 5)
         self.assertEqual(len(report["replays"]), 1)
         self.assertEqual(report["strategies"]["guided"]["verified"], 1)
+        self.assertEqual(report["strategies"]["guided"]["completed_targets"], ["t"])
         self.assertEqual(report["strategies"]["baseline"]["verified"], 0)
         self.cli(*command, "--proposal", "baseline", code=1)
         patch = self.cli(*command, "--proposal", "guided").stdout

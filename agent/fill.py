@@ -95,11 +95,12 @@ class Gap:
         if self.solution is not None:
             return "filled"
         if self.refutation is not None:
-            return "false"
+            return "counterexample"
         return "open" if self.provable else "data"
 
     def as_dict(self) -> dict:
-        return {"line": self.line, "declaration": self.decl, "status": self.status, "goals": self.goals,
+        return {"line": self.line, "declaration": self.decl, "status": self.status, "scope": "goal",
+                "goals": self.goals,
                 "proof": self.solution, "counterexample": self.refutation, "sketch": self.sketch,
                 "contradictory_assumptions": self.contradiction is not None, "lemmas": self.lemmas,
                 "attempts": len(self.failures) + (self.solution is not None), "error": self.error or None}
@@ -463,7 +464,7 @@ def describe_steps(steps: list[Gap]) -> list[str]:
             notes.append(f"- closed by `{g.solution}`:\n{goal}")
         elif g.refutation is not None:
             values = ", ".join(f"{n} = {v}" for n, v in g.refutation["values"])
-            notes.append(f"- FALSE (counterexample: {values or 'no hypotheses needed'}). Do not try to prove this:\n{goal}")
+            notes.append(f"- Possible counterexample to this goal ({values or 'no hypotheses needed'}):\n{goal}")
         else:
             lemmas = "".join(f"\n    {_tail(x, 300)}" for x in g.lemmas[:5])
             notes.append(f"- still open:\n{goal}" + (f"\n  Lemmas that may help:{lemmas}" if lemmas else "")
@@ -617,13 +618,10 @@ def _accept(session: Session, text: str, gaps: list[Gap], spec: check.Module | N
     def attempt(chosen: list[Gap]) -> check.Report:
         new = splice(text, [replacement(text, g, g.solution) for g in chosen])
         source.write_text(new, encoding="utf-8")
-        # Only what a model wrote could have deceived Lean: a second run through the kernel loads Mathlib again.
-        report = check.verify(session.project, source, session.setup, session.workdir, spec=spec, replay=any(g.chat for g in chosen),
-                              allowed={*check.STANDARD_AXIOMS, *spec.axioms} - {"sorryAx"}, timeout=session.timeout)
-        # Gaps nobody asked us to fill, or that stay open, are not a failure.
         finished = {g.decl for g in chosen} - {g.decl for g in gaps if g not in chosen}
-        report.findings = [f for f in report.findings
-                           if f.kind != "unfinished" and not (f.kind == "gap" and f.name not in finished)]
+        retained = frozenset(c["name"] for c in spec.written() if c["hole"] and c["name"] not in finished)
+        report = check.verify(session.project, source, session.setup, session.workdir, spec=spec,
+                              retain_gaps=retained, timeout=session.timeout)
         report.file = session.name                 # not the copy that Lean has read
         if report.ok:
             outcome.text, outcome.report = new, report

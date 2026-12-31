@@ -262,6 +262,106 @@ def test_embedded_userinfo_and_nonloopback_overrides_fail_closed(requests, monke
     assert requests == []
 
 
+def _scripted_repair(path, against, *, timeout, replay=True):
+    from agent import check
+    from agent.proofkit import digest
+    from agent.proofkit.toolchain import PIN
+
+    assert timeout == 45 and replay
+    assert against.parent == path.parent and not against.samefile(path)
+    candidate = path.read_bytes()
+    statement = against.read_bytes()
+    signature = b"import Init\ntheorem probe_repair : (2 : Nat) + 1 = 3 := by\n  "
+    assert statement == signature + b"sorry\n"
+    assert candidate.startswith(signature) and b"sorry" not in candidate
+    return check.Report(
+        file=str(path), spec=str(against), audit_ok=True, target_matched=True, replayed=True,
+        targets=["probe_repair"], theorems=[{"name": "probe_repair", "line": 2, "axioms": []}],
+        allowed_axioms=sorted(check.STANDARD_AXIOMS), source_sha256=digest(candidate),
+        spec_sha256=digest(statement), olean_sha256="c" * 64,
+        toolchain={"pin": PIN, "lean_sha256": "d" * 64, "leanchecker_sha256": "e" * 64,
+                   "inspector_source_sha256": "a" * 64},
+    )
+
+
+@pytest.mark.parametrize("failure", [
+    "source", "spec", "target", "audit", "rejected", "missing", "name", "assumption", "toolchain",
+    "partial", "unavailable", "stale",
+])
+def test_compilation_alone_cannot_certify_provider_repair(failure, tmp_path, monkeypatch):
+    from agent import check, lean, leantool
+    from agent.cli.providers import _repair_probe
+
+    probes = []
+
+    def compile_file(path, *args, **kwargs):
+        if "True.intro" in path.read_text():
+            return False, f"{path}:3:2: error: Type mismatch"
+        return True, ""
+
+    def verify(*args, **kwargs):
+        report = _scripted_repair(*args, **kwargs)
+        probes.append(report)
+        if failure == "source":
+            report.source_sha256 = "1" * 64
+        elif failure == "spec":
+            report.spec_sha256 = "2" * 64
+        elif failure == "name":
+            report.targets = ["other"]
+            report.theorems[0]["name"] = "other"
+        elif failure == "assumption":
+            report.allowed_axioms.append("extra")
+        elif failure == "toolchain":
+            report.toolchain["pin"] = "leanprover/lean4:nightly"
+        elif failure == "target":
+            report.target_matched = False
+        elif failure == "audit":
+            report.audit_ok = False
+        elif failure == "rejected":
+            report.replayed = False
+        elif failure == "missing":
+            report.replayed = None
+        elif failure == "partial":
+            report.partial = True
+        elif failure == "stale":
+            raise leantool.LeanToolError("private details changed")
+        else:
+            raise OSError("private details unavailable")
+        return report
+
+    monkeypatch.setattr(lean, "check_file", compile_file)
+    monkeypatch.setattr(check, "check_path", verify)
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: llm.LLMResponse("rfl"))
+    result = _repair_probe("alias", tmp_path)
+    assert result["verified"] is False and result["status"] != "ok"
+    assert len(probes) == 1 and result["seed_rejected"] and result["model_calls"] == 1
+    if failure in ("name", "source", "spec", "target"):
+        assert not result["target_matched"]
+    if failure in ("missing", "stale", "unavailable"):
+        assert result["status"] == "checker unavailable"
+    assert "private details" not in json.dumps(result)
+    assert not list(tmp_path.glob("prover_probe_*"))
+
+
+def test_repair_requires_local_prerequisites_before_provider_requests(requests, monkeypatch, capsys):
+    from agent.cli import providers
+
+    monkeypatch.setattr(providers, "_lean_checks", lambda: {
+        "lean": None, "lake": None, "lakefile": False, "mathlib": False, "writable": True,
+    })
+    assert run_cli("doctor", "--provider", "ollama", "--offline", "--live", "--repair", "--json") == 1
+    live = json.loads(capsys.readouterr().out)["live"]
+    assert not requests
+    assert live["completion"] == "blocked" and not live["repair"]["verified"]
+    monkeypatch.setattr(providers, "_lean_checks", lambda: {
+        "lean": "lean", "lake": "lake", "lakefile": True, "mathlib": True, "writable": True,
+        "toolchain": "leanprover/lean4:v4.32.0",
+    })
+    assert run_cli("doctor", "--provider", "ollama", "--offline", "--live", "--repair", "--json") == 1
+    answer = json.loads(capsys.readouterr().out)
+    assert "4.33.0" in answer["fixes"][0] and not requests
+
+
 def test_repair_diagnostic_requires_live_and_honors_blocks(requests, monkeypatch, capsys):
     assert run_cli("doctor", "--repair") == 2
     assert "--live" in capsys.readouterr().err
@@ -298,7 +398,7 @@ def test_repair_through_sdk(requests, monkeypatch, capsys, tmp_path, provider, s
         root = tmp_path
         monkeypatch.setattr(providers, "_lean_checks", lambda: {
             "project": str(root), "lakefile": True, "lean": "lean", "lake": "lake",
-            "writable": True, "mathlib": True,
+            "writable": True, "mathlib": True, "toolchain": "leanprover/lean4:v4.33.0",
         })
 
         def check(path, project, timeout):
@@ -308,13 +408,19 @@ def test_repair_through_sdk(requests, monkeypatch, capsys, tmp_path, provider, s
                 return False, f"{path}:3:2: error: Type mismatch\nprivate-diagnostic"
             return source.endswith(f"  {tactic}\n"), ""
 
+        from agent import check as authority
+
         monkeypatch.setattr(lean, "check_file", check)
+        monkeypatch.setattr(authority, "check_path", _scripted_repair)
     assert run_cli("doctor", "--offline", "--provider", provider, "--live", "--repair", "--json") == 0
     raw = capsys.readouterr().out
     report = json.loads(raw)
     assert "secret" not in raw and "private/v1" not in raw
     result = report["live"]["repair"]
     assert result["verified"] and result["seed_rejected"] and result["tactic"] == tactic
+    assert result["replayed"] and result["target_matched"] and result["audited"]
+    assert result["source_sha256"] != result["spec_sha256"]
+    assert result["target"] == "probe_repair"
     assert result["model_calls"] == 1 and result["pricing_status"] == pricing and result["cost_usd"] is None
     assert requests[-1].url.path.endswith(suffix)
     assert b"exact True.intro" in requests[-1].content and b"private-diagnostic" not in requests[-1].content
@@ -336,9 +442,11 @@ def test_repair_rejects_untrusted_output_and_setup_failure(tmp_path, monkeypatch
     monkeypatch.setattr(llm, "chat", lambda *a, **k: llm.LLMResponse('rfl\n#eval IO.println "leak"'))
     assert _repair_probe("alias", tmp_path)["status"] == "unexpected tactic"
     assert len(calls) == 1 and "True.intro" in calls[0]
-    monkeypatch.setattr(lean, "check_file", lambda *a, **k: (False, "toolchain failed"))
     monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("seed was not checked"))
-    assert _repair_probe("alias", tmp_path)["status"] == "seed check failed"
+    for detail in ("toolchain failed", "Probe.lean:2:2: error: Type mismatch",
+                   "Probe.lean:3:2: error: Type mismatch\nOther.lean:2:1: error: imports failed"):
+        monkeypatch.setattr(lean, "check_file", lambda *a, detail=detail, **k: (False, detail))
+        assert _repair_probe("alias", tmp_path)["status"] == "seed check failed"
 
 
 @pytest.mark.anyio

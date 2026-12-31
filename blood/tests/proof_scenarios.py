@@ -39,7 +39,8 @@ class ProofChecks:
         check(1)
         (folder / "ProverTool.olean").write_text("damaged")
         check(2)
-        (root / "lean-toolchain").write_text("new toolchain\n")
+        # A byte change invalidates the cache even if the parsed pin is still supported.
+        (root / "lean-toolchain").write_text("leanprover/lean4:v4.33.0\r\n")
         check(3)
         source.write_text("import Lean\n-- new helper\n")
         check(4)
@@ -507,7 +508,7 @@ class ProofChecks:
         root = self.cwd / ".prover/sessions"
         (saved,) = [p for p in root.glob("*.jsonl") if p.name != "index.jsonl"]
         before = saved.read_bytes()
-        (self.cwd / "lean/lean-toolchain").write_text("changed\n")
+        (self.cwd / "lean/lean-toolchain").write_text("leanprover/lean4:v4.33.0\r\n")
         (self.cwd / "lean/lakefile.toml").write_text('name = "changed"\n')
         result = self.cli(
             "tui",
@@ -784,8 +785,20 @@ class ProofChecks:
             "PROVER_TEMP_NORMAL": "nan",
             "PROVER_STEPS_NORMAL": "-8",
         }
-        result = json.loads(self.cli(*args, env=env).stdout)
+        report = self.cwd / "routing.json"
+        result = json.loads(self.cli(*args, "--report", report, env=env).stdout)
         self.assertEqual(result["score"], 2)
+        overrides = result["settings"]["overrides"]
+        self.assertEqual(overrides["easy"]["model"], "good-model")
+        self.assertEqual(overrides["very-hard"]["max_steps"], 2)
+        self.assertEqual(overrides["very-hard"]["temperature"], 0.7)
+        self.assertNotIn("normal", overrides)
+        saved = report.read_bytes()
+        for key, value in [("PROVER_MODEL_EASY", "other-model"), ("PROVER_STEPS_VERY_HARD", "5"),
+                           ("PROVER_TEMP_VERY_HARD", "0.1"), ("PROVER_SEARCH", "1")]:
+            result_err = self.cli(*args, "--report", report, "--start", "2", env={**env, key: value}, code=2)
+            self.assertIn("settings differ", result_err.stderr)
+            self.assertEqual(report.read_bytes(), saved)
         self.assertEqual(
             [row["model"] for row in result["results"]],
             ["good-model", "bad-model", "default"],
@@ -799,4 +812,5 @@ class ProofChecks:
             path.unlink()
         disabled = json.loads(self.cli(*args, "--no-model", env=env).stdout)
         self.assertEqual(disabled["model_calls"], 0)
+        self.assertEqual(disabled["settings"]["overrides"], {})
         self.assertFalse(list(self.cwd.glob("*.jsonl")))

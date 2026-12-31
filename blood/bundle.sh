@@ -9,17 +9,34 @@ target=$(cd "$target" && pwd -P)
 sdk="${BLOOD_SDK:-$(dirname "$(readlink -f "$(command -v "${BLOOD:-blood}")")")}"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+place_file() {
+    mkdir -p "$(dirname "$3")"
+    install -m "$1" "$2" "$3"
+}
+pack_release() {
+    if [[ $(uname -s) == Darwin ]]; then
+        COPYFILE_DISABLE=1 tar -czf "$scratch/$1.tar.gz" -C "$scratch" "$1"
+    else
+        tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$scratch" -czf "$scratch/$1.tar.gz" "$1"
+    fi
+}
 name="lean-prover-blood-$(uname -s)-$(uname -m)"
 dest="$scratch/$name"
-install -Dm755 "${PROVER_BINARY:-$PWD/target/prover}" "$dest/bin/prover"
-install -Dm644 README.md "$dest/blood/README.md"
-install -Dm644 extension_host.py "$dest/blood/extension_host.py"
-install -Dm644 templates.json "$dest/blood/templates.json"
+place_file 755 "${PROVER_BINARY:-$PWD/target/prover}" "$dest/bin/prover"
+place_file 644 README.md "$dest/blood/README.md"
+place_file 644 extension_host.py "$dest/blood/extension_host.py"
+place_file 644 templates.json "$dest/blood/templates.json"
 for notice in LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md; do
-    install -Dm644 "$sdk/$notice" "$dest/notices/blood/$notice"
+    place_file 644 "$sdk/$notice" "$dest/notices/blood/$notice"
 done
 cd ..
-install -Dm755 benchmark/finetune_lora.sh "$dest/benchmark/finetune_lora.sh"
+license=LICENSE
+if [[ ! -f "$license" ]]; then license=notices/Lean-Prover-LICENSE; fi
+place_file 644 "$license" "$dest/notices/Lean-Prover-LICENSE"
+for file in agent/proofkit/*.py agent/proofkit/verification-report.schema.json; do
+    place_file 644 "$file" "$dest/$file"
+done
+place_file 755 benchmark/finetune_lora.sh "$dest/benchmark/finetune_lora.sh"
 for file in README.md agent/leantools/ProverTool.lean \
     agent/{__init__,paths,provider_config,types,version}.py \
     agent/extensions/{__init__,api,loader,runtime}.py data/examples/extensions/hello_tool.py \
@@ -27,16 +44,16 @@ for file in README.md agent/leantools/ProverTool.lean \
     lean/src/{Prover.lean,Physics/Dimension.lean,ProverSupport/ProverSupport.lean} \
     benchmark/{sets/core.toml,projects/batteries.json,problems.json,physics.json,physics_hard.json,trivial.json} \
     benchmark/{formalqual,formalqual_test,minif2f_test,minif2f_valid,putnam}.json; do
-    install -Dm644 "$file" "$dest/$file"
+    place_file 644 "$file" "$dest/$file"
 done
-mapfile -t pins < <(sed -nE 's/^\{ id = "([[:alnum:]_]+)", revision = [0-9]+ \},?$/\1/p' benchmark/sets/core.toml)
-if (( ${#pins[@]} == 0 || ${#pins[@]} != $(grep -c '{' benchmark/sets/core.toml) )); then
+sed -nE 's/^\{ id = "([[:alnum:]_]+)", revision = [0-9]+ \},?$/\1/p' benchmark/sets/core.toml > "$scratch/pins"
+if [[ ! -s "$scratch/pins" ]] || (( $(wc -l < "$scratch/pins") != $(grep -c '{' benchmark/sets/core.toml) )); then
     echo "Cannot package all frozen benchmark pins" >&2
     exit 1
 fi
-for id in "${pins[@]}"; do
-    install -Dm644 "benchmark/problems/$id.toml" "$dest/benchmark/problems/$id.toml"
-done
+while IFS= read -r id; do
+    place_file 644 "benchmark/problems/$id.toml" "$dest/benchmark/problems/$id.toml"
+done < "$scratch/pins"
 
 # A relocatable bundle must work with neither a configured checkout nor Lean.
 (
@@ -64,11 +81,16 @@ done
     export LC_ALL=C
     version=$(bin/prover version)
     printf 'lean-prover-blood %s\n' "${version#lean-prover }"
-    find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum --
+    if [[ $(uname -s) == Darwin ]]; then
+        # All paths here come from the fixed file list above.
+        find . -type f | sed 's|^\./||' | sort | tr '\n' '\0' | xargs -0 /usr/bin/shasum -a 256
+    else
+        find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum --
+    fi
 ) > "$scratch/BLOOD-RELEASE"
 mv -- "$scratch/BLOOD-RELEASE" "$dest/BLOOD-RELEASE"
 "$dest/bin/prover" update --offline --check --from "$dest"
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$scratch" -czf "$scratch/$name.tar.gz" "$name"
+pack_release "$name"
 mv -- "$scratch/$name.tar.gz" "$target/$name.tar.gz"
 printf 'Built %s\n' "$target/$name.tar.gz"
 
@@ -102,6 +124,6 @@ See the [Blood guide](blood/README.md) for usage and configuration. This archive
 GUIDE
 test ! -e "$source_root/bin"
 test ! -e "$source_root/BLOOD-RELEASE"
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$scratch" -czf "$scratch/$source_name.tar.gz" "$source_name"
+pack_release "$source_name"
 mv -- "$scratch/$source_name.tar.gz" "$target/$source_name.tar.gz"
 printf 'Built %s\n' "$target/$source_name.tar.gz"

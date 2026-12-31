@@ -2,6 +2,8 @@
 
 `prover serve` offers an optional API on IPv4 loopback for a single operator and a single trusted, pre-built Lake project. The server checks that the strict sandbox can actually launch before binding the port. Keep the project in its own directory, free of secrets. Run the CLI as a dedicated unprivileged user. Do not expose this developer server through a tunnel or reverse proxy. It has no TLS, browser support, tenant separation or durable job queue.
 
+A local service job can complete with diagnostics or a rejected theorem. Check the operation, original input hashes and verdict separately from the HTTP status. For a proof claim use a separately reviewed specification and local kernel replay. This service must stay on the operator's machine. No public tunnel, Cloud project import or hosted runner is part of this workflow. Local tools remain free without the service.
+
 ## Launch
 
 Install Bubblewrap on Linux, check that your system permits user namespaces and run `lake build` in the project you intend to serve. Keep the generated token in the process environment. Start your client from another process that has the same token.

@@ -17,6 +17,7 @@ priv fn terminal_model(mut t: Terminal, arg: str) needs { Runtime } fails { Prob
         let .Some(r) = route(parse_cli(argv)?)? else { fail problem("model access is disabled") }
         t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() })
     }
+    if !arg.is_empty() { t.explicit_route = true }
     if t.opts.route is .Some(r) { put_line(clean_text("${r.name}  ${r.model}")?)? }
     else { put_line("Lean automation only")? }
 }
@@ -27,7 +28,7 @@ priv fn terminal_settings(mut t: Terminal, command: str, arg: str) needs { Runti
         "/models" => return profiles_command(mut t, arg)?,
         "/theme" => {
             if !arg.is_empty() {
-                let styles = theme_styles(arg)?
+                let styles = theme_styles(arg,t.force_screen)?
                 save_preference("theme", string(arg))?
                 t.theme = arg.clone()
                 t.styles = move styles
@@ -100,7 +101,8 @@ priv fn terminal_resources(mut t: Terminal, command: str, arg: str) needs { Runt
 
 priv fn forget_key(name: str) needs { Runtime } fails { Problem } {
     if name.is_empty() { fail problem("use /logout PROVIDER") }
-    let path = key_file()
+    let llama = name == "llama.cpp" && !provider_route(name, "", false)?.custom.is_object()
+    let path = if llama { credentials_path() } else { key_file() }
     if !exists(path) { put_line("No stored API key. Manage client sign-ins with the provider CLI.")?; return }
     try {
         let fd = std.sys.Fs.open(parent(path), .Read)?
@@ -108,12 +110,46 @@ priv fn forget_key(name: str) needs { Runtime } fails { Problem } {
         std.sys.Fs.lock(fd, .Exclusive)?
         let before = config_object(path)?
         if !has_key(before, name) { put_line("No stored key for $name.")?; return }
+        remove_secret(field(before, name))?
         let after = merged(before, object([]), [name.clone()])
         write_mode(path, "${after.encode()}\n", 384)?
         put_line("Removed the saved $name API key. Environment variables and provider sign-ins are unchanged.")?
     } catch {
         std.sys.IoError { .. } => fail problem("cannot lock the settings directory"),
         _ => ?
+    }
+}
+
+priv fn terminal_key(t: Terminal, command: str) -> bool needs { Runtime, std.sys.Tty } fails { Problem } {
+    let (verb, args) = split_arg(command)
+    if canonical_command(verb) != "/providers" { return false }
+    let (action, _) = split_arg(args)
+    if action != "key" { return false }
+    let argv: Vec<str> = ["providers"]
+    argv.append_move(args.split_whitespace())
+    let cli = parse_cli(argv)?
+    if t.opts.offline { cli.options.insert("offline", "1") }
+    let _ = provider_key_command(cli)?
+    true
+}
+
+priv fn terminal_providers(mut t: Terminal, arg: str) needs { Runtime } fails { Problem } {
+    let argv: Vec<str> = ["providers"]
+    argv.append_move(arg.split_whitespace())
+    let cli = parse_cli(argv)?
+    if cli.command == "help" { return put_line(command_help("providers")?)? }
+    if has(cli, "key") { fail problem("use /providers key NAME for hidden entry") }
+    if t.opts.offline { cli.options.insert("offline", "1") }
+    let action = cli.args.get(0) ?? ""
+    if action == "setup" { fail problem("run prover providers setup from the shell or use m then p in the full screen") }
+    if t.disabled && (has(cli, "model") || has(cli, "models") || action == "detect" || action == "test") {
+        fail problem("model access is disabled at launch")
+    }
+    let _ = providers_command(cli)?
+    if has(cli, "model") && (action == "use" || action == "add") {
+        let r = provider_route(cli.args[1], opt(cli, "model"), has(cli, "offline"))?
+        t.explicit_route = true
+        t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() })
     }
 }
 
@@ -130,8 +166,9 @@ priv fn terminal_service(t: Terminal, command: str, arg: str) needs { Runtime, s
         if arg.contains("--key") { fail problem("use the standalone local command to supply a key on stdin") }
         argv.append_move(arg.split_whitespace())
     } else if command == "/doctor" {
-        if !arg.is_empty() { fail problem("use the standalone doctor command for live checks") }
-        if t.opts.route is .Some(r) { argv.append_move(["--route", r.name.clone(), r.model.clone()]) }
+        if arg == "--verify" { argv.push("--verify") }
+        else if !arg.is_empty() { fail problem("use /doctor --verify or the standalone doctor command for live checks") }
+        else if t.opts.route is .Some(r) { argv.append_move(["--route", r.name.clone(), r.model.clone()]) }
     }
     if t.opts.offline { argv.push("--offline") }
     let _ = dispatch(parse_cli(argv)?)?

@@ -1,5 +1,6 @@
 """Run the complete offline release checks repeatedly against the same artifacts."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -52,6 +53,7 @@ def artifacts():
     manifest = {str(file.relative_to(ROOT)): digest(file) for file in files}
     return {
         "executable": digest(BINARY),
+        "typescript_stdio": digest(ROOT.parent / "clients/typescript/dist/stdio.js"),
         "archive": digest(ARCHIVE),
         "source_archive": digest(ARCHIVE.with_name(f"{SOURCE}.tar.gz")),
         "source_and_tests": hashlib.sha256(
@@ -99,8 +101,12 @@ def check_sources(resources):
                 assert b"make -C blood" in data
                 continue
             assert hashlib.sha256(data).hexdigest() == expected.pop(file), file
-            if file.suffix == ".sh" or file.name == "toolchain.py":
-                assert item.mode & 0o111
+            # bundle.sh installs the executable test fixture separately.
+            # The adapter library has a module of the same name.
+            if file.suffix == ".sh" or file == Path("blood/tests/toolchain.py"):
+                assert item.mode == 0o755, file
+            elif file.parts[:2] == ("agent", "proofkit"):
+                assert item.mode == 0o644, file
     assert Path(SOURCE) / "BUILD.md" in seen
     assert not expected, list(expected)
 
@@ -387,6 +393,15 @@ def save(report):
 def main():
     if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
         raise SystemExit("Use Python with assertions enabled.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        choices=range(1, 9),
+        help="passes to run at once, each in its own directory",
+    )
+    jobs = parser.parse_args().jobs
     subprocess.run(
         [sys.executable, "tests/sdk_test.py", "--build-only"],
         cwd=ROOT,
@@ -402,22 +417,35 @@ def main():
         "passes": [],
     }
     save(report)
-    for i in range(1, PASSES + 1):
+
+    def timed(iteration):
         start = time.monotonic()
-        checks = verify(i)
-        if artifacts() != report["sha256"] or digest(consumer) != consumer_hash:
-            raise RuntimeError(
-                "Sources, tests or release files changed during verification."
-            )
-        seconds = round(time.monotonic() - start, 2)
-        report["passes"].append(
-            {"finished": now(), "seconds": seconds, "checks": checks}
-        )
-        save(report)
-        print(
-            f"Pass {i:02d}/{PASSES} completed in {seconds}s with all {len(checks)} checks passing",
-            flush=True,
-        )
+        checks = verify(iteration)
+        return {
+            "finished": now(),
+            "seconds": round(time.monotonic() - start, 2),
+            "checks": checks,
+        }
+
+    # Results are read in pass order. The first failure stops the run.
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(timed, i) for i in range(1, PASSES + 1)]
+        try:
+            for i, future in enumerate(futures, 1):
+                row = future.result()
+                if artifacts() != report["sha256"] or digest(consumer) != consumer_hash:
+                    raise RuntimeError(
+                        "Sources, tests or release files changed during verification."
+                    )
+                report["passes"].append(row)
+                save(report)
+                print(
+                    f"Pass {i:02d}/{PASSES} completed in {row['seconds']}s with all {len(row['checks'])} checks passing",
+                    flush=True,
+                )
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     print("Saved target/verification.json and target/verification.md")
 
 

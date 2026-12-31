@@ -7,6 +7,9 @@ priv struct RunSignals {
     // Stop in the terminal finishes the active group's local automation,
     // while blocking further model turns. Individual requests cancel earlier.
     finish_local: bool = false,
+    // Only the dashboard lends its queue. No client is required to consume it.
+    trace: Option<view std.sync.Channel<ProofStep>> = .None,
+    phase: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     notifications: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     done: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64),
     stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
@@ -16,7 +19,16 @@ priv struct RunSignals {
     unknown: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
 }
 
+priv fn proof_phase(signals: RunSignals) -> str {
+    match signals.phase.load(.Acquire) {
+        1 => "Preparing Lean", 2 => "Trying automation", 3 => "Checking with Lean 4",
+        4 => "Requesting model step ${signals.calls.load(.Acquire)+1}", 5 => "Checking model candidate",
+        6 => "Preparing context", _ => "Proving",
+    }
+}
+
 priv fn reset_progress(signals: RunSignals) {
+    signals.phase.store(0,.Release)
     signals.stop.store(0, .Release)
     signals.calls.store(0, .Release)
     signals.tokens.store(0, .Release)

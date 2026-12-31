@@ -1,0 +1,33 @@
+// A chat response supplies tactics only. The target always comes from the
+// user's argument or draft, and the resulting Check draft still needs Enter.
+namespace prover
+
+priv fn chat_tactics(ui: Screen) -> str fails { Problem } {
+    let .Some(chat) = ui.prompt.chat else { fail problem("ask for a Lean tactic in Chat first") }
+    let n = if ui.prompt.edit.active { std.num.min(ui.prompt.edit.keep*2,chat.history.len()) } else { chat.history.len() }
+    for i in 0..n {
+        let row = chat.history[n-1-i]
+        if text(row,"role") == "assistant" { return extract_tactics(chat_content(row))? }
+    }
+    fail problem("no completed chat answer to try")
+}
+
+priv fn propose_tactics(mut ui: Screen, goal: str) fails { Problem } {
+    if ui.prompt.responding { fail problem("wait for the chat response to finish") }
+    let target = if goal.is_empty() { ui.line.trim() } else { goal.trim() }
+    if target.is_empty() { fail problem("supply your own goal with /try GOAL or type a goal and press Ctrl-X I") }
+    let tactic = chat_tactics(ui)?
+    prepare_tactic(mut ui,target,tactic)?
+}
+
+priv fn prepare_tactic(mut ui: Screen, target: str, tactic: str) fails { Problem } {
+    let sig = signature(clean_text(target)?,true)?
+    guard_source(sig,true)?
+    let draft = "$sig\n  ${tactic.replace("\n","\n  ")}"
+    if draft.len() > 262144 || inline_check(draft)?.0 != sig { fail problem("expected a single Lean goal") }
+    if !ui.line.is_empty() { stash_prompt(mut ui)? }
+    ui.prompt.mode = "Check"
+    input_line(mut ui,draft)
+    ui.prompt.dismissed = true
+    ui.notice = "Unverified tactic  ·  ctrl+x d diff  ·  enter check locally"
+}

@@ -70,7 +70,7 @@ def _gap_lines(gaps: list[fill.Gap]) -> str:
 def _result(gap: fill.Gap) -> str:
     return {
         "filled": lambda: (gap.solution or "").splitlines()[0] + (" ..." if "\n" in (gap.solution or "") else ""),
-        "false": lambda: "counterexample: " + (disprove.Verdict(gap).values or "none needed, it contradicts itself"),
+        "counterexample": lambda: disprove.Verdict(gap).values or "possible refutation of this local goal",
         "data": lambda: f"a value is missing here ({gap.goals[0].splitlines()[-1] if gap.goals else 'unknown type'}): "
                         "only you can choose it",
         "open": lambda: gap.error or (f"still open after {len(gap.failures)} attempts" if gap.failures else "still open"),
@@ -146,42 +146,45 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_disprove(args: argparse.Namespace) -> int:
     """Look for counterexamples."""
+    is_file = ".lean" in args.target and "\n" not in args.target and " " not in args.target.strip()
     try:
-        if ".lean" in args.target and "\n" not in args.target and " " not in args.target.strip():
+        if is_file:
             verdicts = disprove.disprove_file(*fill.parse_target(args.target), cases=args.cases)
         else:
             verdicts = [disprove.disprove_statement(args.target, cases=args.cases)]
     except (LeanToolError, ValueError, OSError) as exc:
         return _fail(exc)
-    proofs = {}
-    if args.max_steps > 0:
+    if args.max_steps > 0 and not is_file:
         for v in verdicts:
-            goal = disprove.negation(v) if v.text == "unknown" else None
+            goal = disprove.negation(v) if not v.checked and not v.gap.refutation and not v.gap.solution else None
             if goal:
-                _say(f"No counterexample. The model tries to prove the opposite: {v.gap.statement}")
+                _say(f"Trying to prove the opposite: {v.gap.statement}")
                 result = _m.prove(goal, max_steps=args.max_steps, verbose=False)
                 if result.proved:
-                    proofs[id(v)] = result.proof
-    refuted = [v for v in verdicts if v.text == "false" or id(v) in proofs]
+                    from .. import leantool
+
+                    try:
+                        v.checked = disprove.replay(leantool.bundled_root(), args.target, {"statement": v.gap.statement},
+                                                   disprove.HEADER, candidate=result.proof)
+                    except (LeanToolError, ValueError, OSError) as exc:
+                        return _fail(exc)
+    refuted = any(v.checked for v in verdicts)
     if args.json:
-        print(json.dumps([{**v.as_dict(), **({"verdict": "false", "proof": proofs[id(v)]} if id(v) in proofs else {})}
-                          for v in verdicts], ensure_ascii=False, indent=2))
+        print(json.dumps([v.as_dict() for v in verdicts], ensure_ascii=False, indent=2))
         return 0 if refuted else 1
     if not verdicts:
         print("No `sorry` to test.")
         return 1
     for v in verdicts:
-        where = f"line {v.gap.line} {v.gap.decl}: " if len(verdicts) > 1 or ".lean" in args.target else ""
-        if id(v) in proofs:
-            print(f"{where}false. The model proved the opposite, and Lean accepted it:\n\n{proofs[id(v)]}")
-        elif v.text == "false":
-            print(f"{where}false. Counterexample: {v.values or 'none needed, it contradicts itself'}")
-            if v.lean_proof():
-                print(f"\nLean accepts this refutation:\n\n{v.lean_proof()}\n")
-        elif v.text == "true":
-            print(f"{where}true: `{v.gap.solution}` proves it.")
+        where = f"line {v.gap.line} {v.gap.decl}: " if len(verdicts) > 1 or is_file else ""
+        if v.checked:
+            print(f"{where}refuted by kernel replay.\n\n{v.checked['lean']}")
+        elif v.gap.refutation:
+            print(f"{where}possible counterexample to this goal. The whole theorem remains unchecked.\n{v.lean_proof()}")
+        elif v.gap.solution:
+            print(f"{where}goal closed by `{v.gap.solution}`. Run a full file check.")
             if v.gap.contradiction:
-                print("But its assumptions contradict each other, so it says nothing.")
+                print("Its assumptions contradict each other.")
         else:
             print(f"{where}no counterexample found. That does not make it true.")
     return 0 if refuted else 1

@@ -49,7 +49,7 @@ priv fn solve_helper(mut session: LeanSession, p: Project, sig: str, opts: Optio
     let gap = gaps[0].clone()
     let proof = ""
     if !gap.solution.is_empty() {
-        let (candidate, _) = verify_tactic(p, source, gap, gap.solution)?
+        let (candidate, _, _) = verify_tactic(p, source, gap, gap.solution)?
         proof = candidate.clone()
     } else {
         let local = Options { max_steps: std.num.min(opts.max_steps, 8u64), attempts: 1, width: 1,
@@ -72,14 +72,14 @@ priv fn lemma_plan(mut session: LeanSession, p: Project, sig: str, opts: Options
     let before = run.budget
     let route = Route { temperature: .Some(0.2), ..r.clone() }
     run.events.push(object([("event", string("plan_start"))]))
-    publish_events(mut run.events, opts)
+    publish_events(mut run.events, opts, signals)
     let raw = complete_at(p.dir, p.timeout, route, sig, mut run.budget, system, allowed.ceiling, [], retryable_completion(opts), signals) ?? ""
     count_progress(signals, usage_since(before, run.budget))
     let proposals = plan_proposals(raw, sig)
     let titles = [excerpt(row, 80) for row in proposals]
     let plan = object([("event", string("plan")), ("proposed", encode(titles))])
     run.events.push(merged(plan, usage_fields(opts, usage_since(before, run.budget))))
-    publish_events(mut run.events, opts)
+    publish_events(mut run.events, opts, signals)
     let checked: Vec<str> = []
     for row in proposals {
         if signals.stop.load(.Acquire) != 0 || !(run.budget.stop is .None) { break }
@@ -88,7 +88,7 @@ priv fn lemma_plan(mut session: LeanSession, p: Project, sig: str, opts: Options
         let outcome = object([("event", string("plan_helper")), ("statement", string(row)),
                               ("proved", boolean(!proof.is_empty()))])
         run.events.push(merged(outcome, usage_fields(opts, usage_since(start, run.budget))))
-        publish_events(mut run.events, opts)
+        publish_events(mut run.events, opts, signals)
         if !proof.is_empty() { checked.push(move proof) }
     }
     let titles = [excerpt(row, 80) for row in checked]

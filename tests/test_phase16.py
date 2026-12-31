@@ -138,6 +138,22 @@ def test_update_dry_run(tmp_path) -> None:
     assert "(dry run)" in result.output
 
 
+def test_update_never_installs_an_unpublished_name(monkeypatch, capsys) -> None:
+    from argparse import Namespace
+
+    from agent import update_check, updater
+    from agent.cli_coding import cmd_update
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("no package manager may run")
+
+    monkeypatch.setattr(updater.subprocess, "run", refuse)
+    info = update_check.UpdateInfo(current_version="0.1.0", latest_version="99.0.0", is_update_available=True)
+    monkeypatch.setattr(update_check, "check_for_updates", lambda force=False: info)
+    assert cmd_update(Namespace(check=False, install=True, version=None)) == 1
+    assert "not published on PyPI" in capsys.readouterr().err
+
+
 # ------------------------------------------------------------------ commands
 
 

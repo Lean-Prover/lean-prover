@@ -60,7 +60,17 @@ class ScreenProcess:
 
 class ScreenChecks:
     @contextmanager
-    def screen(self, *args, rows=22, cols=105, env=None, line=False, model=False):
+    def screen(
+        self,
+        *args,
+        rows=22,
+        cols=105,
+        env=None,
+        line=False,
+        model=False,
+        workspace=False,
+        ready=None,
+    ):
         binary = os.environ.get(
             "PROVER_BINARY", Path(__file__).resolve().parents[1] / "target/prover"
         )
@@ -73,11 +83,11 @@ class ScreenChecks:
             with subprocess.Popen(
                 [
                     str(Path(binary).resolve()),
-                    "tui",
+                    *(args if workspace else ["tui", "--browse"]),
                     "--offline",
                     *(["--model", "fixture"] if model else ["--no-model"]),
                     "--no-record",
-                    *args,
+                    *([] if workspace else args),
                 ],
                 cwd=self.cwd,
                 env={**self.env, "TERM": "xterm-256color", **(env or {})},
@@ -87,7 +97,9 @@ class ScreenChecks:
             ) as child:
                 term = ScreenProcess(self, master, slave, child)
                 try:
-                    term.wait(b"proved  > " if line else OPEN)
+                    term.wait(ready or (b"proved  > " if line else OPEN))
+                    if not line:
+                        self.assertIn(OPEN, term.seen)
                     yield term
                     self.assertEqual(child.wait(8), 0)
                     self.assertEqual(termios.tcgetattr(slave), before)
@@ -113,6 +125,199 @@ class ScreenChecks:
         finally:
             os.close(master)
             os.close(slave)
+
+    def test_open_project_from_parent(self):
+        path = self.cwd / "project α"
+        path.mkdir()
+        inside = path / "OnlyHere.lean"
+        inside.write_text("theorem localGoal : True := by trivial\n")
+        for args in [(path.name,), ("--cwd", path.name)]:
+            with self.screen(
+                *args, workspace=True, env={"NO_COLOR": "1"}, ready="ctrl+p"
+            ) as term:
+                self.assertIn(b"project", term.seen)
+                term.send("unfinished question\x18o", "OnlyHere.lean")
+                term.send(ENTER, "localGoal")
+                self.assertNotIn(self.file.name.encode(), term.seen)
+                term.send(b"q", "unfinished question")
+                term.send(b"\x04", CLOSE)
+        self.assertEqual(list(path.iterdir()), [inside])
+
+    def test_file_preview_without_lean_uses_project_pin(self):
+        project = self.cwd / "Separate α"
+        project.mkdir()
+        (project / "lakefile.toml").write_text('name = "Separate"\n')
+        (project / "lean-toolchain").write_text("leanprover/lean4:v4.31.1\n")
+        src = project / "Main.lean"
+        src.write_text("theorem ready : True := by trivial\n")
+        (project / "Ref.lean").write_text("theorem ready : True := by sorry\n")
+        fallback = self.cwd / "lean"
+        (fallback / "lean-toolchain").write_text("leanprover/lean4:v4.32.0\n")
+        with self.screen(
+            src.relative_to(self.cwd),
+            workspace=True,
+            env={"PATH": "", "NO_COLOR": "1"},
+            ready="enter  setup",
+            rows=30,
+            cols=100,
+        ) as term:
+            self.assertIn(b"Prover | File preview", term.seen)
+            term.send("a", "Ref.lean")
+            term.send(ENTER, "tab  switch")
+            term.send(b"\t", "by sorry")
+            term.send(ENTER, "File kept")
+            self.assertIn(b"elan toolchain install leanprover/lean4:v4.31.1", term.seen)
+            self.assertNotIn(b"v4.32.0", term.seen)
+            term.send("q", "by sorry")
+            term.send("q", "ctrl+p")
+            term.send("/status\r", "v4.32.0")
+            term.send(b"\x04", CLOSE)
+        self.assertFalse((project / ".lake").exists())
+
+    def test_standalone_terminal_check_and_private_record(self):
+        self.setup_replies()
+        with self.screen(
+            "--stdlib",
+            "--mode",
+            "check",
+            "--prompt",
+            "theorem t : True := by trivial",
+            workspace=True,
+            env={"NO_COLOR": "1"},
+            ready="by trivial",
+        ) as term:
+            term.send(ENTER, "Lean 4  ·  verified")
+            term.send("/certificate check.json\r", "Saved unsigned proof record")
+            term.send(b"\x04", CLOSE)
+        saved = json.loads((self.cwd / "check.json").read_text())
+        self.assertTrue(saved["source"].startswith("import Std\n\n"))
+        self.assertEqual(
+            saved["reference"], "import Std\n\ntheorem t : True := by\n  sorry\n"
+        )
+        self.assertFalse(self.trace.exists())
+        self.assertFalse((self.cwd / "lean/.lake").exists())
+
+    def test_standalone_file_check_ignores_enclosing_lake_project(self):
+        self.setup_replies()
+        (self.cwd / "lean-toolchain").write_text("leanprover/lean4:v4.31.1\n")
+        reference = self.cwd / "Spec.lean"
+        reference.write_text("import Std\n\ntheorem t : True := by sorry\n")
+        self.file.write_text("import Std\n\ntheorem t : True := by trivial\n")
+        with self.screen(
+            self.file.name,
+            "--against",
+            reference.name,
+            "--stdlib",
+            workspace=True,
+            env={"NO_COLOR": "1"},
+            ready="enter  check",
+        ) as term:
+            term.send(ENTER, "Lean 4  ·  verified")
+            term.send(b"\x04", CLOSE)
+        self.assertFalse(self.trace.exists())
+        self.assertFalse((self.cwd / ".lake").exists())
+
+    def test_workspace_rejects_invalid_launch_targets(self):
+        bad = self.cwd / "Other.txt"
+        bad.write_text("document")
+        unsafe = self.cwd / "Trick.lean"
+        unsafe.write_bytes(b"-- \x1b]52;c;bad\x07")
+        other = self.cwd / "check"
+        other.mkdir()
+        self.assertTrue(
+            self.cli("check", "--help").stdout.startswith("Usage: prover check ")
+        )
+        self.assertIn(
+            "Lean Prover", self.cli("./check", "--line", data="/quit\n").stdout
+        )
+        self.assertIn("Usage: prover [options]", self.cli("--offline", "--help").stdout)
+        for args, detail in [
+            (("missing.lean",), "cannot open"),
+            (("not-a-command",), "unknown command"),
+            ((bad,), "directory or a .lean"),
+            (("--cwd", bad), "directory or a .lean"),
+            ((self.file, "--against", self.file), "separate reference"),
+            ((self.file, "--mode", "chat"), "separately"),
+            (("--against", self.file), "needs a Lean file"),
+            ((self.file,), "full-screen terminal"),
+        ]:
+            self.assertIn(detail, self.cli(*args, code=2).stderr)
+        with self.screen(workspace=True, env={"NO_COLOR": "1"}, ready="ctrl+p") as term:
+            term.send("/open Trick.lean\r", "remove control")
+            self.assertNotIn(b"]52;c;bad", term.seen)
+            term.send(b"\x04", CLOSE)
+
+    def test_review_and_check_whole_file(self):
+        ref = self.cwd / "Spec α.lean"
+        ref.write_text("theorem t : True := by sorry\n")
+        source = self.file.read_bytes()
+        with self.screen(
+            self.file.name,
+            "--against",
+            ref.name,
+            workspace=True,
+            env={"NO_COLOR": "1"},
+            ready="enter  check",
+        ) as term:
+            self.assertIn(b"by trivial", term.seen)
+            self.assertFalse((self.cwd / ".lake").exists())
+            term.send(b"\t", "by sorry")
+            term.send("d", "Reference → Source")
+            term.send("q", "enter  check")
+            term.send(ENTER, "Lean 4  ·  verified")
+            term.send("q", "v  evidence")
+            term.send("q", "ctrl+p")
+            term.send("/certificate reviewed.json\r", "Saved unsigned proof record")
+            term.send(b"\x04", CLOSE)
+        self.assertEqual(self.file.read_bytes(), source)
+        record = json.loads((self.cwd / "reviewed.json").read_text())
+        self.assertEqual(record["source"], source.decode())
+        self.assertEqual(record["reference"], ref.read_text())
+        self.cli(
+            "check",
+            self.file,
+            "--against",
+            ref,
+            "--expect-certificate",
+            "reviewed.json",
+        )
+
+    def test_no_reference_never_certifies_file(self):
+        with self.screen(
+            self.file.name, workspace=True, env={"NO_COLOR": "1"}, ready="enter  audit"
+        ) as term:
+            term.send(ENTER, "Lean 4  ·  unverified")
+            self.assertNotIn(b"Lean 4  \xc2\xb7  verified", term.seen)
+            term.send("q", "v  evidence")
+            term.send("q", "ctrl+p")
+            term.send("/certificate audit.json\r", "fresh verified result")
+            term.send(b"\x04", CLOSE)
+        self.assertFalse((self.cwd / "audit.json").exists())
+
+    def test_preview_requires_reload_when_files_change(self):
+        spec = self.cwd / "Spec.lean"
+        spec.write_text("theorem t : True := by sorry\n")
+        with self.screen(
+            self.file.name,
+            "--against",
+            spec.name,
+            workspace=True,
+            env={"NO_COLOR": "1"},
+            ready="enter  check",
+        ) as term:
+            self.file.write_text("theorem t : True := by sorry\n")
+            term.send(ENTER, "source changed since preview")
+            self.assertFalse((self.cwd / ".lake").exists())
+            term.send("q", "v  evidence")
+            term.send("r", "Reloaded from disk")
+            spec.write_text("theorem t : False := by sorry\n")
+            term.send(ENTER, "reference changed since preview")
+            self.assertFalse((self.cwd / ".lake").exists())
+            term.send("q", "v  evidence")
+            term.send("r", "Reloaded from disk")
+            term.send(ENTER, "Lean 4  ·  rejected")
+            term.send(b"\x04", CLOSE)
+        self.assertNotIn(b"Lean 4  \xc2\xb7  verified", term.seen)
 
     def test_screen_browse_and_edit(self):
         with self.screen() as term:
@@ -397,7 +602,11 @@ class ScreenChecks:
             term.send(b"\x03", CLOSE)
 
     def test_screen_resize_and_signals(self):
-        with self.screen(env={"NO_COLOR": "1"}) as term:
+        # An attached PTY can be unsized until its first window change.
+        with self.screen(rows=0, cols=0, env={"NO_COLOR": "1"}) as term:
+            term.send(b"j", b"2/108 problems")
+            self.assertIn(ESC + b"[24;1H", term.seen)
+            term.send(b"0", b"1/108 problems")
             term.resize(12, 48)
             term.wait(b"1/108 problems")
             term.resize(5, 29)
@@ -446,7 +655,7 @@ class ScreenChecks:
         for args, env, rows in [
             (("--line",), None, 20),
             ((), {"TERM": "dumb"}, 20),
-            ((), None, 0),
+            (("--line",), None, 0),
         ]:
             with (
                 self.subTest(args=args, env=env, rows=rows),

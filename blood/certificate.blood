@@ -1,0 +1,54 @@
+// A portable proof record with optional signing. Rechecking uses separately
+// supplied local files. Never run either string from the record as Lean code.
+namespace prover
+
+priv fn proof_reference(statement: str, preamble: str) -> str fails { Problem } {
+    let prefix = if preamble.is_empty() { header() } else { preamble.clone() }
+    "$prefix${signature(statement)?}\n  sorry\n"
+}
+
+priv fn proof_record(check: std.json.Value, source: str, reference: str) -> std.json.Value fails { Problem } {
+    let cert = field(check, "certificate")
+    if !certified_theorem(check, source) || digest(reference) != text(cert, "spec_sha256") {
+        fail problem("the proof and reference must match a verified result")
+    }
+    let packages = field(field(check, "receipt"), "packages")
+    object([("format", string("lean-prover-proof/v1")), ("source", string(source)),
+            ("reference", string(reference)), ("packages", packages), ("certificate", cert)])
+}
+
+priv fn match_record(prior: std.json.Value, current: std.json.Value) fails { Problem } {
+    // The binary hash is a per-run observation. The reproducible identity
+    // covers the sources, logical declarations, project pins and checks.
+    if text(prior, "format") != "lean-prover-proof/v1" || text(prior, "source") != text(current, "source") ||
+       text(prior, "reference") != text(current, "reference") {
+        fail problem("certificate inputs differ from the reviewed files")
+    }
+    let a = merged(field(prior, "certificate"), object([]), ["olean_sha256"])
+    let b = merged(field(current, "certificate"), object([]), ["olean_sha256"])
+    if checkpoint_json(a) != checkpoint_json(b) ||
+       checkpoint_json(field(prior, "packages")) != checkpoint_json(field(current, "packages")) {
+        fail problem("certificate evidence differs from this verification run")
+    }
+}
+
+priv fn save_record(path: str, record: std.json.Value, key_path: str = "") needs { Runtime } fails { Problem } {
+    let saved = if key_path.is_empty() { record.clone() } else { signed_proof(record, read_proof_key(key_path, true)?) }
+    let body = "${saved.encode()}\n"
+    if body.len() > 67108864 { fail problem("certificate exceeds the 64 MiB record limit") }
+    may_write(path)?
+    create_private(path, body)?
+}
+
+priv fn record_check(cli: Cli, report: Report, prior: std.json.Value) needs { Runtime } fails { Problem } {
+    if !has(cli, "save-certificate") && !has(cli, "expect-certificate") { return }
+    if !report.verified {
+        if report.ok { fail problem("a proof record requires a named theorem in the reference") }
+        return
+    }
+    let source = read(report.file)?
+    let reference = if report.spec is .Some(path) { read(path)? } else { source.clone() }
+    let record = proof_record(encode(report), source, reference)?
+    if has(cli, "expect-certificate") { match_record(prior, record)? }
+    else { save_record(opt(cli, "save-certificate"), record, opt(cli, "sign-key"))? }
+}

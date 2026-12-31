@@ -52,13 +52,14 @@ def test_axiom_and_sorry_are_flagged() -> None:
     assert "sorry" in _find_axiom_injections("theorem t : True := by sorry\n")
 
 
-def test_audit_can_be_reduced_to_text(tmp_path: Path, monkeypatch) -> None:
+def test_audit_cannot_be_reduced_to_text(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")
     f = tmp_path / "P.lean"
     f.write_text("import Mathlib\ntheorem t : True := by trivial\n#eval 1\n")
     assert "#eval" in audit_file(f, tmp_path, "theorem t : True").reason
     f.write_text("theorem t : True := by trivial\n")
-    assert audit_file(f, tmp_path, "theorem t : True := by").ok
+    result = audit_file(f, tmp_path, "theorem t : True := by")
+    assert not result.ok and "PROVER_SKIP_AXIOM_AUDIT" in result.reason
     assert not audit_file(f, tmp_path, "theorem t : False := by").ok
 
 
@@ -70,29 +71,61 @@ def test_audit_that_cannot_run_accepts_nothing(tmp_path: Path) -> None:
         assert not r.ok and "could not run" in r.reason
 
 
-def test_a_proof_by_automation_is_compiled_once(tmp_path: Path, monkeypatch) -> None:
-    compiled = []
+@pytest.mark.parametrize("audit", [audit_file, audit_own, validate.validate_file])
+def test_no_shortcut_for_automation_or_model(tmp_path, monkeypatch, audit, scripted_report):
+    from agent.proofkit import digest
 
-    def compile_file(_project, source, *_) -> leantool.Compiled:
-        compiled.append(source.read_text(encoding="utf-8"))
-        axioms = "[propext, Quot.sound]" if "omega" in compiled[-1] else "[propext, sorryAx]"
-        return leantool.Compiled(True, [{"severity": "info", "line": 9, "col": 0, "text": f"'t' depends on axioms: {axioms}"}])
+    f = tmp_path / "Proof.lean"
+    statement = "theorem t : True := by"
+    original = (prover_loop.HEADER + statement + "\r\n  trivial\r\n").encode()
+    f.write_bytes(original)
+    report = scripted_report(digest(original), digest(validate.checked_inputs(original.decode(), statement)[1]))
+    report.replayed = None
+    calls = []
 
-    monkeypatch.setattr(leantool, "compile_file", compile_file)
+    def examine(text, _root, signature, timeout):
+        calls.append((text.encode(), signature, timeout))
+        return report
+
+    monkeypatch.setattr(validate, "_examine", examine)
+    assert not audit(f, tmp_path, statement, timeout=17).ok
+    assert calls == [(original, statement, 17)]
+    report.replayed = True
+    success = audit(f, tmp_path, statement)
+    assert success.ok and validate.matches_proof(statement, original.decode(), success.evidence)
+    assert not validate.matches_proof(statement, original.decode().replace("\r", ""), success.evidence)
+    assert not validate.matches_proof(statement + " ", original.decode(), success.evidence)
+    report.source_sha256 = digest("different")
+    assert not audit(f, tmp_path, statement).ok
+    report.source_sha256 = digest(original)
+    report.target_matched = False
+    assert not audit(f, tmp_path, statement).ok
+
+    def change(*args):
+        report.target_matched = True
+        f.write_bytes(original.replace(b"True", b"False"))
+        return report
+
+    monkeypatch.setattr(validate, "_examine", change)
+    assert "changed" in audit(f, tmp_path, statement).reason
+
+
+def test_only_the_supplied_statement_can_choose_the_reference_context(tmp_path, monkeypatch):
+    f = tmp_path / "Proof.lean"
+    f.write_text("import Candidate\nopen Candidate\ntheorem t : True := by trivial\n")
+    assert not audit_file(f, tmp_path).ok
     monkeypatch.setattr(leantool, "open_project", lambda _: leantool.Project(tmp_path, {}, "lean"))
-    monkeypatch.setattr(validate, "audit_file", lambda *_a, **_k: validate.ValidationResult(False, "full audit", "", []))
-    f, statement = tmp_path / "P.lean", "theorem t.{u} (α : Type u) (n : ℕ) : n = n := by"
+    contexts = []
 
-    def verdict(text: str) -> str:
-        f.write_text(text, encoding="utf-8")
-        return audit_own(f, tmp_path, statement).reason
+    def compile_spec(_project, source, *args):
+        contexts.append(source.read_text())
+        raise leantool.LeanToolError("unknown name in the expected statement")
 
-    assert verdict(f"{prover_loop.HEADER}{statement}\n  omega\n") == "audit passed"
-    assert compiled[0].endswith("  omega\n\n\n#print axioms t\n") and len(compiled) == 1
-    # Whatever is not clean, or has something in front of the statement, is looked at closely.
-    assert verdict(f"{prover_loop.HEADER}{statement}\n  sorry\n") == "full audit"
-    assert verdict(f"{prover_loop.HEADER}local notation \"ℕ\" => Unit\n{statement}\n  omega\n") == "full audit"
-    assert len(compiled) == 2
+    monkeypatch.setattr(validate.check, "compile_spec", compile_spec)
+    monkeypatch.setattr(validate.check, "verify", lambda *_, spec, **__: spec())
+    for _ in range(2):
+        assert not audit_file(f, tmp_path, "theorem t : True").ok
+    assert contexts == [prover_loop.HEADER + "theorem t : True := by\n  sorry\n"] * 2
 
 
 # ---- with Lean ----

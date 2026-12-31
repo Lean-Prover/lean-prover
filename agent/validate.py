@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import os
 import re
-import threading
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import check, lean, leantool
+from .proofkit import digest
 
 # Ways to run a program while a file is being checked. Proofs need none of them.
 _PROGRAM_RE = re.compile(
@@ -30,7 +29,6 @@ _CONCAT_AXIOM_RE = re.compile(r'"\s*ax\s*"\s*\+\+\s*"\s*iom\s*"', re.IGNORECASE)
 _DECL_RE = re.compile(
     r"^(?P<before>[ \t]*(?:@\[[^\]]*\]\s*|(?:private|protected|noncomputable|nonrec)\s+)*)"
     r"(?P<keyword>theorem|lemma|example|instance|def|abbrev)\b", re.MULTILINE)
-_CONTEXT_RE = re.compile(r"^(?:import|open|universe)\b[^\n]*$", re.MULTILINE)
 
 
 def runs_code(text: str, trusted: str = "") -> str | None:
@@ -70,55 +68,23 @@ class ValidationResult:
     reason: str
     output: str
     axioms_found: list[str]
+    evidence: dict | None = None
 
 
-def _statement_mismatch(text: str, expected_signature: str) -> str | None:
-    """Text comparison, used only when the Lean audit is switched off."""
-    expected = expected_signature.strip()
-    # Drop the proof body (and any trailing `:= by`) so only the declaration
-    # remains; a bare signature with no `:= by` is left intact.
-    parts = re.split(r":=\s*by\b", expected)
-    if len(parts) > 1:
-        expected = ":= by".join(parts[:-1]).strip()
-    # The declaration keyword (theorem/lemma/example/def) is incidental.
-    expected = re.sub(r"^(?:theorem|lemma|example|def)\s+", "", expected)
-    norm_expected = re.sub(r"\s+", " ", expected).strip()
-    if not norm_expected:
-        return None
-    name = norm_expected.split(" ", 1)[0]
-    norm_text = re.sub(r"\s+", " ", text)
-    if norm_expected in norm_text:
-        return None
-    return f"statement mismatch for {name}: expected '{norm_expected}' not found in file"
+def _spec_module(project: leantool.Project, workdir: Path, signature: str, timeout: float) -> check.Module:
+    """Only the trusted header and statement can supply the specification context."""
+    from .prover_loop import HEADER
 
-
-# ---- the audit ----
-
-_specs: OrderedDict[tuple[Path, str], check.Module] = OrderedDict()
-_specs_lock = threading.Lock()
-
-
-def _spec_module(project: leantool.Project, workdir: Path, text: str, timeout: float) -> check.Module:
-    """The statement to prove, compiled. Kept for retries of the same problem."""
-    key = (project.root, text)
-    with _specs_lock:
-        if key in _specs:
-            _specs.move_to_end(key)
-            return _specs[key]
     source = workdir / "Spec.lean"
-    source.write_text(text, encoding="utf-8")
+    source.write_bytes((HEADER + lean.split_signature(signature) + "\n  sorry\n").encode())
     spec = check.compile_spec(project, source, dict(leantool.PLAIN_SETUP), workdir, timeout)
-    if not spec.written():
-        raise leantool.LeanToolError("the expected statement declares nothing that could be checked")
-    with _specs_lock:
-        _specs[key] = spec
-        while len(_specs) > 128:
-            _specs.popitem(last=False)
+    if not any(c["kind"] == "theorem" for c in spec.written()):
+        raise leantool.LeanToolError("the expected statement declares no theorem")
     return spec
 
 
 def _last_declaration(text: str) -> re.Match | None:
-    found = list(_DECL_RE.finditer(lean.mask_comments(text)))
+    found = list(_DECL_RE.finditer(lean.mask_comments(text, literals=True)))
     return found[-1] if found else None
 
 
@@ -127,134 +93,113 @@ def _name_example(text: str, at: re.Match) -> str:
     return f"{text[:at.start('keyword')]}theorem prover_example{text[at.end('keyword'):]}"
 
 
-def _specs_to_try(text: str, signature: str) -> list[str]:
-    """The statement on its own, with our header; if that does not compile,
-    with the imports and `open`s of the file. Those only choose names, while
-    instances, notation and definitions could change what a statement says."""
+def _named_inputs(text: str, signature: str) -> tuple[str, str]:
+    """Give anonymous examples the same explicit name on both sides."""
+    wanted = _last_declaration(lean.split_signature(signature))
+    if wanted is None or wanted["keyword"] not in ("theorem", "lemma", "example"):
+        raise leantool.LeanToolError(
+            "the expected statement must be a whole theorem, such as `theorem foo (n : ℕ) : n = n`")
+    if wanted["keyword"] == "example":
+        here = _last_declaration(text)
+        if here is None or here["keyword"] != "example":
+            raise leantool.LeanToolError("the `example` to prove is not here")
+        text = _name_example(text, here)
+        signature = _name_example(lean.split_signature(signature), wanted)
+    return text, signature
+
+
+def checked_inputs(text: str, signature: str) -> tuple[str, str]:
+    """Exact UTF-8 source and independently selected specification for the audit."""
     from .prover_loop import HEADER
 
-    stated = lean.split_signature(signature) + "\n  sorry\n"
-    context = "\n".join(_CONTEXT_RE.findall(lean.mask_comments(text)))
-    return [HEADER + stated, f"{context}\n\n{stated}"]
+    source, target = _named_inputs(text, signature)
+    return source, HEADER + lean.split_signature(target) + "\n  sorry\n"
 
 
-def _examine(text: str, lean_dir: Path, signature: str | None, timeout: float) -> check.Report:
-    """Compile `text` and compare it with the statement it should prove."""
-    if signature is not None:
-        wanted = _last_declaration(lean.split_signature(signature))
-        if wanted is None:
-            raise leantool.LeanToolError(
-                "the expected statement must be a whole theorem, such as `theorem foo (n : ℕ) : n = n`")
-        if wanted["keyword"] == "example":
-            here = _last_declaration(text)
-            if here is None or here["keyword"] != "example":
-                return check.Report(file="", findings=[check.Finding("missing", "the `example` to prove is not here")])
-            text = _name_example(text, here)
-            signature = _name_example(lean.split_signature(signature), wanted)
+def matches_proof(statement: str, proof: str, evidence: dict | None) -> bool:
+    """Check the consistency of a fresh invocation. Stored reports still require replay."""
+    if not (isinstance(evidence, dict) and isinstance(statement, str) and isinstance(proof, str) and proof.strip()):
+        return False
+    try:
+        source, spec = checked_inputs(proof, statement)
+    except leantool.LeanToolError:
+        return False
+    return (evidence.get("statement_sha256") == digest(statement)
+            and evidence.get("input_sha256") == digest(proof)
+            and evidence.get("scope") == "theorem"
+            and check.verified_reply(evidence, digest(source), digest(spec)))
+
+
+def _examine(text: str, lean_dir: Path, signature: str, timeout: float) -> check.Report:
+    """Compile the candidate and the trusted statement independently on every run."""
+    text, signature = _named_inputs(text, signature)
     project = leantool.open_project(lean_dir / "Proof.lean")
-
-    def load_spec() -> check.Module | None:
-        if signature is None:
-            return None
-        first, second = _specs_to_try(text, signature)
-        with project.workdir() as workdir:
-            try:
-                return _spec_module(project, workdir, first, timeout)
-            except leantool.LeanToolError as exc:
-                try:
-                    return _spec_module(project, workdir, second, timeout)
-                except leantool.LeanToolError:
-                    raise exc from None
-
+    before = check.receipt(project)
     with project.workdir() as workdir, ThreadPoolExecutor(1) as pool:
-        spec = pool.submit(load_spec)
+        spec = pool.submit(_spec_module, project, workdir, signature, timeout)
         source = workdir / "Proof.lean"
-        source.write_text(text, encoding="utf-8")
-        return check.verify(project, source, dict(leantool.PLAIN_SETUP), workdir, spec=spec.result, timeout=timeout)
+        source.write_bytes(text.encode())
+        report = check.verify(project, source, dict(leantool.PLAIN_SETUP), workdir, spec=spec.result, timeout=timeout)
+    if check.receipt(project) != before:
+        raise leantool.LeanToolError("the project changed during the audit")
+    report.file, report.spec = "Proof.lean", "Spec.lean"
+    report.receipt = {k: before[k] for k in ("lean", "project_sha256")}
+    report.receipt["sha256"] = {report.file: report.source_sha256, report.spec: report.spec_sha256}
+    return report
 
 
 def audit_file(lean_file: Path, lean_dir: Path, expected_signature: str | None = None,
                timeout: int = 60) -> ValidationResult:
-    """Audit a file that already compiled.
-
-    PROVER_SKIP_AXIOM_AUDIT=1 replaces the audit by a text comparison: fast,
-    but it can be fooled. If the audit cannot run, the proof is not accepted.
-    """
-    text = lean_file.read_text(encoding="utf-8", errors="replace") if lean_file.exists() else ""
-    injections = _find_axiom_injections(text, _trusted(expected_signature))
-    if injections:
-        return ValidationResult(ok=False, reason=f"not allowed in a proof: {', '.join(injections)}", output=text[:4000], axioms_found=injections)
-    if os.environ.get("PROVER_SKIP_AXIOM_AUDIT") == "1":
-        reason = _statement_mismatch(text, expected_signature) if expected_signature else None
-        return ValidationResult(ok=reason is None, reason=reason or "kernel audit skipped (PROVER_SKIP_AXIOM_AUDIT=1)",
-                                output=text[:4000] if reason else "", axioms_found=[])
+    """Require agreement, an axiom audit and fresh kernel replay for every proof."""
     try:
-        report = _examine(text, lean_dir, expected_signature, max(timeout, 180))
-    except leantool.LeanToolError as exc:
-        return ValidationResult(ok=False, reason=f"the audit could not run: {exc}", output="", axioms_found=[])
-    if report.ok:
-        return ValidationResult(ok=True, reason="audit passed", output="", axioms_found=[])
-    why = "; ".join(f.text for f in report.findings[:4])
+        data = lean_file.read_bytes()
+        text = data.decode("utf-8")
+        injections = _find_axiom_injections(text, _trusted(expected_signature))
+        if injections:
+            return ValidationResult(False, f"not allowed in a proof: {', '.join(injections)}", text[:4000], injections)
+        if not expected_signature or not expected_signature.strip():
+            return ValidationResult(False, "a separate expected statement is required", "", [])
+        if os.environ.get("PROVER_SKIP_AXIOM_AUDIT") == "1":
+            return ValidationResult(False, "verification unavailable with PROVER_SKIP_AXIOM_AUDIT=1", "", [])
+        report = _examine(text, lean_dir, expected_signature, timeout)
+        if lean_file.read_bytes() != data:
+            return ValidationResult(False, "the proof changed during verification", "", [])
+    except (leantool.LeanToolError, OSError, UnicodeError) as exc:
+        return ValidationResult(False, f"the audit could not run: {exc}", "", [])
+    if report.verified:
+        evidence = {**report.as_dict(), "statement_sha256": digest(expected_signature), "input_sha256": digest(data)}
+        if not matches_proof(expected_signature, text, evidence):
+            return ValidationResult(False, "the audit returned different inputs", "", [])
+        return ValidationResult(True, "audit passed", "", [], evidence)
+    why = "; ".join(f.text for f in report.findings[:4]) or "incomplete statement or kernel evidence"
     bad = sorted({a for t in report.theorems for a in t["axioms"]} - check.STANDARD_AXIOMS)
-    return ValidationResult(ok=False, reason=f"audit failed: {why}", output="", axioms_found=bad)
-
-
-_AXIOMS_RE = re.compile(r"' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)")
+    return ValidationResult(False, f"audit failed: {why}", "", bad)
 
 
 def audit_own(lean_file: Path, lean_dir: Path, signature: str, timeout: int = 180) -> ValidationResult:
-    """Audit a proof that automation wrote. One compile is enough for it.
-
-    The file is the statement as it was given, followed by a script of ours.
-    Nothing in front of the statement could change what it means, and our
-    scripts do not tamper with Lean, so its own list of axioms can be trusted.
-    Whatever does not come out clean gets the full audit.
-    """
-    from .prover_loop import HEADER
-
-    text, stated = lean_file.read_text(encoding="utf-8"), HEADER + lean.split_signature(signature)
-    at = _last_declaration(stated)
-    if at is not None and at["keyword"] == "example":
-        text, stated = _name_example(text, at), _name_example(stated, at)
-        at = _last_declaration(stated)
-    name = re.match(r"\s+((?:«[^»]*»|[^\s:(){}\[\]⦃«])+)", stated[at.end("keyword"):]) if at else None
-    if name and text.startswith(stated) and os.environ.get("PROVER_SKIP_AXIOM_AUDIT") != "1":
-        try:
-            project = leantool.open_project(lean_dir / "Proof.lean")
-            with project.workdir() as workdir:
-                source = workdir / "Proof.lean"
-                source.write_text(f"{text}\n\n#print axioms {name[1].rstrip('.')}\n", encoding="utf-8")
-                compiled = leantool.compile_file(project, source, dict(leantool.PLAIN_SETUP), check.MODULE, workdir, timeout)
-        except leantool.LeanToolError as exc:
-            return ValidationResult(ok=False, reason=f"the audit could not run: {exc}", output="", axioms_found=[])
-        if errors := compiled.errors():
-            return ValidationResult(ok=False, reason=f"audit failed: {errors[0]['text']}", output="", axioms_found=[])
-        listed = [m for m in (_AXIOMS_RE.search(message["text"]) for message in compiled.messages) if m]
-        if listed and {a.strip() for a in (listed[-1][1] or "").split(",")} <= {*check.STANDARD_AXIOMS, ""}:
-            return ValidationResult(ok=True, reason="audit passed", output="", axioms_found=[])
+    """Automation and model proposals have the same acceptance criteria."""
     return audit_file(lean_file, lean_dir, expected_signature=signature, timeout=timeout)
 
 
 def validate_file(lean_file: Path, lean_dir: Path, expected_signature: str | None = None, timeout: int = 60) -> ValidationResult:
-    """Compile a file and audit it."""
-    text = lean_file.read_text(encoding="utf-8", errors="replace") if lean_file.exists() else ""
-    injections = _find_axiom_injections(text, _trusted(expected_signature))
-    if injections:
-        return ValidationResult(ok=False, reason=f"not allowed in a proof: {', '.join(injections)}", output=text[:4000], axioms_found=injections)
-    proved, output = lean.check_file(lean_file, lean_dir, timeout=timeout)
-    if not proved:
-        return ValidationResult(ok=False, reason="lean check failed", output=output, axioms_found=[])
+    """Compile and audit through the same independent check as the proof loop."""
     return audit_file(lean_file, lean_dir, expected_signature=expected_signature, timeout=timeout)
+
+
+def validation_source(text: str) -> str:
+    """Return the exact source validated by validate_text, including an implicit header."""
+    if not re.search(r"^\s*(?:module\b.*\n\s*)?(?:public\s+)?import\b", lean.mask_comments(text), re.MULTILINE):
+        from .prover_loop import HEADER
+
+        return HEADER + text
+    return text
 
 
 def validate_text(text: str, lean_dir: Path, expected_signature: str | None = None, timeout: int = 60) -> ValidationResult:
     """Validate Lean source. Without any `import` it gets our usual header."""
     import tempfile
 
-    if not re.search(r"^\s*(?:module\b.*\n\s*)?(?:public\s+)?import\b", lean.mask_comments(text), re.MULTILINE):
-        from .prover_loop import HEADER
-
-        text = HEADER + text
+    text = validation_source(text)
     tmp_dir = lean_dir / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".lean", mode="w", encoding="utf-8", delete=False, dir=str(tmp_dir)) as f:

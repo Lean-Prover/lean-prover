@@ -54,28 +54,62 @@ priv fn stream_probe(raw: str) -> str {
     if !finished { "incomplete" } else if !content { "empty response" } else { "ok" }
 }
 
+priv fn probe_tactic(tactic: str) -> bool {
+    tactic == "rfl" || tactic == "decide" || tactic == "simp" || tactic == "omega"
+}
+
 priv fn repair_probe(r: Route) -> std.json.Value needs { Runtime } fails { Problem } {
-    let sig = "theorem probe_repair : 2 + 1 = 3 := by"
+    let target = "probe_repair"
+    let sig = "import Init\ntheorem $target : (2 : Nat) + 1 = 3 := by"
     let seed = "$sig\n  exact True.intro\n"
     let p = open_project("", 60)?
     defer discard_dir(p.dir)
     let errors = compile(p, p.dir, seed)?
-    if !errors.any({ m => text(m, "severity") == "error" }) { fail problem("seed was not rejected") }
+    let seed_failed = object([("status", string("seed check failed")), ("verified", boolean(false)),
+        ("seed_rejected", boolean(false)), ("model_calls", number(0))])
+    let mismatch = false
+    for m in errors {
+        if text(m,"severity") != "error" { continue }
+        if count(m,"line") != 3 || !text(m,"text").lower().contains("type mismatch") {
+            return seed_failed
+        }
+        mismatch = true
+    }
+    if !mismatch { return seed_failed }
     let budget = Budget {}
     let prompt = "$seed\nThe proof has type True. Give one tactic proving 2 + 1 = 3. Choose rfl, decide, simp or omega."
     let reply = complete(p, r, prompt, mut budget, "Repair a Lean 4 proof.")?
-    let tactic = extract_tactics(reply)?
-    let allowed: Vec<str> = ["rfl", "decide", "simp", "omega"]
-    let ok = false
-    if allowed.contains(tactic) {
-        let verified = verify(p, "Probe.lean", "$sig\n  $tactic\n", .Some("$sig\n  sorry\n"))?
-        ok = verified.ok && !verified.theorems.is_empty()
+    let usage = object([("seed_rejected", boolean(true)), ("model_calls", number(budget.calls)),
+        ("pricing_status", string(price_state(budget))), ("cost_usd", price_total(budget)),
+        ("tokens", number(budget.input + budget.output))])
+    let tactic = extract_tactics(reply) ?? ""
+    if !probe_tactic(tactic) {
+        return merged(usage, object([("status", string("unexpected tactic")), ("verified", boolean(false))]))
     }
-    object([("status", string(if ok { "ok" } else { "repair failed" })), ("seed_rejected", boolean(true)),
-            ("tokens", number(budget.input + budget.output)), ("verified", boolean(ok))])
+    let source = "$sig\n  $tactic\n"
+    let reference = "$sig\n  sorry\n"
+    let identity = merged(usage, object([("tactic", string(tactic)), ("target", string(target)),
+        ("source_sha256", string(digest(source))), ("spec_sha256", string(digest(reference)))]))
+    let .Ok(report) = (try verify(p, "Probe.lean", source, .Some(reference))) else {
+        return merged(identity, object([("status", string("checker unavailable")), ("verified", boolean(false))]))
+    }
+    let matched = report.target_matched && report.theorem_targets.len() == 1 && report.theorem_targets[0] == target
+    let ok = matched && certified_theorem(encode(report),source) &&
+        text(report.certificate,"spec_sha256") == text(identity,"spec_sha256")
+    let missing = report.audit_ok && report.replayed.is_none()
+    let status = if ok { "ok" } else if missing || report.findings.any({ f => f.kind == "unavailable" ||
+        f.kind == "timed_out" || f.kind == "disabled" }) { "checker unavailable" } else { "repair failed" }
+    merged(identity, object([("status", string(status)), ("verified", boolean(ok)),
+        ("target_matched", boolean(matched)), ("audited", boolean(report.audit_ok)),
+        ("replayed", encode(report.replayed))]))
 }
 
 priv fn live_checks(r: Route, repair: bool, ready: bool) -> std.json.Value needs { Runtime } {
+    if repair && !ready {
+        return object([("discovery",string("skipped")),("listed",.Null),("completion",string("skipped")),
+                       ("streaming",string("skipped")),("tools",string("skipped")),
+                       ("repair",object([("status",string("blocked")),("verified",boolean(false))]))])
+    }
     let ids = list_models(r) ?? []
     let seen = if ids.is_empty() { std.json.Value.Null } else { boolean(ids.contains(r.model)) }
     let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"

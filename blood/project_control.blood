@@ -59,8 +59,9 @@ priv fn export_steps(tasks: Vec<std.json.Value>, out: str, timeout: u64) needs {
     for task in tasks {
         let check = field(task, "check")
         if text(task, "split") != "train" || !has_key(task, "path") || has_key(task, "candidate") ||
-           has_key(task, "staged_imports") || text(task, "status") != "verified" || !flag(check, "replayed") { continue }
+           has_key(task, "staged_imports") || text(task, "status") != "verified" { continue }
         let path = project_file(root, text(task, "path"))?
+        if !certified(check, read(path)?) { continue }
         let traces = steps(Target { path: path.clone() }, timeout)?
         if digest(read(path)?) != text(task, "path_sha256") { fail problem("source changed while exporting") }
         let rec = field(check, "receipt")

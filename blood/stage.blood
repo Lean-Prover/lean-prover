@@ -83,7 +83,7 @@ priv fn stage_files(p: Project, entries: Vec<Entry>, modules: Vec<str>, workspac
         staged.vars.insert("LEAN_PATH", if prior.is_empty() { overlay.clone() } else { "$overlay:$prior" })
         let unchanged = patch.original == patch.source
         let report = verify_pair(staged, reference, patch.path, patch.source, .Some(patch.original.clone()), true, false, unchanged, change)?
-        if !report.ok {
+        if !comparison_passed(report) {
             return object([("ok", boolean(false)), ("written", boolean(false)), ("failed_path", string(patch.path)),
                            ("error", string("verification failed for $name")), ("check", encode(report))])
         }

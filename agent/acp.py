@@ -92,6 +92,7 @@ def _handle_prompt(sid: str, text: str, state: dict) -> str:
         _agent_chunk(sid, mid, "error: empty prompt")
         return "end_turn"
     from .mcp import _validate_args
+    from .prover_loop import proof_outcome
 
     if os.getenv("PROVER_SKIP_AXIOM_AUDIT") == "1":
         _agent_chunk(sid, mid, "error: agent verification requires axiom auditing")
@@ -124,10 +125,10 @@ def _handle_prompt(sid: str, text: str, state: dict) -> str:
         return "cancelled"
     if error := getattr(r, "error", None):
         _agent_chunk(sid, mid, f"error: {error}")
-    elif r.proved:
+    elif proof_outcome(r, text) == "verified":
         _agent_chunk(sid, mid, "PROVED ∎\n\n" + (r.proof or ""))
-    elif refutation := getattr(r, "refutation", None):
-        _agent_chunk(sid, mid, "REFUTED\n\n" + (refutation.get("lean") or events.counterexample(refutation)))
+    elif proof_outcome(r, text) == "refuted":
+        _agent_chunk(sid, mid, "REFUTED\n\n" + r.refutation["lean"])
     else:
         goals = getattr(r, "open_goals", "")
         unit = "step" if r.steps == 1 else "steps"

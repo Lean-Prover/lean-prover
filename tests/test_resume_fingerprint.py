@@ -17,13 +17,12 @@ STATEMENT = "theorem identity (n : Nat) : n = n := by sorry"
 
 
 @pytest.fixture
-def recorded(monkeypatch, tmp_path):
+def recorded(monkeypatch, tmp_path, scripted_audit):
     root = tmp_path / "private-project"
     root.mkdir()
     monkeypatch.setenv("PROVER_LEAN_DIR", str(root))
     monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("PROVER_SESSIONS_DIR", str(tmp_path / "sessions"))
-    monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")
     monkeypatch.setenv("PROVER_AUTOMATION", "0")
     monkeypatch.setenv("PROVER_RETRIEVE", "0")
     monkeypatch.setenv("PROVER_MODEL", "scripted")

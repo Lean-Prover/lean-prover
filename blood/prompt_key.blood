@@ -1,0 +1,76 @@
+// This buffer never touches the composer, history, hooks, clipboard, or the
+// renderer's cached rows. The dialog shows only a fixed occupancy indicator.
+namespace prover
+
+priv struct HiddenInput {
+    route: Route, storage: str, requested: str, value: str = "", invalid: bool = false,
+}
+
+priv fn begin_key(mut ui: Screen, t: Terminal, args: str) needs { Runtime } fails { Problem } {
+    let argv: Vec<str> = ["providers"]
+    argv.append_move(args.split_whitespace())
+    let cli = parse_cli(argv)?
+    if t.opts.offline { cli.options.insert("offline","1") }
+    let r = provider_key_route(cli)?
+    let requested = opt(cli,"key-store")
+    let mode = storage_mode(requested)?
+    let path = if r.name == "llama.cpp" && !r.custom.is_object() { credentials_path() } else { key_file() }
+    if requested.is_empty() && has_key(field(config_object(path)?,r.name),"keyring") {
+        mode = "keyring"
+        let _ = client_path("secret-tool")?
+    }
+    ui.prompt.secret = .Some(HiddenInput { route:r,storage:mode,requested })
+    ui.prompt.previous = []
+    ui.notice = ""
+}
+
+priv fn type_key(mut ui: Screen, t: Terminal, key: Key) needs { Runtime } fails { Problem } {
+    let .Some(form) = std.mem.replace(mut ui.prompt.secret,.None) else { return }
+    match key.name {
+        "Escape" | "Ctrl-C" | "Ctrl-D" => { ui.notice = "Key entry cancelled"; return },
+        "Ctrl-L" => { ui.prompt.previous = [] },
+        "Ctrl-U" => { form.value = ""; form.invalid = false },
+        "Backspace" => {
+            if !form.value.is_empty() { form.value = form.value[0..form.value.len()-1].clone() }
+        },
+        "Enter" | "Ctrl-J" => {
+            if !form.invalid && !form.value.is_empty() {
+                let current = provider_route(form.route.name,"",t.opts.offline)?
+                if endpoint_scope(current) != endpoint_scope(form.route) {
+                    fail problem("endpoint changed. Reopen the provider before saving a key")
+                }
+                store_key(form.route,form.value,form.requested)?
+                ui.notice = "API key saved for this endpoint"
+                return
+            }
+        },
+        "Text" | "Paste" => {
+            let part = if key.name == "Paste" { key.value.trim() } else { key.value.clone() }
+            if form.value.len()+part.len() > 16384 || (try validate_key(part)).is_err() {
+                form.value = ""
+                form.invalid = true
+            } else if !form.invalid { form.value.push(part) }
+        },
+        "TooLong" => { form.invalid = true; form.value = "" },
+        _ => {},
+    }
+    ui.prompt.secret = .Some(move form)
+}
+
+priv fn draw_key(mut frame: PromptCanvas, ui: Screen, t: Terminal) {
+    let .Some(form) = ui.prompt.secret else { return }
+    let w = std.num.min(ui.cols-4,72u64)
+    let x = (ui.cols-w)/2+1
+    let y = (ui.rows-7)/2+1
+    for i in 0..7u64 { draw(mut frame,ui,t,y+i,x,w,"sidebar","") }
+    draw(mut frame,ui,t,y,x+2,w-4,"section","API key  ·  ${form.route.name}")
+    draw(mut frame,ui,t,y+1,x+2,w-4,"sidebar",origin_of(form.route.base))
+    let hint = if form.invalid { "Invalid key  ·  ctrl+u reset" }
+               else if form.value.is_empty() { "Type or paste key  ·  hidden" } else { "Key entered  ·  hidden" }
+    draw(mut frame,ui,t,y+3,x+1,w-2,"prompt","  $hint")
+    let location = if form.storage == "keyring" { "Desktop keyring" } else { "Private file  ·  mode 0600" }
+    draw(mut frame,ui,t,y+5,x+2,w-4,"subtle",location)
+    let keys = if w < 48 { "enter save   esc cancel" } else { "enter save   ctrl+u clear   esc cancel" }
+    draw(mut frame,ui,t,y+6,x+2,w-4,"subtle",keys)
+    frame.cursor.push("\x1b[${y+3};${x+2}H\x1b[?25h")
+}

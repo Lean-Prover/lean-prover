@@ -37,13 +37,56 @@ def test_config_formats(capsys, tmp_path):
         item = next(iter(doc.values()))["lean-prover"]
         argv = item.get("args", item["command"])
         assert str(tmp_path) in argv and "--offline" in argv
-        assert ("--no-model" in argv) == (name != "acp")
+        assert "--no-model" in argv
         assert "never-export-this" not in raw
     run("connect", "mcp", "--use-model", "--provider", "anthropic", "--model", "test-model")
     argv = json.loads(capsys.readouterr().out)["mcpServers"]["lean-prover"]["args"]
     assert argv[-4:] == ["--provider", "anthropic", "--model", "test-model"]
-    assert "--no-model" not in argv
+    assert "--no-model" not in argv and "--use-model" in argv
     assert "PROVER_PROVIDER" not in os.environ or os.environ["PROVER_PROVIDER"] != "anthropic"
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", " On "])
+def test_live_session_effect_follows_recorder(value, monkeypatch, tmp_path):
+    from agent.session.flat import Session
+
+    folder = tmp_path / "disabled"
+    monkeypatch.setenv("PROVER_SESSIONS_DIR", str(folder))
+    monkeypatch.setenv("PROVER_NO_SESSIONS", value)
+    assert not Session().open()
+    assert not folder.exists()
+    for tool in sdk._server_capabilities()["tools"]:
+        assert tool["_meta"]["effects"] == tool["effects"]
+        assert "session" not in tool["effects"]
+    monkeypatch.setenv("PROVER_NO_SESSIONS", "0")
+    assert {t["name"] for t in sdk._server_capabilities()["tools"] if "session" in t["effects"]} == {
+        "prove_theorem", "benchmark_score"
+    }
+
+
+@pytest.mark.parametrize("command", ["mcp", "rpc", "acp"])
+def test_agent_launch_does_not_inherit_model_permission(command, monkeypatch):
+    monkeypatch.setenv("PROVER_MODEL", "interactive")
+    monkeypatch.delenv("PROVER_OFFLINE", raising=False)
+    parser = _build_parser()
+    with _run_options(parser.parse_args([command])):
+        assert os.environ["PROVER_NO_MODEL"] == os.environ["PROVER_OFFLINE"] == "1"
+        catalog = rpc._handle_frame({"type": "capabilities"})
+        tools = mcp._handle_message({"id": 2, "method": "tools/list"})["result"]["tools"]
+        assert catalog["tools"] == tools
+        for item in tools:
+            if item["name"] in ("prove_theorem", "benchmark_score", "fill_gaps"):
+                constraint = item["inputSchema"]["properties"]["use_model"]
+                assert constraint["enum"] == [False] and constraint["default"] is False
+                assert not {"model", "optional_model"}.intersection(item["effects"])
+        assert all("enum" not in t["inputSchema"]["properties"].get("use_model", {})
+                   for t in sdk.capabilities()["tools"])
+    assert "PROVER_NO_MODEL" not in os.environ and "PROVER_OFFLINE" not in os.environ
+    with _run_options(parser.parse_args([command, "--use-model"])):
+        assert "PROVER_NO_MODEL" not in os.environ
+    monkeypatch.setenv("PROVER_NO_MODEL", "yes")
+    with pytest.raises(ValueError, match="conflicts"), _run_options(parser.parse_args([command, "--model", "override"])):
+        pytest.fail("unauthorized model request")
 
 
 def test_launch_real_external_server(capsys):
@@ -93,13 +136,51 @@ def test_sdk_preserves_arguments_and_cancellation(monkeypatch, tmp_path):
         assert "outside workspace" in sdk.check(name, workspace=root)["error"]
     assert "outside workspace" in sdk.check("T.lean", against="../Other.lean", workspace=root)["error"]
     monkeypatch.setenv("PROVER_NO_MODEL", "1")
-    assert not sdk.prove("theorem t : True")["ok"]
+    assert not sdk.prove("theorem t : True", use_model=True)["ok"]
 
 
-def test_verified_proof_requires_same_statement(monkeypatch):
+@pytest.mark.parametrize("disabled", ["1", "true", "on", "yes"])
+def test_agent_model_requests_are_explicit(monkeypatch, disabled):
+    steps = []
+
+    def prove(statement, *, max_steps, **kw):
+        steps.append(max_steps)
+        return Result(statement=statement, proved=False, steps=0, seconds=0.1)
+
+    monkeypatch.setattr("agent.loop.prove", prove)
+    monkeypatch.setenv("PROVER_MODEL", "configured")
+    statement = "theorem t : True"
+    for name in ("prove_theorem", "benchmark_score"):
+        options = {"statement": statement} if name == "prove_theorem" else {"limit": 1}
+        assert sdk.call(name, options)["ok"] and steps[-1] == 0
+        assert sdk.call(name, {**options, "use_model": True, "max_steps": 7})["ok"] and steps[-1] == 7
+        with monkeypatch.context() as disabled_models:
+            disabled_models.setenv("PROVER_NO_MODEL", disabled)
+            assert not sdk.call(name, {**options, "use_model": True})["ok"]
+    assert sdk.prove(statement)["ok"] and steps == [0, 7, 0, 7, 0]
+
+
+def test_validate_proof_returns_checked_source_and_original_request(scripted_audit):
+    from agent.validate import validation_source
+
+    statement = "theorem t : True"
+    code = statement + " := by trivial"
+    reply = sdk.call("validate_proof", {"statement": statement, "lean_code": code})
+    assert reply["ok"], reply
+    evidence = reply["result"]
+    assert evidence["verified"] and evidence["input_sha256"] == operations.digest(code)
+    assert evidence["check"]["source_sha256"] == operations.digest(validation_source(code))
+    assert evidence["check"]["input_sha256"] == evidence["check"]["source_sha256"]
+    assert evidence["statement_sha256"] == evidence["check"]["statement_sha256"] == operations.digest(statement)
+    assert not sdk.call("validate_proof", {"lean_code": code})["ok"]
+
+
+def test_verified_proof_requires_same_statement(monkeypatch, scripted_audit):
     def prove(statement, **kw):
         assert kw["max_steps"] == 0 and kw["notes"] == "try simp"
-        return Result(statement=statement, proved=True, steps=0, seconds=0.1, proof="by trivial")
+        proof = statement + " := by trivial"
+        return Result(statement=statement, proved=True, steps=0, seconds=0.1, proof=proof,
+                      check=scripted_audit(statement, proof))
 
     monkeypatch.setattr("agent.loop.prove", prove)
     s = "theorem t : True"
@@ -203,7 +284,7 @@ def test_cooperative_budget(monkeypatch):
         return Result(statement=statement, proved=False, steps=1, seconds=0.1, stopped=True)
 
     monkeypatch.setattr("agent.loop.prove", prove)
-    result = sdk.prove("theorem t : True", token_budget=8)
+    result = sdk.prove("theorem t : True", use_model=True, token_budget=8)
     assert result["ok"] and result["result"]["termination"] == "token_budget"
     assert result["result"]["outcome"] == "unresolved"
 
@@ -245,25 +326,46 @@ def test_connection_file_check_does_not_cross_workspace(tmp_path):
         run("connect", "claude", "--against", "Outside.lean")
 
 
-@pytest.mark.parametrize("accepted", [False, True])
-def test_connection_check_reports_proof_verdict_separately(monkeypatch, capsys, accepted):
+@pytest.mark.parametrize("against", [False, True])
+@pytest.mark.parametrize("mode", ["diagnostic", "accepted", "wrong_spec", "stale", "replaced", "partial", "unavailable"])
+def test_connection_check_reports_proof_verdict_separately(monkeypatch, capsys, mode, against, scripted_report):
     import subprocess
 
-    Path("Main.lean").touch()
+    source = "theorem t : True := trivial\r\n"
+    original = "theorem t : True := by sorry"
+    Path("Main.lean").write_bytes(source.encode())
+    Path("Spec.lean").write_text(original)
+    accepted = mode == "accepted"
 
     def probe(argv, input, **kw):
         assert "--no-model" in argv
         frames = [json.loads(line) for line in input.splitlines()]
-        assert frames[-1]["params"] == {"name": "check_file", "arguments": {"path": "Main.lean"}}
-        payload = {"ok": accepted}
+        args = {"against": "Spec.lean"} if against else {"base_sha256": operations.digest(source), "source": source}
+        assert frames[-1]["params"] == {"name": "check_file" if against else "review_patch",
+                                       "arguments": {"path": "Main.lean", **args}}
+        if mode == "stale":
+            Path("Main.lean").write_text("changed")
+        if mode == "replaced":
+            path = Path("Spec.lean" if against else "Main.lean")
+            replacement = Path("replacement.lean")
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        spec = "0"*64 if mode == "wrong_spec" else operations.digest(original if against else source)
+        report = scripted_report(operations.digest(source), spec).as_dict()
+        report.update(replayed=mode != "unavailable", partial=mode == "partial")
+        if mode == "diagnostic":
+            report = {"ok": True}
+        payload = report if against else {"ok": True, "check": report, "base_sha256": operations.digest(source)}
         responses = [{"serverInfo": {}, "protocolVersion": "test"}, {"tools": mcp.TOOLS}, {},
                      {"content": [{"text": json.dumps(payload)}], "structuredContent": payload, "isError": False}]
         return subprocess.CompletedProcess(argv, 0, stdout="\n".join(
             json.dumps({"id": i, "result": r}) for i, r in enumerate(responses, 1)))
 
     monkeypatch.setattr(subprocess, "run", probe)
-    assert run("connect", "claude", "--check-file", "Main.lean") == (0 if accepted else 1)
+    opts = ["--against", "Spec.lean"] if against else []
+    assert run("connect", "claude", "--check-file", "Main.lean", *opts) == (0 if accepted else 1)
     result = json.loads(capsys.readouterr().out)
+    assert result["scope"] == ("against" if against else "file_snapshot")
     assert result["ok"] and result["verified"] is accepted
 
 

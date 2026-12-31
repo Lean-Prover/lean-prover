@@ -1,0 +1,221 @@
+// Provider records contain routing data only. Stored credentials have their own endpoint scope.
+namespace prover
+
+priv fn provider_identifier(name: str) fails { Problem } {
+    if name.is_empty() || name.len() > 80 { fail problem("expected a short provider name") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(i > 0 && (b == 45 || b == 46 || b == 95)) {
+            fail problem("use letters, digits, dash, dot or underscore in provider names")
+        }
+    }
+}
+
+priv fn provider_variable(name: str) fails { Problem } {
+    if name.is_empty() || name.len() > 256 || std.text.is_ascii_digit(name.byte(0)) { fail problem("expected an environment variable name") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 95 { fail problem("--env-key takes a variable name only") }
+    }
+}
+
+priv fn endpoint_kind(requested: str, url: str) -> str fails { Problem } {
+    let path = url.clone()
+    while path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    let inferred = if path == origin_of(path) { "" }
+                   else if path.ends_with("/messages") { "anthropic" }
+                   else if path.ends_with("/responses") { "openai_responses" }
+                   else if path.ends_with("/chat/completions") { "openai_compatible" } else { "" }
+    let kind = match requested {
+        "" => if inferred.is_empty() { "openai_compatible" } else { inferred.clone() },
+        "openai" | "openai_compatible" => "openai_compatible",
+        "responses" | "openai_responses" => "openai_responses",
+        "anthropic" => "anthropic",
+        _ => fail problem("choose openai, responses or anthropic for --kind"),
+    }
+    if !inferred.is_empty() && inferred != kind { fail problem("the endpoint path and --kind disagree") }
+    kind
+}
+
+priv fn endpoint_entry(cli: Cli, offline: bool) -> std.json.Value fails { Problem } {
+    let name = cli.args[1]
+    provider_identifier(name)?
+    if presets().contains(name) { fail problem("choose a new name for a custom endpoint") }
+    let url = opt(cli, "url")
+    if url.is_empty() || url.len() > 2048 { fail problem("providers add requires --url URL") }
+    let kind = endpoint_kind(opt(cli, "kind"), url)?
+    let _ = normalized_base(url, kind, offline)?
+    let data = object([("name", string(name)), ("kind", string(kind)), ("base_url", string(url)), ("auth_scope", string("endpoint"))])
+    if has(cli, "env-key") {
+        if has(cli, "key") { fail problem("choose --env-key VARIABLE or --key -") }
+        let variable = opt(cli, "env-key")
+        provider_variable(variable)?
+        data = merged(data, object([("env_key", string(variable))]))
+    }
+    data
+}
+
+priv fn save_endpoint(entry: std.json.Value) needs { Runtime } fails { Problem } {
+    let path = provider_path()
+    let name = text(entry, "name")
+    mkdir(parent(path))?
+    may_write(path)?
+    try {
+        let fd = std.sys.Fs.open(parent(path), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let data = config_object(path)?
+        if !has_key(data, "providers") && has_key(data, "profiles") {
+            fail problem("the provider file contains legacy profiles. Use a separate PROVER_PROVIDERS_PATH")
+        }
+        if provider_entries()?.any({ e => text(e, "name") == name }) {
+            fail problem("provider already exists. Use providers use, providers key or a different name")
+        }
+        let rows = elements(data.get("providers") ?? array([]))?
+        rows.push(entry.clone())
+        let after = merged(data, object([("providers", array(move rows))]))
+        if !exists(path) && env("PROVER_PROVIDERS_PATH").is_empty() {
+            after = merged(after, object([("include_model_providers", boolean(true))]))
+        }
+        write_mode(path, "${after.encode()}\n", 384)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the provider configuration directory"),
+        _ => ?
+    }
+}
+
+priv fn provider_model(model: str) fails { Problem } {
+    if model.is_empty() || model.len() > 256 || !safe_header_value(model) || model.starts_with("-") ||
+       model.contains("@") || model.contains(" ") { fail problem("use --model with a single model ID") }
+}
+
+priv fn selected_profiles(store: std.json.Value, name: str, model: str) -> std.json.Value fails { Problem } {
+    provider_model(model)?
+    let profiles = elements(store.get("profiles") ?? array([]))?
+    let found = false
+    for row in profiles {
+        if text(row, "name").is_empty() { fail problem("invalid saved model profile") }
+        if text(row, "name") != model { continue }
+        if found || text(row, "provider") != name {
+            fail problem("another provider already has this model profile. Select it for one run with --provider and --model")
+        }
+        found = true
+    }
+    if !found { profiles.push(object([("name", string(model)), ("provider", string(name))])) }
+    merged(store, object([("active", string(model)), ("profiles", array(move profiles))]))
+}
+
+priv fn activate_provider(name: str, model: str) needs { Runtime } fails { Problem } {
+    let path = "${configuration()}/models.json"
+    mkdir(parent(path))?
+    may_write(path)?
+    try {
+        let fd = std.sys.Fs.open(parent(path), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let data = selected_profiles(config_object(path)?, name, model)?
+        write_mode(path, "${data.encode()}\n", 384)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the model configuration directory"),
+        _ => ?
+    }
+}
+
+// Read outside command handling and terminal history, with echo disabled.
+priv fn hidden_provider_key(r: Route) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { Problem } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail problem("use an interactive terminal or pipe a key to prover login NAME --key -")
+    }
+    try {
+        let fd = std.sys.Fs.open("/dev/stdin", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let mode = std.sys.Tty.raw_mode(fd)?
+        defer { std.sys.Tty.restore(fd, mode) ?? () }
+        std.sys.Stdio.write_err_bytes("API key for ${r.name} (${origin_of(r.base)}), hidden. Enter to save or Esc to cancel\r\n")?
+        defer { std.sys.Stdio.write_err_bytes("\r\n") ?? () }
+        let key = ""
+        loop {
+            let input = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in_max(mut input, 1)? != 1 { fail problem("key entry cancelled") }
+            let b = input.view_of()[0]
+            if b == 13 || b == 10 { break }
+            if b == 27 || b == 3 || b == 4 { fail problem("key entry cancelled") }
+            if b == 8 || b == 127 {
+                if !key.is_empty() { key = key[0..key.len()-1].clone() }
+            } else if b == 21 { key = "" }
+            else if b <= 32 || b >= 127 || key.len() >= 16384 { fail problem("invalid key entry") }
+            else { key.push(input.to_str() ?? "") }
+        }
+        key
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot read a hidden key from this terminal"),
+        _ => ?
+    }
+}
+
+priv fn provider_key_route(cli: Cli) -> Route needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if cli.command != "providers" || cli.args.len() != 2 || cli.args[0] != "key" ||
+       has(cli, "key") || has(cli, "url") || has(cli, "kind") || has(cli, "env-key") || has(cli, "model") || has(cli, "models") ||
+       has(cli, "task") || has(cli, "live") || has(cli, "expect-endpoint") {
+        fail problem("use providers key NAME")
+    }
+    let name = cli.args[1]
+    provider_identifier(name)?
+    let r = provider_route(name, "", has(cli, "offline") || enabled("PROVER_OFFLINE"))?
+    if client_provider(wire_name(r)) { fail problem("use prover login for client sign-in") }
+    let mode = storage_mode(opt(cli, "key-store"))?
+    if mode == "keyring" { let _ = client_path("secret-tool")? }
+    r
+}
+
+priv fn provider_key_command(cli: Cli) -> u8 needs { Runtime, std.sys.Tty } fails { Problem } {
+    let r = provider_key_route(cli)?
+    let name = r.name
+    store_key(r, hidden_provider_key(r)?, opt(cli, "key-store"))?
+    if has(cli, "json") { put_line(object([("provider", public_route(r)), ("key_saved", boolean(true))]).encode())? }
+    else { put_line("Saved the $name API key for this endpoint.")? }
+    0
+}
+
+priv fn provider_setup(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let action = cli.args[0]
+    let name = cli.args[1]
+    provider_identifier(name)?
+    let model = opt(cli, "model")
+    let offline = has(cli, "offline") || enabled("PROVER_OFFLINE")
+    if action != "add" && action != "use" { fail problem("use providers add, use or key followed by NAME") }
+    if has(cli, "models") || (action != "add" && (has(cli, "url") || has(cli, "kind") || has(cli, "env-key") || has(cli, "key"))) {
+        fail problem("unexpected provider options. See prover providers --help")
+    }
+    if action == "use" || !model.is_empty() {
+        if enabled("PROVER_NO_MODEL") { fail problem("model access is disabled") }
+        let _ = selected_profiles(config_object("${configuration()}/models.json")?, name, model)?
+    }
+    let entry = if action == "add" { endpoint_entry(cli, offline)? } else { std.json.Value.Null }
+    let r = provider_route(name, model, offline, entry)?
+    require_endpoint(cli, r)?
+    if client_provider(wire_name(r)) { fail problem("choose an HTTP provider or use prover login for client sign-in") }
+    let secret = ""
+    if has(cli, "key") {
+        if opt(cli, "key") != "-" || std.sys.Stdio.is_tty(0) { fail problem("pipe the key using --key - or use providers key NAME") }
+        let mode = storage_mode(opt(cli, "key-store"))?
+        if mode == "keyring" { let _ = client_path("secret-tool")? }
+        secret = stdin_text()?.trim()
+        validate_key(secret)?
+        let _ = config_object(key_file())?
+    }
+    if action == "add" { save_endpoint(entry)? }
+    if !secret.is_empty() { store_key(r, secret, opt(cli, "key-store"))? }
+    if !model.is_empty() { activate_provider(name, model)? }
+    if has(cli, "json") {
+        let summary = object([("provider", public_route(r)), ("action", string(action)), ("model", optional_string(model)),
+                              ("key_saved", boolean(!secret.is_empty())), ("local", boolean(r.local))])
+        put_line(summary.encode())?
+    } else {
+        if action == "add" { put_line("Saved $name  ${text(public_route(r), "kind")}  ${origin_of(r.base)}")? }
+        if !secret.is_empty() { put_line("Saved the $name API key for this endpoint.")? }
+        if !model.is_empty() { put_line("Selected $name model $model")? }
+        else if action == "add" { put_line("Discover models with prover providers --models $name")? }
+    }
+    0
+}

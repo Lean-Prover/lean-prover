@@ -1,0 +1,224 @@
+namespace prover
+
+test "proof feed is bounded, drops private fields and never certifies streamed or saved results" {
+    let updates = std.sync.Channel.new<ProofStep>(2)
+    defer updates.release()
+    let signals = RunSignals { trace:.Some(updates) }
+    let events: Vec<std.json.Value> = [
+        parse(r#"{"event":"start","problem_id":"proof","statement":"theorem g : True"}"#)?,
+        parse(r#"{"event":"llm_request","step":1,"pass":1,"messages":"secret prompt"}"#)?,
+        parse(r#"{"event":"llm_response","accepted":true,"body":"trivial","tokens":14,"reasoning":"private text"}"#)?,
+        parse(r#"{"event":"result","verified":true,"outcome":"verified"}"#)?,
+    ]
+    let view = Inspector {}
+    new_trace(mut view,"proof","Prove","theorem g : True")
+    send_trace(events,0,signals)
+    assert collect_trace(mut view,signals) && !collect_trace(mut view,signals)
+    assert view.history[0].steps.len() == 2 && view.cursor == 1
+    assert view.history[0].steps[1].title == "Model request" && view.history[0].steps[1].body.is_empty()
+    assert view.history[0].state == "running" && view.record.is_null()
+    checking(audit_progress(events,signals),"Replaying with leanchecker")
+    assert collect_trace(mut view,signals)
+    assert view.history[0].steps.len() == 2 && view.history[0].phase == "Replaying with leanchecker"
+    assert step_detail(view)[0].body == "Replaying with leanchecker" && view.history[0].state == "running"
+    let run = Run { statement:"theorem g : True",events:events.clone(),refutation:.Null,proof:"untrusted" }
+    finish_trace(mut view,"proof",run,outcome(run))
+    assert view.history[0].steps.len() == 4 && view.cursor == 3 && view.history[0].state == "unresolved"
+    assert view.history[0].steps[2].body == "trivial" && view.history[0].steps[2].reusable
+    assert !view.history[0].steps[3].title.contains("verified") && view.record.is_null()
+    send_trace(events,0,signals)
+    assert !collect_trace(mut view,signals)
+    saved_trace(mut view,"recent",events)
+    assert view.history[1].state == "saved" && view.record.is_null()
+    move_step(mut view,2,false)
+    assert (try trace_tactic(view)).is_err()
+    let refused = parse(r#"{"event":"llm_response","body":"private text","accepted":false}"#)?
+    assert trace_step("id",refused) is .Some(r) && r.body == "No usable candidate" && !r.reusable
+    let unsafe = object([("event",string("attempt")),("tactic",string("\x1b]52;c;unsafe\x07"))])
+    assert trace_step("id",unsafe) is .Some(r) && !r.body.contains("\x1b") && !r.reusable
+    let long = object([("event",string("attempt")),("tactic",string("λ".repeat(2000)))])
+    assert trace_step("id",long) is .Some(r) && r.body.len() < 1540 && !r.reusable
+}
+
+test "proof inspector follows parallel jobs independently and reuses only tactics for the original goal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        let updates = std.sync.Channel.new<ProofStep>(8)
+        defer updates.release()
+        let signals = RunSignals { trace:.Some(updates) }
+        new_trace(mut ui.prompt.inspector,"a","Prove","theorem original : False")
+        new_trace(mut ui.prompt.inspector,"b","Prove","theorem b : True")
+        let e = parse(r#"{"event":"llm_response","accepted":true,"body":"theorem fake : True := by trivial"}"#)?
+        let entry = trace_step("a",e) ?? fail problem("expected a step")
+        assert updates.try_send(move entry).is_ok()
+        assert updates.try_send(ProofStep { id:"b",title:"Only B" }).is_ok()
+        assert updates.try_send(ProofStep { id:"unknown",title:"never show" }).is_ok()
+        assert collect_trace(mut ui.prompt.inspector,signals)
+        assert ui.prompt.inspector.history[0].steps.len() == 1 && ui.prompt.inspector.history[1].steps.len() == 1
+        prompt_press(mut ui,mut t,"unrelated draft\x18w")?
+        assert screen_frame(mut ui,t).contains("Only B")
+        prompt_press(mut ui,mut t,"[")?
+        assert screen_frame(mut ui,t).contains("Try in Check")
+        prompt_press(mut ui,mut t,"t")?
+        assert ui.prompt.inspector.tab.is_empty() && ui.line == "theorem original : False := by\n  trivial"
+        assert ui.prompt.stash[0].line == "unrelated draft" && ui.prompt.mode == "Check" && ui.queued.is_empty()
+        prompt_press(mut ui,mut t,"\r")?
+        assert ui.queued.len() == 1 && ui.queued[0].options.route.is_none() && ui.queued[0].options.tactic == "trivial"
+        assert text(ui.queued[0].problem,"statement").contains("original : False")
+        assert !text(ui.queued[0].problem,"statement").contains("fake")
+    }
+}
+
+test "trace window tracks selection during eviction and limits the number of runs" {
+    let view = Inspector { tab:"Trace" }
+    let updates = std.sync.Channel.new<ProofStep>(5)
+    defer updates.release()
+    let signals = RunSignals { trace:.Some(updates) }
+    new_trace(mut view,"proof","Prove","theorem g : True")
+    for i in 0..100 {
+        if i == 96 { move_step(mut view,6,false) }
+        assert updates.try_send(ProofStep { id:"proof",title:"try $i" }).is_ok()
+        assert collect_trace(mut view,signals)
+    }
+    assert view.history[0].steps.len() == 96 && view.history[0].dropped == 4 && view.cursor == 2
+    assert view.history[0].steps[view.cursor].title == "try 6"
+    inspect_scroll(mut view,"End")
+    assert view.cursor == 95 && view.follow
+    for i in 0..20 { new_trace(mut view,"job-$i","Prove","theorem g : True") }
+    assert view.history.len() == 16 && view.history[0].id == "job-4" && view.selected == 15
+}
+
+test "inspector tabs, mouse, scrolling and compact sizes preserve a multibyte draft" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = prompt_test_terminal()
+        for (rows,cols) in [(9u64,32u64),(12,54),(18,77),(24,86),(40,160)] {
+            let ui = prompt_test_screen(rows,cols)
+            new_trace(mut ui.prompt.inspector,"proof","Check","theorem g : True")
+            for n in 0..6 {
+                append_step(mut ui.prompt.inspector.history[0],ProofStep { id:"proof",title:"event $n",body:"∀ n : Nat, n = n\n".repeat(55) })
+            }
+            prompt_press(mut ui,mut t,"集合α\x18sg")?
+            assert ui.prompt.inspector.tab == "Status" && screen_frame(mut ui,t).contains("Status")
+            prompt_press(mut ui,mut t,"\tG")?
+            assert ui.prompt.inspector.tab == "Trace" && screen_frame(mut ui,t).contains("event 5")
+            assert ui.prompt.inspector.limit > 0
+            prompt_press(mut ui,mut t,"\x1b[6~")?
+            assert ui.prompt.inspector.offset > 0
+            prompt_press(mut ui,mut t,"g")?
+            assert ui.prompt.inspector.cursor == 0 && !ui.prompt.inspector.follow && ui.prompt.inspector.offset == 0
+            let box = inspector_box(ui)
+            if box.list > 1 {
+                prompt_press(mut ui,mut t,"\x1b[<0;${box.left};${box.top+1}M")?
+                assert ui.prompt.inspector.cursor == 1
+            }
+            prompt_press(mut ui,mut t,"\x1b[<0;${box.left};${box.y}M")?
+            assert ui.prompt.inspector.tab == "Status"
+            prompt_press(mut ui,mut t,"\x1b[Z")?
+            assert ui.prompt.inspector.tab == "Evidence" && screen_frame(mut ui,t).contains("Awaiting Lean")
+            prompt_press(mut ui,mut t,"\x1b")?
+            assert ui.line == "集合α" && ui.prompt.inspector.tab.is_empty() && !ui.done
+        }
+    }
+}
+
+test "the model-free diagnostic is explicit, cancellable and separate from proof counters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_LEAN_DIR",dir.path()),("PATH",dir.path()),("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            save("${dir.path()}/lean-toolchain","leanprover/lean4:v4.33.0\n")?
+            let t = prompt_test_terminal()
+            t.opts.route = .Some(Route { name:"local",model:"model",local:true,base:"http://127.0.0.1:9000/private",prefix:"" })
+            let ui = prompt_test_screen()
+            prompt_press(mut ui,mut t,"draft\x18s")?
+            assert !ui.probing && ui.probe.is_none()
+            let frame = screen_frame(mut ui,t)
+            assert frame.contains("missing from PATH") && !frame.contains("/private")
+            prompt_press(mut ui,mut t,"v")?
+            assert ui.probing && ui.probe is .Some(p) && p.action == "verify" && p.route.is_none()
+            let batch = screen_batch(mut ui,t)
+            assert ui.active[0] == "checker" && batch.chat.is_none() && batch.problems.is_empty()
+            let result = run_probe(batch.probe ?? fail problem("expected checker task"),RunSignals {})
+            assert !result.checker.ok && result.checker.status == "blocked" && result.checker.model_calls == 0
+            finish_probe(mut ui,result)
+            assert !ui.probing && t.solved == 0 && t.runs == 0 && t.calls == 0
+            assert screen_frame(mut ui,t).contains("blocked")
+            prompt_press(mut ui,mut t,"vx")?
+            assert ui.stopping && ui.probing
+            ui.probe = .None
+            finish_probe(mut ui,ProbeReply { action:"verify",checker:CheckerTest { ok:true,status:"passed" } })
+            assert ui.prompt.inspector.diagnostic.status == "cancelled" && !ui.prompt.inspector.diagnostic.ok
+            assert !ui.probing && !ui.stopping
+            prompt_press(mut ui,mut t,"q")?
+            assert ui.line == "draft"
+        }
+    }
+}
+
+test "only the latest bound proof in a fresh session can export a private record" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let ui = prompt_test_screen()
+            let t = prompt_test_terminal()
+            let goal = "theorem goal : True"
+            let prefix = "import Init\n\n"
+            let source = "${prefix}theorem goal : True := by\n  trivial\n"
+            let original = proof_reference(goal,prefix)?
+            let report = passing_report()?
+            report.certificate = certificate(report,source,digest(original),["goal"],"kernel",fixture_environment(),digest("object"))
+            let run = Run { statement:goal.clone(),proof:source.clone(),check:encode(report),refutation:.Null,reference_sha256:digest(original) }
+            t.opts.preamble = prefix.clone()
+            submit_text(mut ui,t,goal,"Prove")?
+            let _ = screen_batch(mut ui,t)
+            t.opts.preamble = "import Mathlib\n"
+            finish_batch(mut ui,mut t,[run.clone()])?
+            assert t.solved == 1 && ui.prompt.inspector.history[0].state == "verified"
+            assert ui.prompt.inspector.history[0].steps.any({ s => s.title == "Statement matched" })
+            assert ui.prompt.inspector.history[0].steps.any({ s => s.title == "leanchecker  ·  passed" })
+            prompt_press(mut ui,mut t,"\x18v")?
+            let frame = screen_frame(mut ui,t)
+            assert frame.contains("Kernel replay") && frame.contains("matched") && frame.contains("/certificate FILE")
+            prompt_press(mut ui,mut t,"q")?
+            let file = "${dir.path()}/proof.json"
+            prompt_command(mut ui,mut t,"/certificate $file")?
+            let record = parse(read(file)?)?
+            assert text(record,"reference") == original && text(record,"source") == source
+            assert (try export_last_proof(mut ui,file)).is_err()
+            let bad = run.clone()
+            bad.reference_sha256 = digest("a different goal")
+            submit_text(mut ui,t,goal,"Prove")?
+            let _ = screen_batch(mut ui,t)
+            assert ui.prompt.inspector.record.is_null()
+            finish_batch(mut ui,mut t,[bad])?
+            assert t.solved == 1 && t.runs == 2 && ui.prompt.inspector.history[1].state == "unverified"
+            assert (try export_last_proof(mut ui,"${dir.path()}/stale.json")).is_err()
+            prompt_press(mut ui,mut t,"\x18n")?
+            assert ui.prompt.inspector.history.is_empty() && ui.prompt.inspector.record.is_null()
+        }
+    }
+}
+
+test "checker controls bind the selected version and require the right rejection diagnosis" {
+    let pin = "leanprover/lean4:v4.33.0"
+    assert version_matches_pin(pin,"Lean (version 4.33.0, commit xyz)")
+    assert !version_matches_pin(pin,"Lean (version 4.33.0-rc1, commit xyz)")
+    assert !version_matches_pin(pin,"wrong version 4.33.0,")
+    assert !version_matches_pin("stable","")
+    let items = checker_cases()
+    let report = passing_report()?
+    assert !evaluate_control(items[0],"target",report).ok
+    report.certificate = certificate(report,items[0].source,digest("target"),["goal"],"kernel",fixture_environment(),digest("object"))
+    assert evaluate_control(items[0],"target",report).ok
+    assert !evaluate_control(items[0],"other",report).ok
+    assert !evaluate_control(items[2],"target",report).ok
+    report.verified = false
+    report.verdict = "rejected"
+    report.findings.push(Finding { kind:"gap",text:"sorry" })
+    assert evaluate_control(items[2],"target",report).ok
+    assert !evaluate_control(items[1],"target",report).ok && !evaluate_control(items[4],"target",report).ok
+}

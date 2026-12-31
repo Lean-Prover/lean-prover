@@ -27,6 +27,25 @@ def capabilities() -> dict:
     ]})
 
 
+def _server_capabilities() -> dict:
+    """Describe the permission ceiling of this running server, preserving the static SDK catalog."""
+    from .provider_config import models_disabled
+    from .session.flat import recording_disabled
+
+    info = capabilities()
+    disabled = models_disabled()
+    hidden = {"session"} if recording_disabled() else set()
+    for tool in info["tools"]:
+        properties = tool["inputSchema"]["properties"]
+        denied = hidden
+        if disabled and "use_model" in properties:
+            properties["use_model"].update(default=False, enum=[False])
+            denied = hidden | {"model", "optional_model"}
+        effects = [effect for effect in tool["effects"] if effect not in denied]
+        tool["_meta"]["effects"] = tool["effects"] = effects
+    return info
+
+
 def definitions(dialect: str) -> list[dict]:
     """Function definitions for model clients that implement their own tool loop."""
     if dialect not in ("anthropic", "openai", "responses"):
@@ -65,7 +84,7 @@ def call(name: str, arguments: dict | None = None, *, workspace: Path | None = N
     return data
 
 
-def prove(statement: str, *, max_steps: int = 20, use_model: bool = True, hint: str = "",
+def prove(statement: str, *, max_steps: int = 20, use_model: bool = False, hint: str = "",
           seconds: int | None = None, token_budget: int | None = None, statement_sha256: str | None = None,
           max_model_calls: int | None = None, cost_budget_usd: float | None = None,
           reserve_input: bool | None = None, **options) -> dict:
@@ -77,6 +96,21 @@ def prove(statement: str, *, max_steps: int = 20, use_model: bool = True, hint: 
 
 def check(path: str, *, against: str | None = None, **options) -> dict:
     return call("check_file", {"path": path, **({"against": against} if against else {})}, **options)
+
+
+def matches_theorem_reply(check: dict, source_sha256: str, spec_sha256: str) -> bool:
+    """Check a fresh local response under the standard axiom policy. Never import a verdict."""
+    from .proofkit.report import matches_theorem_reply as matches
+
+    return matches(check, source_sha256, spec_sha256)
+
+
+def matches_portable_reply(report: dict, source_sha256: str, spec_sha256: str, revision: str, *,
+                           expected_targets: tuple[str, ...] | None = None) -> bool:
+    """Check consistency of a fresh portable report. Stored results always need replay."""
+    from .proofkit.report import matches_portable_reply as matches
+
+    return matches(report, source_sha256, spec_sha256, revision, expected_targets=expected_targets)
 
 
 def fill(path: str, *, write: bool = False, use_model: bool = False, hint: str | None = None,

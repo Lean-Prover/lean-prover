@@ -3,13 +3,23 @@ namespace prover
 // A read can split UTF-8 and escape sequences, or contain several keystrokes.
 // Bracketed paste is always text. It never triggers a proof or slash command.
 priv struct Key { name: str, value: str = "" }
-priv struct Keys { buf: std.bytes.Bytes, pos: u64 = 0, paste: bool = false, pasted: str = "", overflow: bool = false }
+priv struct Keys { buf: std.bytes.Bytes, pos: u64 = 0, paste: bool = false, paste_cr: bool = false, pasted: str = "", overflow: bool = false }
 
 priv fn special_key(seq: str) -> str {
     match seq {
         "[A" | "OA" => "Up", "[B" | "OB" => "Down", "[C" | "OC" => "Right", "[D" | "OD" => "Left",
         "[H" | "OH" | "[1~" | "[7~" => "Home", "[F" | "OF" | "[4~" | "[8~" => "End",
-        "[3~" => "Delete", "[5~" => "PageUp", "[6~" => "PageDown",
+        "[3~" => "Delete", "[5~" => "PageUp", "[6~" => "PageDown", "[Z" => "Shift-Tab",
+        "[13;2u" | "[13;5u" | "[27;2;13~" | "[27;5;13~" => "Ctrl-J",
+        "[1;5D" | "[1;3D" => "WordLeft", "[1;5C" | "[1;3C" => "WordRight",
+        "[1;2D" => "SelectLeft", "[1;2C" => "SelectRight",
+        "[1;2A" => "SelectUp", "[1;2B" => "SelectDown",
+        "[1;6D" => "SelectWordLeft", "[1;6C" => "SelectWordRight",
+        "[1;2H" | "[1;2~" => "SelectHome", "[1;2F" | "[4;2~" => "SelectEnd",
+        "[1;5H" => "First", "[1;5F" => "Last", "[3;5~" => "DeleteWord",
+        "[127;5u" | "[8;5u" => "Ctrl-W",
+        "OP" | "[11~" => "F1", "OR" | "[13~" => "F3", "OS" | "[14~" => "F4",
+        "OQ" | "[12~" => "F2", "[1;2Q" | "[12;2~" => "Shift-F2",
         "[200~" => "PasteBegin", "[201~" => "PasteEnd", _ => "Ignore",
     }
 }
@@ -21,6 +31,10 @@ priv fn read_key(mut keys: Keys, timeout: bool) -> Option<Key> {
     let b = keys.buf.byte(start)
     if b == 27 {
         if end == start+1 && !timeout { return .None }
+        if end > start+1 && keys.buf.byte(start+1) == 13 {
+            keys.pos += 2
+            return .Some(Key { name: "Ctrl-J" })
+        }
         if end == start+1 || (keys.buf.byte(start+1) != 91 && keys.buf.byte(start+1) != 79) {
             keys.pos += 1
             return .Some(Key { name: "Escape" })
@@ -47,7 +61,9 @@ priv fn read_key(mut keys: Keys, timeout: bool) -> Option<Key> {
         let name = match b {
             0 | 9 => "Tab", 1 => "Ctrl-A", 3 => "Ctrl-C", 4 => "Ctrl-D", 5 => "Ctrl-E",
             8 | 127 => "Backspace", 10 => "Ctrl-J", 11 => "Ctrl-K", 13 => "Enter",
-            15 => "Ctrl-O", 18 => "Ctrl-R", 21 => "Ctrl-U", _ => "Ignore",
+            2 => "Ctrl-B", 6 => "Ctrl-F", 7 => "Ctrl-G", 12 => "Ctrl-L", 14 => "Ctrl-N",
+            15 => "Ctrl-O", 16 => "Ctrl-P", 18 => "Ctrl-R", 20 => "Ctrl-T", 21 => "Ctrl-U",
+            23 => "Ctrl-W", 24 => "Ctrl-X", 25 => "Ctrl-Y", 26 => "Ctrl-Z", _ => "Ignore",
         }
         return .Some(Key { name })
     }
@@ -66,17 +82,20 @@ priv fn read_key(mut keys: Keys, timeout: bool) -> Option<Key> {
 
 priv fn screen_key(mut keys: Keys, timeout: bool) -> Option<Key> {
     while read_key(mut keys, timeout) is .Some(key) {
-        if key.name == "PasteBegin" { keys.paste = true; continue }
+        if key.name == "PasteBegin" { keys.paste = true; keys.paste_cr = false; continue }
         if !keys.paste { return .Some(key.clone()) }
         if key.name == "PasteEnd" {
             keys.paste = false
             let text = keys.pasted.clone()
             keys.pasted = ""
-            let name = if keys.overflow { "TooLong" } else { "Paste" }
+            let name = if keys.overflow || text.len() > 262144 { "TooLong" } else { "Paste" }
             keys.overflow = false
             return .Some(Key { name, value: text })
         }
         if keys.pasted.len() > 262144 { keys.overflow = true; continue }
+        let skip = key.name == "Ctrl-J" && keys.paste_cr
+        keys.paste_cr = key.name == "Enter"
+        if skip { continue }
         if key.name == "Text" { keys.pasted.push(key.value) }
         else if key.name == "Enter" || key.name == "Ctrl-J" { keys.pasted.push("\n") }
         else if key.name == "Tab" { keys.pasted.push("    ") }
@@ -97,6 +116,9 @@ priv fn screen_compact(mut keys: Keys) {
 priv fn input_line(mut ui: Screen, s: str) {
     ui.line = s.clone()
     ui.cursor = s.len()
+    ui.prompt.edits = DraftHistory {}
+    ui.prompt.selection = .None
+    ui.prompt.preferred = .None
 }
 
 priv fn edit_screen(mut ui: Screen, focus: Focus, value: str = "") {
@@ -150,10 +172,10 @@ priv fn edit_key(mut ui: Screen, key: Key) {
     let next = if at == ui.line.len() { at } else { std.text.next_grapheme(ui.line, at) }
     match key.name {
         "Text" | "Paste" => {
-            let value = if ui.focus == .Custom { key.value.clone() } else { key.value.replace("\n", " ") }
+            let value = if ui.focus == .Custom || (ui.compose && ui.focus == .Browse) { key.value.clone() } else { key.value.replace("\n", " ") }
             insert_at_cursor(mut ui, value)
         },
-        "Ctrl-J" => { if ui.focus == .Custom { insert_at_cursor(mut ui, "\n") } },
+        "Ctrl-J" => { if ui.focus == .Custom || (ui.compose && ui.focus == .Browse) { insert_at_cursor(mut ui, "\n") } },
         "Left" => { ui.cursor = prev },
         "Right" => { ui.cursor = next },
         "Home" | "Ctrl-A" => { ui.cursor = 0 },

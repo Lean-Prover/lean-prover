@@ -266,7 +266,7 @@ def test_finetune_launcher_contains_valid_python(tmp_path: Path) -> None:
         ast.parse(block)
 
 
-def test_ask_passes_verbose_false(monkeypatch, capsys) -> None:
+def test_ask_passes_verbose_false(monkeypatch, capsys, scripted_audit) -> None:
     from agent import main as main_mod
     from agent.prover_loop import Result
 
@@ -274,6 +274,7 @@ def test_ask_passes_verbose_false(monkeypatch, capsys) -> None:
 
     def fake_prove(statement, **kwargs):
         seen.update(kwargs)
+        proof = "theorem t : True := by trivial"
         return Result(
             statement=statement,
             proved=True,
@@ -284,7 +285,8 @@ def test_ask_passes_verbose_false(monkeypatch, capsys) -> None:
             total_completion_tokens=4,
             estimated_cost_usd=0.0,
             session_path=None,
-            proof="trivial",
+            proof=proof,
+            check=scripted_audit(statement, proof),
         )
 
     monkeypatch.setattr(main_mod, "prove", fake_prove)

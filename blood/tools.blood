@@ -12,7 +12,7 @@ priv fn diagnose(path: str, args: std.json.Value) -> std.json.Value needs { Runt
             ("sha256", string(digest(source)))])
 }
 
-priv fn validate_proof(args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+priv fn validate_proof(args: std.json.Value, timeout: u64 = 600, preamble: str = "", standard: bool = false) -> std.json.Value needs { Runtime } fails { Problem } {
     let source = text(args, "lean_code")
     let statement = text(args, "statement")
     if source.trim().is_empty() { fail problem("empty Lean source") }
@@ -20,13 +20,23 @@ priv fn validate_proof(args: std.json.Value) -> std.json.Value needs { Runtime }
     let expected: Option<str> = .None
     if !statement.is_empty() {
         guard_source(statement, false)?
-        expected = .Some("${header()}${signature(statement)?}\n  sorry\n")
+        let prefix = if preamble.is_empty() { header() } else { preamble.clone() }
+        expected = .Some("$prefix${signature(statement)?}\n  sorry\n")
     }
-    let p = open_project("")?
-    defer discard_dir(p.dir)
-    let report = verify(p, "Proof.lean", source, expected)?
-    let reason = if report.ok { "audit passed" } else { report.findings[0].text.clone() }
-    object([("ok", boolean(report.ok)), ("reason", string(reason)), ("axioms_found", encode(report.axioms)),
+    let report = try {
+        let p = proof_project(Options { standard,timeout })?
+        let cleanup = if standard { p.root.clone() } else { p.dir.clone() }
+        defer discard_dir(cleanup)
+        verify(p, "Proof.lean", source, expected)?
+    } catch {
+        Problem { message } => {
+            if toolchain_unavailable(message) { unavailable_report("Proof.lean", source, expected, message)? }
+            else { fail problem(message) }
+        }
+    }
+    let ok = certified_theorem(encode(report), source)
+    let reason = if report.verified && !ok { "no theorem in the verified module" } else { report.reason.clone() }
+    object([("ok", boolean(ok)), ("verified", boolean(ok)), ("reason", string(reason)), ("axioms_found", encode(report.axioms)),
             ("check", encode(report))])
 }
 
@@ -40,7 +50,8 @@ priv fn prove_tool(args: std.json.Value, opts: Options, signals: RunSignals = Ru
     let run = prove(statement, opts, "proof", signals, writer)
     if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
     let session = session_id(run.session)
-    let extra = object([("statement_sha256", string(hash)), ("proof", string(run.proof)), ("session", optional_string(session))])
+    let extra = object([("statement_sha256", string(hash)), ("reference_sha256", optional_string(run.reference_sha256)),
+                        ("proof", string(run.proof)), ("session", optional_string(session))])
     if run.refutation.is_object() {
         extra = merged(extra, object([("counterexample", run.refutation.clone())]))
     }
@@ -52,21 +63,26 @@ priv fn benchmark_tool(args: std.json.Value, opts: Options, signals: RunSignals,
     let file = text(args, "problems")
     let path = if file.is_empty() { benchmark_path()? } else { file.strip_prefix("benchmark/") ?? file.clone() }
     let resolved = within_workspace(bench, path)?
-    let problems = problem_set(resolved, read(resolved)?)?
+    let raw = read(resolved)?
+    let problems = problem_set(resolved, raw)?
+    let dataset = dataset_info(problems, digest(raw))?
+    let profile = verification_profile()?
+    let settings = benchmark_settings(opts, profile, 1, problems)?
+    if digest(raw) == putnam_sha256() { require_benchmark_tools(opts, profile)? }
+    let started = std.sys.Clock.now()
     let results: Vec<std.json.Value> = []
-    let score = 0u64
     for item in problems {
         if results.len() == positive(args, "limit", 5) { break }
         if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
         let run = prove(text(item, "statement"), opts, text(item, "id"), signals, writer)
         if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
         report_progress(opts, signals, writer, "${text(item, "id")}: ${outcome(run)}")
-        if !run.proof.is_empty() { score += 1 }
-        let row = object([("id", field(item, "id")), ("proved", boolean(!run.proof.is_empty())), ("steps", number(run.budget.calls))])
-        if !run.error.is_empty() { row = merged(row, object([("error", string(run.error))])) }
-        results.push(move row)
+        results.push(benchmark_row(item, run, opts))
     }
-    object([("score", number(score)), ("total", number(results.len())), ("results", array(move results))])
+    if read(resolved)? != raw || benchmark_project(bundled()?) != text(settings, "project_sha256") {
+        fail problem("benchmark inputs changed while solving")
+    }
+    bench_summary(results, opts, dataset, settings, elapsed(started))?
 }
 
 priv fn build_project(path: str, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
@@ -99,9 +115,9 @@ priv fn operate(name: str, original: std.json.Value, root: str, access: Options 
     report_progress(access, signals, writer, "started")
     if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
     let auto_model = access.direct && name == "prove_theorem" && access.default_model && !has_key(args, "use_model")
-    let opts = if flag(args, "use_model") || auto_model || (name == "benchmark_score" && access.direct) {
+    let opts = if flag(args, "use_model") || auto_model {
         access.clone()
-    } else { Options { offline: access.offline } }
+    } else { Options { offline: access.offline, standard:access.standard, preamble:access.preamble.clone() } }
     opts.progress_token = access.progress_token.clone()
     opts.record = access.direct && access.record && (name == "prove_theorem" || name == "benchmark_score")
     if name == "fill_gaps" { opts.max_steps = 8 }
@@ -124,13 +140,13 @@ priv fn operate(name: str, original: std.json.Value, root: str, access: Options 
         "formalize" => formalize(text(args, "text"), access, positive(args, "max_attempts", 4))?,
         "loogle_search" => loogle_search(text(args, "query"), positive(args, "limit", 5), access.offline)?,
         "compare_challenge" => compare_challenge(path, positive(args, "seconds", 300))?,
-        "validate_proof" => validate_proof(args)?,
+        "validate_proof" => validate_proof(args,opts.timeout,opts.preamble,opts.standard)?,
         "benchmark_score" => benchmark_tool(args, opts, signals, writer)?,
         "disprove" => {
             let results = disprove(text(args, "statement"), 2000, 600, false)?
             results[0].clone()
         },
-        "check_file" => encode(check_file(path, text(args, "against"), true, 600)?),
+        "check_file" => encode(check_file(path, text(args, "against"), true, 600, env("PROVER_SPEC_SHA256"))?),
         "fill_gaps" => {
             let write = flag(args, "write")
             if write {
@@ -141,7 +157,7 @@ priv fn operate(name: str, original: std.json.Value, root: str, access: Options 
             if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
             let timeout = opts.deadline > 0 && std.sys.Clock.now() >= opts.deadline
             let changed = patch.source != patch.original
-            let written = write && changed && !timeout
+            let written = write && changed && patch.ok && certified(patch.check, patch.source) && !timeout
             if written {
                 authorize(name, args, root)?
                 if within_workspace(root, path)? != path || !trusted_project(root)? { fail problem("workspace changed during verification") }

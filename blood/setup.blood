@@ -59,19 +59,23 @@ priv fn init_project(cli: Cli) needs { Runtime } fails { Problem } {
 }
 
 priv fn doctor(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if has(cli,"verify") { return checker_doctor(cli)? }
+    if has(cli,"timeout") { fail problem("doctor --timeout requires --verify") }
     let root = bundled()?
-    let lean = std.sys.which("lean", .AllowScripts)
-    let lake = std.sys.which("lake", .AllowScripts)
+    let (exe, tool) = lean_tools(root)
+    let lean = optional_string(exe)
+    let lake = optional_string(tool)
     let sandbox = std.sys.which("bwrap", .AllowScripts)
     let lakefile = exists("$root/lakefile.toml") || exists("$root/lakefile.lean")
     let mathlib = exists("$root/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean")
-    let pin = (read("$root/lean-toolchain") ?? "").trim()
+    let pin = (bounded_read("$root/lean-toolchain",512) ?? "").trim()
     let fixes: Vec<str> = []
-    if lean.is_none() || lake.is_none() { fixes.push("Install Lean and Lake and add them to PATH.") }
+    if has(cli,"repair") && pin != lean_pin() { fixes.push("A repair check requires ${lean_pin()}.") }
+    if exe.is_empty() || tool.is_empty() { fixes.push("Install Lean and Lake and add them to PATH, or run prover setup --install-lean.") }
     if !lakefile { fixes.push("Select a Lake project with PROVER_LEAN_DIR.") }
     if !mathlib && !has(cli, "repair") { fixes.push("Prepare Mathlib with lake exe cache get and lake build.") }
     if env("PROVER_SANDBOX").trim().lower() == "strict" && sandbox.is_none() { fixes.push("Install bwrap for strict isolation.") }
-    let details = object([("project", string(root)), ("lean", encode(lean)), ("lake", encode(lake)),
+    let details = object([("project", string(root)), ("lean", lean), ("lake", lake),
                           ("lakefile", boolean(lakefile)), ("mathlib", boolean(mathlib)),
                           ("toolchain", optional_string(pin)), ("sandbox", encode(sandbox))])
     diagnose_routes(cli, details, fixes)?

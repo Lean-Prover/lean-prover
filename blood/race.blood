@@ -32,21 +32,51 @@ priv fn closer(run: Run, other: Run) -> bool {
     run.budget.calls > other.budget.calls
 }
 
+// A cap belongs to the user's whole proof request. Serialize metered models
+// so no two in-flight requests can reserve the same remaining allowance.
+priv fn metered_models(statement: str, models: Vec<str>, opts: Options, signals: RunSignals,
+                       snapshot: std.sys.EnvMap) -> Vec<Run> needs { Worker } {
+    let left = opts.clone()
+    let runs: Vec<Run> = []
+    for i in 0..models.len() {
+        let run = model_worker(i,statement,left,models[i],signals,snapshot)
+        let used = run.budget
+        left.max_calls = remaining(left.max_calls,used.calls)
+        left.token_limit = remaining(left.token_limit,used.input+used.output)
+        if left.cost_limit is .Some(amount) {
+            left.cost_limit = .Some(if amount <= used.cost*(1.0+1.0e-12) { 0.0 } else { amount-used.cost })
+        }
+        if run.proof.is_empty() && i+1 < models.len() {
+            if left.max_calls == .Some(0) { run.budget.stop = .Calls }
+            else if (left.token_limit.is_some() || left.cost_limit.is_some()) && !used.usage_known { run.budget.stop = .Usage }
+            else if left.token_limit == .Some(0) { run.budget.stop = .Tokens }
+            else if left.cost_limit == .Some(0.0) { run.budget.stop = .Cost }
+        }
+        let stop = !run.proof.is_empty() || verification_blocked(run.check) || !(run.budget.stop is .None)
+        runs.push(move run)
+        if stop { break }
+    }
+    runs
+}
+
 // One automation pass. Once Lean has verified a proof, stop scheduling further
 // model calls. Join in-flight work to account for its usage and clean scratch files.
 priv fn race_models(statement: str, models: Vec<str>, mut opts: Options) -> Run needs { Runtime, std.tasks.Tasks } {
     if models.len() <= 1 || opts.route.is_none() { return prove(statement, opts) }
     let start = std.sys.Clock.now()
     let opening = prove(statement, Options { route: .None, record: false, ..opts.clone() })
-    if outcome(opening) != "unresolved" {
+    if outcome(opening) != "unresolved" || verification_blocked(opening.check) {
         save_race(mut opening, opts)
         return opening
     }
     let signals = RunSignals {}
     let snapshot = std.sys.Env.snapshot()
     let config = opts.clone()
-    let runs = std.tasks.for_n_bounded(models.len(), models.len(),
-        { i => model_worker(i, statement, config, models[i], signals, snapshot) })
+    let metered = opts.max_calls.is_some() || opts.token_limit.is_some() || opts.cost_limit.is_some()
+    let runs = if metered { metered_models(statement,models,config,signals,snapshot) } else {
+        std.tasks.for_n_bounded(models.len(), models.len(),
+            { i => model_worker(i, statement, config, models[i], signals, snapshot) })
+    }
     let index = signals.stop.load(.Acquire)
     let selected = 0u64
     if index != 0 { selected = index-1 }
@@ -69,6 +99,7 @@ priv fn race_models(statement: str, models: Vec<str>, mut opts: Options) -> Run 
         result.budget.price_known = result.budget.price_known && run.budget.price_known
         result.budget.usage_known = result.budget.usage_known && run.budget.usage_known
         result.budget.cost += run.budget.cost
+        if !(run.budget.stop is .None) { result.budget.stop = run.budget.stop }
         for event in run.events {
             let kind = text(event, "event")
             if kind == "start" || kind == "automation" { continue }

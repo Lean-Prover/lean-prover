@@ -1,0 +1,250 @@
+namespace prover
+
+priv fn fixture_environment() -> std.json.Value {
+    object([("lean",string(lean_pin())), ("lean_sha256",string(digest("lean"))),
+            ("helper_sha256",string(digest("helper"))), ("options_sha256",string(digest("options"))),
+            ("project_sha256",object([("lean-toolchain",string(digest(lean_pin())))]))])
+}
+
+priv fn passing_report() -> Report fails { Problem } {
+    let sample = fixture()?
+    let report = Report { file: "sample.lean", receipt: object([]), replayed: .Some(true),
+                          checkers: [Checker { name: "leanchecker", status: "passed", sha256: digest("checker") }] }
+    audit(sample, .Some(sample.clone()), mut report)?
+    let _ = reference_targets(sample, mut report)
+    report.audit_ok = report.findings.is_empty()
+    decide_verdict(mut report, "kernel")
+    report
+}
+
+test "every required check must have positive evidence" {
+    let report = passing_report()?
+    assert report.ok && report.verified && report.verdict == "verified"
+    for status in ["disabled", "skipped", "timeout", "unavailable", "inconclusive"] {
+        let missing = report.clone()
+        missing.replayed = .None
+        missing.checkers[0].status = status.clone()
+        decide_verdict(mut missing, "kernel")
+        assert !missing.ok && !missing.verified && missing.verdict == "unverified" && !missing.reason.is_empty()
+    }
+    let missing = report.clone()
+    missing.checkers.clear()
+    decide_verdict(mut missing, "kernel")
+    assert !missing.verified && !missing.ok
+    let unchecked = report.clone()
+    unchecked.target_matched = false
+    decide_verdict(mut unchecked, "kernel")
+    assert !unchecked.ok && !unchecked.verified
+    let partial = report.clone()
+    partial.partial = true
+    decide_verdict(mut partial, "kernel")
+    assert partial.ok && !partial.verified && partial.verdict == "unverified"
+    let rejected = report.clone()
+    rejected.findings.push(Finding { kind: "kernel", text: "kernel rejected the module" })
+    decide_verdict(mut rejected, "kernel")
+    assert !rejected.ok && !rejected.verified && rejected.verdict == "rejected"
+}
+
+test "only the complete set of approved theorems supports a proof claim" {
+    let report = passing_report()?
+    let source = "theorem goal : True := by trivial\n"
+    let hash = digest(source)
+    let inputs = fixture_environment()
+    let object_id = digest("artifact")
+    report.theorems.push(Theorem { name: "extra", line: .Some(2), axioms: [] })
+    report.certificate = certificate(report, source, hash, ["goal", "definition"], "kernel", inputs, object_id)
+    assert certified_theorem(encode(report), source)
+    report.certificate = certificate(report, source, hash, ["goal", "extra"], "kernel", inputs, object_id)
+    assert !certified(encode(report), source)
+    report.theorem_targets = ["extra", "goal"]
+    report.scope = "file_snapshot"
+    decide_verdict(mut report, "kernel")
+    report.certificate = certificate(report, source, hash, ["goal", "extra"], "kernel", inputs, object_id)
+    assert certified(encode(report), source) && !certified_theorem(encode(report), source)
+    report.certificate = certificate(report, source, digest("other"), ["goal", "extra"], "kernel", inputs, object_id)
+    assert !certified(encode(report), source)
+    report.theorem_targets.clear()
+    report.scope = "declarations"
+    decide_verdict(mut report, "kernel")
+    report.certificate = certificate(report, source, hash, ["definition"], "kernel", inputs, object_id)
+    assert certified(encode(report), source) && !certified_theorem(encode(report), source)
+    assert (try proof_record(encode(report), source, source)).is_err()
+    report.axioms.clear()
+    decide_verdict(mut report, "kernel")
+    assert !report.ok && !report.verified
+}
+
+test "checker profiles cannot silently fall back to the same kernel" {
+    let report = passing_report()?
+    decide_verdict(mut report, "comparator")
+    assert !report.verified
+    report.checkers.push(Checker { name: "leanexport", status: "passed", sha256: digest("exporter") })
+    report.checkers.push(Checker { name: "lake comparator", status: "passed", sha256: digest("lake"),
+                                   config_sha256: digest("config") })
+    decide_verdict(mut report, "comparator")
+    assert report.verified
+    decide_verdict(mut report, "lean4lean")
+    assert !report.ok && !report.verified
+    report.checkers.push(Checker { name: "lean4lean", status: "passed", independent: true, sha256: digest("independent") })
+    decide_verdict(mut report, "lean4lean")
+    assert report.verified
+    let cfg = comparator_config(fixture()?, standard_axioms(), true)?
+    assert field(cfg, "theorem_names").encode() == r#"["goal"]"#
+    assert field(cfg, "external_kernels").encode() == r#"{"lean4lean":["lean4lean","--import"]}"#
+    let ok = "Lean default kernel accepts the solution\nYour solution is okay!\n"
+    assert comparison_status(.Some(0), ok) == "passed"
+    assert comparison_status(.Some(0), "Your solution is okay!") == "inconclusive"
+    assert comparison_status(.Some(0), "lean4lean kernel rejected the solution\n$ok") == "inconclusive"
+    assert comparison_status(.Some(1), ok) == "rejected"
+    assert comparison_status(.Some(2), ok) == "unavailable"
+    assert comparison_status(.None, ok) == "unavailable"
+}
+
+test "certificate identity binds exact proof, reference, checks and project, omitting runtime noise" {
+    let report = passing_report()?
+    let source = "theorem goal : True := by trivial\n"
+    let original = digest("theorem goal : True := by sorry\n")
+    let inputs = fixture_environment()
+    let a = certificate(report, source, original, ["goal"], "kernel", inputs, digest("object A"))
+    report.seconds = 300.0
+    report.file = "/different/place/goal.lean"
+    let b = certificate(report, source, original, ["goal"], "kernel", inputs, digest("object B"))
+    assert text(a, "sha256") == text(b, "sha256")
+    assert text(a, "sha256") != text(certificate(report, "$source ", original, ["goal"], "kernel", inputs, ""), "sha256")
+    assert text(a, "sha256") != text(certificate(report, source, digest("new"), ["goal"], "kernel", inputs, ""), "sha256")
+    assert text(a, "sha256") != text(certificate(report, source, original, ["goal"], "kernel", object([]), ""), "sha256")
+    report.certificate = a.clone()
+    let run = Run { statement: "theorem goal : True", proof: source.clone(), refutation: .Null }
+    assert outcome(run) != "verified"
+    run.check = encode(report)
+    assert outcome(run) != "verified"
+    run.reference_sha256 = original.clone()
+    assert outcome(run) == "verified"
+    let stale = report.clone()
+    stale.replayed = .None
+    assert !certified(encode(stale), source)
+    stale = report.clone()
+    stale.checkers.clear()
+    assert !certified(encode(stale), source)
+    stale = report.clone()
+    stale.certificate = certificate(stale, source, original, ["goal"], "lean4lean", inputs, digest("object A"))
+    assert !certified(encode(stale), source)
+    stale = report.clone()
+    stale.allowed_axioms.push("sorryAx")
+    stale.certificate = certificate(stale, source, original, ["goal"], "kernel", inputs, digest("object A"))
+    assert !certified(encode(stale), source)
+    report.certificate = merged(a, object([("profile", string("lean4lean"))]))
+    assert !certified(encode(report), source)
+    run.proof.push(" ")
+    assert outcome(run) != "verified"
+}
+
+test "a missing local checker cannot become success" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let p = Project { root: root.clone(), lean: "$root/lean", helper: "", dir: root.clone(), timeout: 1,
+                          setup: read_setup(r#"{"options":{}}"#)?, vars: Map.new<str, str>() }
+        let missing = replay_kernel(p, root)
+        assert missing.status == "unavailable" && missing.message.contains("leanchecker")
+    }
+}
+
+test "accept cardinality notation but continue blocking hash commands" {
+    guard_source("theorem test : #{x ∈ Finset.range 10 | x < 3} = 3 := by decide", true)?
+    assert (try guard_source("#eval 1", true)).is_err()
+    assert (try guard_source("#{x | x = 0}\n#check Nat", true)).is_err()
+}
+
+test "rechecking a record matches both source strings and fresh checker evidence" {
+    let source = "theorem goal : True := by trivial\n"
+    let reference = "theorem goal : True := by sorry\n"
+    let report = passing_report()?
+    report.certificate = certificate(report, source, digest(reference), ["goal"], "kernel", fixture_environment(), digest("first"))
+    let record = proof_record(encode(report), source, reference)?
+    match_record(record, record)?
+    let changed = merged(record, object([("source", string("$source "))]))
+    assert (try match_record(changed, record)).is_err()
+    assert (try proof_record(encode(report), source, "$reference ")).is_err()
+    let stale = merged(record, object([("certificate", object([("verdict", string("verified"))]))]))
+    assert (try match_record(stale, record)).is_err()
+    report.certificate = certificate(report, source, digest(reference), ["goal"], "kernel", fixture_environment(), digest("second"))
+    match_record(record, proof_record(encode(report), source, reference)?)?
+}
+
+test "benchmark credits require a proof for this exact reviewed target and count missing results once" {
+    let statement = "theorem goal : True"
+    let source = "${header()}$statement := by trivial\n"
+    let reference = "${header()}$statement := by\n  sorry\n"
+    let check = passing_report()?
+    check.certificate = certificate(check, source, digest(reference), ["goal"], "kernel", fixture_environment(), digest("fixture"))
+    let row = object([("event", string("result")), ("id", string("one")), ("proved", boolean(true)),
+        ("outcome", string("verified")), ("verified", boolean(true)), ("proof", string(source)), ("check", encode(check)),
+        ("attempts", number(3)), ("statement", string(statement)), ("statement_sha256", string(digest(statement)))])
+    let settings = object([("profile", string("kernel"))])
+    let data = object([("problems", number(5))])
+    let incomplete = parse(r#"{"outcome":"error","check":{"verdict":"unverified"}}"#)?
+    let rejected = parse(r#"{"outcome":"unresolved","check":{"verdict":"rejected"}}"#)?
+    let report = bench_summary([row.clone(), incomplete, rejected], Options {}, data, settings, 10.0)?
+    assert !flag(report, "complete") && count(report, "score") == 1 && count(report, "attempted") == 3
+    assert count(report, "unjudged") == 3 && count(report, "remaining") == 2 && count(report, "retries") == 2
+    assert count(report, "replayed") == 1 && count(report, "rejected") == 1 && count(report, "unverified") == 1
+    assert count(report, "errors") == 1 && count(report, "unresolved") == 1
+    let claim = merged(row, object([("proof", string("$source "))]))
+    assert (try bench_summary([claim.clone()], Options {}, data, settings, 0.0)).is_err()
+    assert !scorable(row, "lean4lean")
+    assert flag(report_row("file", "one", statement, [row.clone()]), "proved")
+    assert !flag(report_row("file", "one", "$statement ", [row.clone()]), "proved")
+    assert !flag(report_row("file", "one", statement, [claim.clone()]), "proved")
+    assert event_body(claim).starts_with("unverified record")
+}
+
+test "positive evidence must identify one supported checker per required step" {
+    for name in ["unknown", "leanchecker"] {
+        let report = passing_report()?
+        report.checkers.push(Checker { name: name.clone(), status: "passed", sha256: digest(name) })
+        decide_verdict(mut report,"kernel")
+        assert !report.verified
+    }
+    let report = passing_report()?
+    decide_verdict(mut report,"unknown")
+    assert !report.ok
+    report.checkers[0].sha256 = ""
+    decide_verdict(mut report,"kernel")
+    assert !report.verified
+}
+
+test "a declaration review cannot certify an unrelated theorem" {
+    let report = passing_report()?
+    let source = "theorem goal : True := trivial"
+    let cases: Vec<Vec<str>> = [["x"], ["goal","goal"], [""]]
+    for targets in cases {
+        report.certificate = certificate(report,source,digest("original"),targets,"kernel",fixture_environment(),digest("object"))
+        assert !certified_theorem(encode(report),source)
+    }
+    report.certificate = certificate(report,source,digest("original"),["goal"],"kernel",fixture_environment(),digest("object"))
+    assert certified_theorem(encode(report),source)
+}
+
+test "a refutation requires exactly one elaborated negation of the original" {
+    let positive = fixture()?
+    let negative = fixture()?
+    negative.constants[0].name = "prover_negation"
+    negative.constants[0].signature = Expression { text: "not False", used: [] }
+    assert !matches_negation(positive, negative)
+    positive.constants[0].negation = .Some(Expression { text: "not False", used: [] })
+    assert matches_negation(positive, negative)
+    negative.constants[0].signature.text = "not True"
+    assert !matches_negation(positive, negative)
+    negative.constants[0].signature.text = "not False"
+    positive.constants[0].levels = 1
+    assert !matches_negation(positive, negative)
+    positive.constants[0].levels = 0
+    positive.constants[1].line = .Some(1)
+    assert !matches_negation(positive, negative)
+    positive.constants[1].line = .None
+    negative.constants[0].signature.used = ["x"]
+    assert !matches_negation(positive, negative)
+    assert outcome(Run { statement: "goal", refutation: object([("lean", string("unchecked"))]) }) == "unresolved"
+}

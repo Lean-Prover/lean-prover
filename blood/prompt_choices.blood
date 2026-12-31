@@ -1,0 +1,234 @@
+namespace prover
+
+priv fn command_choices(plugins: std.json.Value) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for (value, title, hint) in [
+        ("/new", "New session", "ctrl+x n"), ("/sessions", "Switch session", "ctrl+x l"),
+        ("/models", "Switch model", "ctrl+x m"), ("/connect", "Connect provider", ""),
+        ("/browse", "Browse problems", "ctrl+b"), ("/theme", "Switch theme", "ctrl+t"),
+        ("/example", "Load an example draft", "f3"),
+        ("/mode", "Switch mode", "shift+tab"), ("/problems", "Insert a problem", "@"),
+        ("/files", "Insert a Lean file", ""), ("/timeline", "Jump to message", "ctrl+x g"),
+        ("/open", "Review a whole Lean file", "ctrl+x o"),
+        ("/find", "Find in conversation", "ctrl+x f"), ("/history", "Search input history", "ctrl+r"),
+        ("/copy", "Copy last response", "ctrl+x y"), ("/sidebar", "Toggle sidebar", "ctrl+x b"),
+        ("/details", "Toggle proof details", ""), ("/queue", "Review queued work", "ctrl+x z"),
+        ("/stream", "Toggle streaming chat", ""), ("/explain", "Draft a question about the last reply", ""),
+        ("/editor", "Open draft in editor", "ctrl+x e"),
+        ("/try", "Try the last chat tactic on my goal", "ctrl+x i"),
+        ("/diff", "Show proof diff", "ctrl+x d"),
+        ("/trace", "Inspect proof steps", "ctrl+x w"), ("/evidence", "Show verification evidence", "ctrl+x v"),
+        ("/verify", "Test Lean and replay locally", ""),
+        ("/fork-chat", "Fork chat from a message", "ctrl+x k"),
+        ("/transcript", "Export visible conversation", "ctrl+x x"),
+        ("/undo", "Undo chat message", "ctrl+x u"), ("/redo", "Redo chat message", "ctrl+x r"),
+        ("/parent", "Return to parent chat", ""), ("/child", "Return to child chat", ""),
+        ("/stash", "Stash current prompt", ""), ("/stashes", "Restore a prompt", ""),
+        ("/providers", "Manage providers", ""), ("/detect", "Detect local servers", ""),
+        ("/profiles", "Manage model profiles", ""), ("/routes", "Show model routes", ""),
+        ("/thinking", "Thinking level", ""), ("/status", "Show checker and session status", "ctrl+x s"),
+        ("/stop", "Stop current work", "esc esc"), ("/clear", "Clear visible messages", ""),
+        ("/help", "Keyboard shortcuts", ""), ("/quit", "Exit prover", "ctrl+d")
+    ] { out.push(Choice { title: title.clone(), value: value.clone(), hint: hint.clone() }) }
+    for (value, title) in [
+        ("/prove", "Prove a Lean statement"), ("/chat", "Ask the selected model"),
+        ("/run", "Run pending problems"), ("/workers", "Set proof workers"),
+        ("/model", "Enter a model ID"), ("/check", "Check a Lean file"),
+        ("/fill", "Preview a proof patch"), ("/review", "Review a patch"),
+        ("/branch", "Branch from a saved proof"), ("/fork", "Fork a proof step or a chat turn"),
+        ("/name", "Rename this chat or proof session"), ("/export", "Export a proof session"),
+        ("/certificate", "Save latest verified proof record"),
+        ("/login", "Sign in to a provider"), ("/logout", "Forget an API key")
+    ] { out.push(Choice { title: title.clone(), value: value.clone(), fill: true }) }
+    for word in terminal_help().split_whitespace() {
+        let value = word.replace(",", "")
+        if !value.starts_with("/") || out.any({ item => item.value == value }) { continue }
+        out.push(Choice { title: value[1..value.len()].clone(), value, category: "Terminal" })
+    }
+    for name in extension_names(plugins, "commands") ?? [] {
+        if !out.any({ item => item.value == "/$name" }) {
+            out.push(Choice { title: name.clone(), value: "/$name", category: "Extension" })
+        }
+    }
+    out
+}
+
+// Exact matches, then prefixes, then word matches. Keep the original order
+// within each rank, so short inputs do not reorder the whole palette.
+priv fn select_choices(items: Vec<Choice>, search: str) -> Vec<Choice> {
+    let query = search.lower().trim()
+    if query.is_empty() { return items.clone() }
+    let top: Vec<Choice> = []
+    let prefix: Vec<Choice> = []
+    let other: Vec<Choice> = []
+    let fuzzy: Vec<Choice> = []
+    let words = query.split_whitespace()
+    for item in items {
+        let key = (item.value.strip_prefix("/") ?? item.value.clone()).lower()
+        let title = item.title.lower()
+        if key == query || title == query || item.value == query { top.push(item.clone()); continue }
+        if key.starts_with(query) || title.starts_with(query) { prefix.push(item.clone()); continue }
+        let body = "$title $key ${item.hint} ${item.category}".lower()
+        if words.all({ word => body.contains(word) }) { other.push(item.clone()); continue }
+        let i = 0u64
+        for j in 0..body.len() {
+            if query.byte(i) == body.byte(j) { i += 1 }
+            if i == query.len() { break }
+        }
+        if i == query.len() { fuzzy.push(item.clone()) }
+    }
+    top.append_move(move prefix)
+    top.append_move(move other)
+    top.append_move(move fuzzy)
+    top
+}
+
+priv fn problem_choices(t: Terminal) -> Vec<Choice> {
+    let rows: Vec<Choice> = []
+    for i in 0..t.problems.len() {
+        let p = t.problems[i]
+        let id = text(p, "id")
+        rows.push(Choice { title: id, value: "$i", hint: text(p, "difficulty"), category: "Problem" })
+    }
+    rows
+}
+
+priv fn mention_start(line: str) -> Option<u64> {
+    if line.is_empty() || line.starts_with("/") { return .None }
+    let i = line.len()
+    while i > 0 && line.len()-i < 160 {
+        i -= 1
+        let b = line.byte(i)
+        if b == 64 {
+            if i == 0 || std.text.is_ascii_space(line.byte(i-1)) { return .Some(i) }
+            return .None
+        }
+        if std.text.is_ascii_space(b) { break }
+    }
+    .None
+}
+
+priv fn prompt_matches(ui: Screen, t: Terminal) -> Vec<Choice> {
+    if ui.prompt.dismissed || ui.line.is_empty() || ui.cursor != ui.line.len() || ui.prompt.selection.is_some() { return [] }
+    if mention_start(ui.line) is .Some(start) { return select_choices(problem_choices(t),ui.line[start+1..ui.line.len()]) }
+    if !ui.line.starts_with("/") || ui.line.len() > 160 || ui.line.contains(" ") || ui.line.contains("\n") { return [] }
+    select_choices(command_choices(ui.plugins), ui.line[1..ui.line.len()])
+}
+
+priv fn proof_choices() -> Vec<Choice> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let titles = session_titles(sessions_dir())
+    let out: Vec<Choice> = []
+    for id in session_ids()? {
+        if id.is_empty() || (try clean_text(id)).is_err() || id.trim() != id || id.contains("\n") { continue }
+        let path = "${sessions_dir()}/$id.jsonl"
+        let .Ok(stat) = (try std.sys.Fs.lstat(path)) else { continue }
+        let title = titles.lookup(id) ?? ""
+        if title.is_empty() && out.len() < 200 {
+            let first = first_record(path)
+            title = cell_clip(screen_text(text(first,"statement")).replace("\n"," "),90)
+        }
+        if title.is_empty() { title = id.clone() }
+        let date = if id.len() >= 8 { id[0..id.floor_char_boundary(8)].clone() } else { id.clone() }
+        out.push(Choice { title, value: id.clone(), hint: "Proof  ·  $date", category: "Proof", updated: stat.modified.ns })
+    }
+    out
+}
+
+priv fn model_choices() -> Vec<Choice> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let data = config_object("${configuration()}/models.json")?
+    let out: Vec<Choice> = []
+    for row in elements(data.get("profiles") ?? array([]))? {
+        let name = clean_text(text(row, "name"))?
+        if name.is_empty() || name.split_whitespace().len() != 1 { continue }
+        let label = text(row, "label")
+        let title = if label.is_empty() || label == name { name.clone() } else { "$label  ·  $name" }
+        let active = if name == text(data, "active") { " *" } else { "" }
+        out.push(Choice { title, value: "/models use $name", pin:name.clone(), hint: "${text(row, "provider")}$active" })
+    }
+    out.push(Choice { title: "Connect provider", value: "/connect", hint: "Local or hosted" })
+    out.push(Choice { title: "Detect local servers", value: "/detect", hint: "Loopback" })
+    out.push(Choice { title: "Enter a model ID", value: "/model", hint: "ID@PROVIDER", fill: true })
+    out.push(Choice { title: "Lean automation only", value: "/model off" })
+    out.push(Choice { title: "Manage profiles", value: "/profiles" })
+    out
+}
+
+priv fn file_choices() -> Vec<Choice> needs { Runtime } fails { Problem } {
+    let root = absolute(".")?
+    let out: Vec<Choice> = []
+    for path in sources(root,".lean",false,500)? {
+        if (try clean_text(path)).is_err() || path.contains("\n") { continue }
+        let .Ok(file) = (try within_workspace(root, path)) else { continue }
+        if (try may_read(root, file)).is_err() { continue }
+        out.push(Choice { title: path.clone(), value: path.clone(), hint: "Lean" })
+    }
+    out
+}
+
+priv fn open_picker(mut ui: Screen, t: Terminal, name: str, query: str = "") needs { Runtime } fails { Problem } {
+    let rows: Vec<Choice> = []
+    match name {
+        "Commands" => { rows = command_choices(ui.plugins) },
+        "Shortcuts" => { rows = shortcut_choices() },
+        "Models" => { rows = pinned_choices(name, model_choices()?) },
+        "Problems" => { rows = problem_choices(t) },
+        "Lean files" | "Open Lean file" | "Reference file" => {
+            rows = file_choices()?
+            if name == "Reference file" {
+                rows = [c.clone() for c in rows if c.value != ui.prompt.file.name]
+            }
+        },
+        "Sessions" => { rows = pinned_choices(name, session_choices()?) },
+        "Themes" => {
+            for theme in theme_options() {
+                let hint = if t.theme == theme { "Current" } else { "" }
+                rows.push(Choice { title: theme.clone(), value: theme.clone(), hint })
+            }
+        },
+        "Thinking" => {
+            for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+                if (try thinking_level(level)).is_err() { continue }
+                let hint = if t.thinking == level { "Current" } else { "" }
+                rows.push(Choice { title: level.clone(), value: "/thinking $level", hint })
+            }
+        },
+        "Mode" => {
+            rows = [Choice { title: "Prove", value: "Prove", hint: "Search and verify" },
+                    Choice { title: "Chat", value: "Chat", hint: "Model text only" },
+                    Choice { title: "Check", value: "Check", hint: "Verify a pasted proof" }]
+        },
+        "Fork chat" => { rows = fork_choices(ui)? },
+        "Export conversation" => { rows = transcript_choices(ui)? },
+        "Timeline" | "Find" => {
+            for i in 0..ui.prompt.posts.len() {
+                let j = ui.prompt.posts.len()-i-1
+                let p = ui.prompt.posts[j]
+                if hidden_post(ui.prompt.edit,p) { continue }
+                rows.push(Choice { title: p.body.replace("\n", " "), value: "$j", hint: p.heading.clone() })
+            }
+        },
+        "Stashed prompts" => {
+            for i in 0..ui.prompt.stash.len() {
+                let j = ui.prompt.stash.len()-i-1
+                let d = ui.prompt.stash[j]
+                rows.push(Choice { title: d.line.replace("\n", " "), value: "$j", hint: d.mode.clone() })
+            }
+        },
+        "Queue" => {
+            for i in 0..ui.queued.len() {
+                let r = ui.queued[i].problem
+                rows.push(Choice { title: text(r, "statement"), value: "$i", hint: "Edit  ·  ${text(r, "id")}" })
+            }
+        },
+        "History" => {
+            for i in 0..ui.history.len() {
+                let line = ui.history[ui.history.len()-i-1]
+                rows.push(Choice { title: line.replace("\n", " "), value: line.clone() })
+            }
+        },
+        _ => fail problem("unknown picker"),
+    }
+    let start = for i in 0..rows.len() { if rows[i].hint == "Current" { break i } } else { 0u64 }
+    ui.prompt.picker = Picker { name: name.clone(), items: rows, query: query.clone(), selected: start }
+    ui.notice = ""
+}

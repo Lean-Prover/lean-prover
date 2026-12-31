@@ -4,14 +4,16 @@ priv fn option_usage(cmd: str, flag: str) -> str {
     let key = flag.strip_suffix("=") ?? flag.clone()
     let value = if !flag.ends_with("=") { "" } else {
         match key {
+            "mode" => " prove|chat|check", "prompt" => " TEXT",
             "extensions" => " PATH", "model" => " ID", "provider" | "set" | "allow-tool" | "require" | "name" | "tactic" | "declaration" => " NAME",
             "models" => if cmd == "providers" { " PROVIDER" } else { " A,B" },
             "output" => if cmd == "prove" { " text|json|transcript" } else { " FILE" },
             "version" => " PIN", "route" => " PROVIDER MODEL", "confirm" => " SHA256", "apply" => " REVISION",
             "cwd" | "workspace" | "dir" | "from" | "prefix" => " DIR", "skip" | "turn" | "session-id" => " ID",
-            "sha256" => " DIGEST",
+            "sha256" | "expect-endpoint" => " DIGEST",
             "hint" | "message" | "seed" | "spec" => " TEXT",
-            "format" => " html|md|jsonl", "url" => " URL", "key" => if cmd == "login" { " -" } else { " KEY|-" },
+            "format" => " html|md|jsonl", "url" => " URL", "key" => if cmd == "local" { " KEY|-" } else { " -" },
+            "kind" => " FORMAT", "env-key" => " VARIABLE", "task" => " TASK", "key-store" => " file|keyring",
             "search" => " MODE", "proposal" => " NAME", "cost-budget-usd" => " USD",
             "map" => " FILE.html",
             "timeout" | "seconds" | "wait" => " SECONDS",
@@ -23,9 +25,14 @@ priv fn option_usage(cmd: str, flag: str) -> str {
     }
     let note = match key {
         "install" => "Install the unpacked Blood release given with --from.",
+        "install-lean" => "Install pinned Lean privately on Linux or Apple silicon macOS.",
+        "archive" => "Use the official archive for this platform with --install-lean.",
+        "local" => "Try the exercise if exactly one local model is listed. No keys or hosted fallback.",
+        "stdlib" => "Use Lean's standard library for standalone goals in a private project.",
         "from" => "Check a trusted, unpacked Blood release directory locally.",
         "prefix" => "Install the native command under this directory (default ~/.local).",
         "sha256" => "Require this SHA-256 digest for the local release manifest.",
+        "expect-endpoint" => "Require the endpoint fingerprint from providers status --json.",
         "version" => "Require this release version for installation.",
         "extensions" => "Load a trusted Python extension file or directory. Repeat to load more.",
         "model" => "Choose a model ID.",
@@ -41,8 +48,9 @@ priv fn option_usage(cmd: str, flag: str) -> str {
         "github" => "Print GitHub Actions annotations.",
         "project" => "Review a project checkpoint.",
         "problems" => "Read benchmark problems from a JSON file.",
-        "set" => "Check the frozen revisions in the named benchmark set.",
-        "limit" => "Limit the number of entries.",
+        "set" => "Choose a frozen set. Use putnam for all 672 supplied-answer PutnamBench targets.",
+        "limit" => if cmd == "bench" { "Select up to N problems. Zero checks the inventory without running Lean." }
+                   else { "Limit the number of entries." },
         "start" => "Choose the first problem by one-based index.",
         "report" => if cmd == "datagen" || cmd == "synth-lean" { "Read a trusted Lean baseline report." } else { "Write a detailed JSON report." },
         "results" => "Write a compact results file.",
@@ -74,9 +82,11 @@ priv fn option_usage(cmd: str, flag: str) -> str {
         "chat-out" => "Write the entries that pass replay.",
         "launcher" => "Choose the path for the training script.",
         "spec" => "Give the intended integer result as an expression.",
-        "continue" => "Resume the latest chat for this project.",
+        "mode" => "Select the initial composer mode.",
+        "prompt" => "Fill the draft without submitting it.",
+        "continue" => if cmd == "tui" { "Open the most recently updated proof or terminal chat." } else { "Resume the latest chat for this project." },
         "cwd" => "Choose the project directory.",
-        "session-id" => "Choose a named chat session.",
+        "session-id" => if cmd == "tui" { "Open a recorded proof or terminal chat by ID." } else { "Choose a named chat session." },
         "max-turns" => "Limit model turns per task.",
         "text-tools" => "Use JSON in text for models without native function calls.",
         "images" => "Allow supported project images and saved images in model requests.",
@@ -87,23 +97,31 @@ priv fn option_usage(cmd: str, flag: str) -> str {
         "format" => "Choose the exported transcript format.",
         "raw" => "Print session events as JSONL.",
         "dir" => "Create a new project at this path.",
-        "url" => "Choose a llama.cpp endpoint.",
+        "url" => if cmd == "providers" { "Choose a loopback or HTTPS API endpoint." } else { "Choose a llama.cpp endpoint." },
+        "kind" => "Select openai (default), responses or anthropic.",
+        "env-key" => "Read the API key from this environment variable.",
+        "task" => "Choose a route for proof, chat, fill, formalize, project or bench.",
+        "key-store" => "Save a key in a private file or in the desktop Secret Service using secret-tool.",
         "port" => "Choose the loopback HTTP port. Default is 8765.",
         "check-file" => "Run a file check through the MCP connection.",
-        "max-model-calls" => "Limit total model requests across the project.",
-        "token-budget" => "Limit total model tokens across the project.",
+        "max-model-calls" => "Limit total model requests across all attempts.",
+        "token-budget" => "Limit total model tokens across all attempts.",
         "cost-budget-usd" => "Cap estimated cost. Requires model prices.",
         "max-attempts" => "Limit the number of formalization drafts.",
         "confirm" => "Confirm the reviewed draft by its SHA-256 digest.",
         "offline" => "Restrict model requests to loopback and use local lemma lookup.",
         "no-model" => "Disable model requests.",
+        "browse" => "Start with the problem list. Ctrl-B toggles the composer.",
+        "stream" => "Show provisional chat text as it arrives from HTTP providers.",
         "line" => "Use the line interface on an interactive terminal.",
+        "screen" => "Require a full-screen terminal, including with TERM=dumb.",
         "no-record" => "Skip session recording.",
         "full-file" => "Allow a complete candidate file. Compare its declarations against the original.",
         "models" => if cmd == "providers" { "Query a provider for model IDs." } else { "Run up to 16 models after one automation pass." },
         "no-hammers" => "Skip the initial Lean tactics.",
         "no-goal-feedback" => "Omit open goals from model prompts.",
-        "max-steps" => "Limit model rounds per attempt. Zero disables model rounds.",
+        "max-steps" => if cmd == "setup" { "Allow 1 to 10 replies to the fixed exercise. Default 3." }
+                       else { "Limit model rounds per attempt. Zero disables model rounds." },
         "context" => "Include file contents in the prompt. Repeat for more files.",
         "adaptive" => "Allow additional rounds after progress.",
         "timeout" => "Limit each toolchain subprocess.",
@@ -112,7 +130,15 @@ priv fn option_usage(cmd: str, flag: str) -> str {
         "dry-run" => "Preview changes without writing.",
         "apply" => "Recheck the proposed change and write it if accepted.",
         "against" => "Compare with the saved specification.",
-        "no-replay" => "Skip leanchecker kernel replay.",
+        "save-certificate" => "Save the exact proof, reference and evidence in a new private JSON file.",
+        "generate-signing-key" => "Create a new Ed25519 private key and FILE.pub.",
+        "sign-key" => "Sign a new proof record with this private key file.",
+        "verify-key" => "Require a proof signature under this trusted public key file.",
+        "signature-only" => "Check only the record signature. This never verifies a Lean proof.",
+        "isolated" => "Require a separate reference, Bubblewrap isolation and Lake Comparator.",
+        "expect-certificate" => "Reverify local inputs and compare with an earlier proof record.",
+        "proof-report" => "Emit lean-prover-report/v1 for one file checked against a separate --against specification.",
+        "no-replay" => "Run diagnostics only. A proof without kernel replay stays unverified.",
         "plan" => "Print tasks and dependencies without running or saving them.",
         "resume" => "Recheck saved results before reuse.",
         "fill" => "Draft file changes into the checkpoint.",
@@ -129,6 +155,8 @@ priv fn option_usage(cmd: str, flag: str) -> str {
         "map" => "Write an interactive offline dependency map.",
         "live" => "Send provider test requests. Charges may apply.",
         "repair" => "Ask a live model to repair a fixed proof and check it with Lean.",
+        "verify" => if cmd == "doctor" { "Run six local Lean checker tests without a model or Mathlib." }
+                    else { "Check imported statements with Lean." },
         "require" => "Require discovery, streaming or tools during live tests.",
         "route" => "Select an endpoint and model. Repeat to compare routes.",
         "workspace" => "Confine file arguments to this project directory.",
@@ -149,11 +177,17 @@ priv fn option_usage(cmd: str, flag: str) -> str {
 }
 
 priv fn command_help(command: str) -> str fails { Problem } {
-    if command.is_empty() || command == "help" { return help() }
+    if command.is_empty() || command == "help" {
+        let rows: Vec<str> = [help(), "", "Workspace options", "  -h, --help                  Show this help.", "  --version                   Print the version."]
+        for flag in flag_list("tui").split_whitespace() { rows.push(option_usage("tui", flag)) }
+        return std.text.join(rows, "\n")
+    }
     if !data_usage(command).is_empty() { return "Usage: prover ${data_usage(command)}" }
-    let summary = for line in help().lines() {
+    let summary = if command == "tui" {
+        "tui  Open the interactive workspace. You can also run prover with no command."
+    } else { for line in help().lines() {
         if line.starts_with("  $command ") { break line.trim() }
-    } else { fail problem("unknown command $command. See prover --help") }
+    } else { fail problem("unknown command $command. See prover --help") } }
     let .Ok(parts) = (try summary.split_once("  ")) else { fail problem("invalid command summary") }
     let usage = if command == "tactic-ranker" {
         "tactic-ranker train CORPUS --out FILE\n       prover tactic-ranker suggest FILE STATEMENT\n       prover tactic-ranker serve FILE"
@@ -162,6 +196,39 @@ priv fn command_help(command: str) -> str fails { Problem } {
     if usage.contains("TARGET") { rows.push("Use File.lean, File.lean:LINE or File.lean:theorem.\n") }
     if command == "login" { rows.push("The provider CLI handles authorization. Use login NAME --key - with piped input to save a key for an HTTP API provider.\n") }
     if command == "serve" { rows.push("Requires PROVER_SANDBOX=strict, Bubblewrap and PROVER_SERVICE_TOKEN.\n") }
+    if command == "providers" {
+        rows.push("  prover providers add NAME --url URL [--kind FORMAT] [--env-key VARIABLE | --key -] [--model ID]")
+        rows.push("  prover providers key NAME [--key-store keyring]   Enter a hidden key.")
+        rows.push("  prover providers forget NAME        Remove a saved key.")
+        rows.push("  prover providers status             Show local settings without making requests.")
+        rows.push("  prover providers detect             Look for local servers without sending keys or prompts.")
+        rows.push("  prover providers setup [NAME]       Choose, test and save a model interactively.")
+        rows.push("  prover providers test NAME [--model ID [--live]]")
+        rows.push("  prover providers route NAME --task TASK --model ID")
+        rows.push("  prover providers routes             Show task rules.")
+        rows.push("  prover providers unroute TASK       Clear one rule.")
+        rows.push("  prover providers --models NAME      Discover model IDs.")
+        rows.push("  prover providers use NAME --model ID")
+        rows.push("Use --model to save and select a profile. Loopback servers can run without a key.\n")
+    }
+    if command == "setup" {
+        rows.push("  prover setup                         Run all six local checks. No downloads or models.")
+        rows.push("  prover setup --install-lean --local  Install Lean, check it and try one local model if available.")
+        rows.push("  prover setup --offline --live --provider ollama --model ID")
+        rows.push("  prover setup --live --provider NAME --model ID --max-steps 3 --save-certificate proof.json")
+        rows.push("  --local only uses loopback. --live requires a proof and may incur provider charges.")
+        rows.push("  Prover checks the toolchain first, then tries up to 3 model replies by default.\n")
+    }
+    if command == "tui" {
+        rows.push("  Open the composer by default. Use --browse or --problems FILE to start in the catalog.")
+        rows.push("  Use --screen for a full-screen TTY. F1 opens help. F3 inserts an example. F4 opens providers.")
+        rows.push("  Tab switches Prove, Chat and Check. Ctrl-P opens commands. Ctrl-B toggles the browser.")
+        rows.push("  Ctrl-Z and Ctrl-Y undo and redo draft edits. Shift-arrows select. Ctrl-C copies a selection.")
+        rows.push("  If Lake is missing, keep the draft with Esc or use c in Status to switch to Chat.")
+        rows.push("  Ctrl-X M selects a model. /connect opens providers. Ctrl-X L switches sessions.")
+        rows.push("  Ctrl-X S opens status. /verify tests Lean. Ctrl-X W shows steps. Ctrl-X V shows evidence.")
+        rows.push("  Ctrl-X K forks a chat. Ctrl-X U and R undo and redo. Ctrl-X X exports a conversation.\n")
+    }
     if command == "bench" { rows.push(data_help()) }
     if command == "review" { rows.push("PATCH is a saved proposal or - for stdin. With --project, pass a checkpoint file.\n") }
     rows.push("Options")
@@ -182,6 +249,10 @@ test "command help uses the supported options of the selected command only" {
     assert command_help("project")?.contains("--workers N")
     assert !command_help("ask")?.contains("--output")
     assert command_help("doctor")?.contains("--route PROVIDER MODEL")
+    assert command_help("")?.contains("prover [options]")
+    assert command_help("")?.contains("--mode prove|chat|check")
+    assert !command_help("")?.contains("prover tui")
+    assert command_help("tui")?.contains("--browse")
     assert parse_cli(["check", "X.lean", "--help"])?.args == ["check"]
     assert (try command_help("unknown")).is_err()
 }

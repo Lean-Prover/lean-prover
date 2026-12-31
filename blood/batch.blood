@@ -153,7 +153,9 @@ priv fn review_dependents(args: std.json.Value, workspace: str) -> std.json.Valu
     let path = project_file(workspace, text(args, "path"))?
     let base = field(args, "base_sha256").as_str() ?? digest(read(path)?)
     let doc = merged(args, object([("base_sha256", string(base)), ("dependents", boolean(true))]))
-    let result = review_batch(workspace, [candidate_task(doc)], 600, true)?
+    // A read-only dependent recheck is useful after saving the candidate.
+    // Leave the change requirement intact for batch writes.
+    let result = review_batch(workspace, [candidate_task(doc)], 600, true, false, "", "", true)?
     let fields = merged(doc, result)
     if !flag(result, "ok") { return fields }
     for file in elements(field(result, "files"))? {

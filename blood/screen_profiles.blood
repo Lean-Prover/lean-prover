@@ -23,7 +23,7 @@ priv fn screen_profiles(mut ui: Screen, choose: bool) needs { std.sys.Fs, std.sy
         let cursor = if i == ui.profile { ">" } else { " " }
         shown.push("$cursor$mark $id    $provider    $label")
     }
-    if ids.is_empty() { shown.push("No saved profiles. Press a to add one.") }
+    if ids.is_empty() { shown.push("Press p to connect a provider or a to add a model profile.") }
     ui.profiles = move ids
     ui.focus = .Models
     screen_detail(mut ui, "Model profiles", std.text.join(shown, "\n"))
@@ -42,6 +42,7 @@ priv fn profile_key(mut ui: Screen, mut t: Terminal, code: str) needs { Runtime,
     }
     let len = ui.profiles.len()
     if code == "q" { ui.focus = .Browse; screen_detail(mut ui); ui.notice = ""; return }
+    if code == "p" { return screen_providers(mut ui, t)? }
     if code == "a" { edit_screen(mut ui, .Prompt, "/models add "); return }
     if id.is_empty() { return }
     if code == "j" || code == "Down" { ui.profile = (ui.profile+1)%len; return screen_profiles(mut ui, false)? }

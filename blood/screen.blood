@@ -3,18 +3,20 @@
 namespace prover
 
 @derive(std.Eq, Copy)
-priv enum Focus { Browse, Search, Prompt, Custom, Confirm, Models, DeleteProfile }
+priv enum Focus { Browse, Search, Prompt, Custom, Confirm, Models, DeleteProfile, Providers, Discovered }
 
 priv struct Screen {
     rows: u64, cols: u64, color: bool, focus: Focus = .Browse, done: bool = false,
     query: str = "", visible: Vec<u64> = [], line: str = "", cursor: u64 = 0,
     draft: str = "", history: Vec<str> = [], recall: u64 = 0, saved: str = "",
     title: str = "", detail: str = "", scroll: u64 = 0, notice: str = "",
-    queued: Vec<std.json.Value> = [], active: Vec<str> = [], stopping: bool = false, external: str = "",
+    queued: Vec<ScreenTicket> = [], active: Vec<str> = [], stopping: bool = false, external: str = "",
     outcomes: Map<str, str>, results: Map<str, str>, tick: u64 = 0, plugins: std.json.Value = .Null,
     pane: u64 = 46, first: u64 = 0, last_press: u64 = 0, drag: bool = false, resized: bool = false,
-    profiles: Vec<str> = [], profile: u64 = 0,
-    resume: ProofSeed = ProofSeed {}, branching: bool = false,
+    profiles: Vec<str> = [], profile: u64 = 0, provider_rows: Vec<str> = [], provider: str = "",
+    resume: ProofSeed = ProofSeed {}, branching: bool = false, confirm_test: bool = false,
+    compose: bool = false, prompt: PromptState = PromptState {},
+    probing: bool = false, probe: Option<ProbeTask> = .None, model_scope: str = "",
 }
 
 priv fn screen_text(s: str) -> str {
@@ -43,23 +45,28 @@ priv fn cell(s: str, width: u64) -> str {
     if size < width { "${clipped}${" ".repeat(width-size)}" } else { clipped }
 }
 
-priv fn screen_lines(text: str, width: u64) -> Vec<str> {
+priv fn screen_lines(text: str, width: u64, prose: bool = false) -> Vec<str> {
     let rows: Vec<str> = []
     for line in screen_text(text).split("\n") {
         let start = 0u64
         let at = 0u64
         let cells = 0u64
+        let space = 0u64
         while at < line.len() {
             let g = std.text.cluster_in(line, at, line.len())
             if cells + g.width > width && at > start {
+                if prose && space > start && line.byte(at) != 32 { at = space }
                 rows.push(line[start..at].clone())
+                if prose { while at < line.len() && line.byte(at) == 32 { at += 1 } }
                 cells = 0
                 start = at
+                continue
             }
+            if line.byte(at) == 32 { space = at }
             cells += g.width
             at = g.end
         }
-        rows.push(line[start..at].clone())
+        if !prose || at > start || line.is_empty() { rows.push(line[start..at].clone()) }
     }
     rows
 }
@@ -69,6 +76,7 @@ priv fn screen_keys() -> str {
   j / k      Next / previous problem    0 / G      First / last
   /          Filter by name, tier or statement
   Enter      Inspect statement and latest result
+  Tab        Bring this problem into the composer for review
   PgUp / PgDn   Scroll details           Esc        Back or clear filter
   y          Send statement to clipboard using OSC 52
   Mouse      Drag the divider to resize. Double-click to reset.
@@ -85,6 +93,7 @@ Commands
   Ctrl-J     Insert line in a custom theorem
   v          Sessions                    l          Leaderboard
   m / Ctrl-O Models                      Ctrl-R     Reload catalog
+  Ctrl-B     Return to conversation      Ctrl-P     Command palette
   ?          This help                   q          Quit
 
 "#
@@ -143,10 +152,15 @@ priv fn screen_item(ui: Screen, t: Terminal, index: u64, width: u64) -> str {
     let current = index == t.current
     let id = text(t.problems[index], "id")
     let result = ui.outcomes.lookup(id) ?? ""
-    let marker = if ui.active.contains(id) { "*" } else if ui.queued.any({ r => text(r, "id") == id }) { "+" }
+    let marker = if ui.active.contains(id) { "*" } else if ui.queued.any({ r => text(r.problem, "id") == id }) { "+" }
                  else if result == "verified" { "∎" } else if !result.is_empty() { "!" } else { " " }
     let lead = if current { ">" } else { " " }
-    let label = cell("$lead$marker $id", width)
+    let label = cell("$lead$marker $id",width)
+    let tier = text(t.problems[index],"difficulty")
+    if width >= 34 && !tier.is_empty() && std.text.str_width(id)+std.text.str_width(tier)+7 <= width {
+        let end = std.text.str_width(tier)+2
+        label = "${cell("$lead$marker $id",width-end)} $tier "
+    }
     if current { return screen_style(ui, t, "selected", label) }
     if result == "verified" { return screen_style(ui, t, "solved", label) }
     if !result.is_empty() { return screen_style(ui, t, "failed", label) }
@@ -157,7 +171,14 @@ priv fn screen_item(ui: Screen, t: Terminal, index: u64, width: u64) -> str {
 priv fn screen_input(ui: Screen, width: u64) -> (str, u64) {
     let shown = ui.line.replace("\n", "↵")
     let before = ui.line[0..ui.cursor].clone().replace("\n", "↵")
-    let pos = before.len()
+    text_window(shown,before.len(),width)
+}
+
+priv fn field_window(value: str, width: u64) -> (str,u64) {
+    text_window(value,value.len(),width)
+}
+
+priv fn text_window(shown: str, pos: u64, width: u64) -> (str,u64) {
     let start = pos
     let cells = 0u64
     while start > 0 {
@@ -176,21 +197,22 @@ priv fn screen_frame(mut ui: Screen, t: Terminal, usage: Budget = Budget {}) -> 
     let frame = "\x1b[?25l"
     if width < 32 || height < 9 {
         screen_row(mut frame, 1, cell("Resize to 32 × 9 or larger", width))
-        if height > 1 { screen_row(mut frame, 2, cell("q  Quit", width)) }
+        if height > 1 { screen_row(mut frame, 2, cell("Ctrl-D  Quit", width)) }
         return frame
     }
-    let route = if t.opts.route is .Some(r) { "${r.model} · ${r.name}" } else { "Lean automation" }
+    if ui.compose || ui.prompt.secret.is_some() { return prompt_frame(mut ui, t, usage) }
+    let route = if t.opts.route is .Some(r) { "${r.model} · ${r.name}" } else if no_lean(ui) { "Lean setup required" } else { "Lean automation" }
     let totals = "${t.solved}/${t.runs} proved"
     let columns = pane_width(ui.pane, width)
     let count = ui.visible.len()
     let pos = for i in 0..count { if ui.visible[i] == t.current { break i+1 } } else { 0u64 }
-    let head = if width >= 62 { " Lean Prover    $route" } else { " Lean Prover" }
+    let head = if width >= 62 { " ◆  Lean Prover   /   Problems     $route" } else { " ◆  Lean Prover" }
     let header = "${cell(head, width-totals.len()-2)} $totals "
-    screen_row(mut frame, 1, screen_style(ui, t, "mast", header))
+    screen_row(mut frame,1,screen_style(ui,t,"bright",header))
     let workers = if t.workers == 1 { "worker" } else { "workers" }
     let calls = if t.calls+usage.calls == 1 { "call" } else { "calls" }
     let cost = terminal_cost(t, usage)
-    let status = " $pos/$count problems    ${t.workers} $workers    ${t.calls+usage.calls} model $calls    ${t.tokens+usage.input} tokens$cost"
+    let status = " $pos/$count problems    ${t.workers} $workers    ${t.calls+usage.calls} model $calls    ${t.tokens+usage.input+usage.output} tokens$cost"
     screen_row(mut frame, 2, screen_style(ui, t, "dim", cell(status, width)))
     let p = t.problems[t.current]
     let name = text(p, "id")
@@ -201,8 +223,11 @@ priv fn screen_frame(mut ui: Screen, t: Terminal, usage: Budget = Budget {}) -> 
                else if count == 0 { "Edit the search or press Esc to clear it." } else { screen_problem(ui, p) }
     let left = if columns == 0 { "" } else { "${cell(" Problems", columns)} │ " }
     let right = width - std.text.str_width(left) - 1
-    let rows = screen_lines(body, right)
-    let room = height - 7
+    let preview = ui.title.is_empty() && count > 0 && height >= 17
+    let rows = screen_lines(body,if preview { right-4 } else { right })
+    let statement_rows = if preview { screen_lines(text(p,"statement"),right-4).len() } else { 0u64 }
+    let room = height-7
+    let tips = preview && rows.len()+7 <= room && !ui.results.contains(name)
     let last = if rows.len() > room { rows.len()-room } else { 0u64 }
     ui.scroll = std.num.min(ui.scroll, last)
     let paging = if last == 0 { "" } else { "  ${ui.scroll+1}/${rows.len()}" }
@@ -216,34 +241,59 @@ priv fn screen_frame(mut ui: Screen, t: Terminal, usage: Budget = Budget {}) -> 
                         else { screen_style(ui, t, "sidebar", " ".repeat(columns)) }
             a = "$label${screen_style(ui, t, "border", " │ ")}"
         }
-        let detail = cell(rows.get(i+ui.scroll) ?? "", right)
-        screen_row(mut frame, i+4, "$a${screen_style(ui, t, "body", " $detail")}")
+        let idx = i+ui.scroll
+        let label = rows.get(idx) ?? ""
+        let line = screen_style(ui,t,"body",cell(" $label",right+1))
+        if preview && idx < statement_rows {
+            line = "${screen_style(ui,t,"input","┃")}${screen_style(ui,t,"prompt",cell("  $label",right))}"
+        } else if tips {
+            if i == statement_rows+1 {
+                line = screen_style(ui,t,"muted",cell(" Open goal   ·   $tier",right+1))
+            }
+            if i == statement_rows+3 {
+                line = screen_style(ui,t,"accent",cell(" Tab    Edit in composer",right+1))
+            }
+            if i == statement_rows+4 {
+                let hint = if no_lean(ui) { " p      Lean setup" } else { " p      Prove this goal" }
+                line = screen_style(ui,t,"body",cell(hint,right+1))
+            }
+            if i == statement_rows+5 { line = screen_style(ui,t,"body",cell(" y      Copy statement",right+1)) }
+        }
+        screen_row(mut frame,i+4,"$a$line")
     }
     let border = "─".repeat(width)
-    screen_row(mut frame, height-3, screen_style(ui, t, "dim", border))
+    screen_row(mut frame,height-3,screen_style(ui,t,"border",border))
     let status_line = ui.notice.clone()
     if !ui.active.is_empty() {
-        let running = if ui.stopping { "Stopping" } else { "Proving" }
+        let running = if ui.stopping { "Stopping" } else if ui.probing || ui.prompt.responding { ui.prompt.activity.clone() } else { "Proving" }
         let names = std.text.join(ui.active, ", ")
         let pulse = ["·  ", "·· ", "···", " ··", "  ·"]
         status_line = "$running ${pulse[ui.tick % 5]}  $names    ${ui.queued.len()} queued    s Stop"
     } else if status_line.is_empty() && !ui.query.is_empty() { status_line = "Filter  ${ui.query}    Esc Clear" }
-    else if status_line.is_empty() { status_line = "Ready    Enter Inspect    Space Queue    PgUp / PgDn Scroll" }
+    else if status_line.is_empty() { status_line = "Ready    Tab Edit    Enter Inspect    Space Queue    PgUp / PgDn Scroll" }
     let tone = if status_line.starts_with("Error:") || ui.stopping { "warn" } else { "body" }
     screen_row(mut frame, height-2, screen_style(ui, t, tone, cell(" $status_line", width)))
     let prefix = match ui.focus {
-        .Models => " j/k Move    Enter Select    a Add    e Edit    d Delete",
+        .Models => " j/k Move    Enter Select    p Providers    a Add    e Edit    d Delete",
+        .Providers => " d Detect local    Enter Models    t Test    i Enter ID    a Add    s API key",
+        .Discovered => if ui.confirm_test { " y Send test    Any other key Cancel" } else { " Enter Select    t Test model    i Enter ID    Esc Back" },
         .DeleteProfile => " y Delete    n Cancel",
         .Search => " Find  ", .Prompt => " > ", .Custom => " Lean  ", .Confirm => " Run visible pending problems?  y / n", .Browse => " : Command    / Search    c Custom theorem",
     }
     let hints = match ui.focus {
         .Models => " * Saved selection    Esc Back",
+        .Providers | .Discovered => " j/k Move    Esc Back    q Close",
         .DeleteProfile => " This removes the saved profile. Esc Back",
         .Search => " Enter Keep filter    Esc Cancel",
         .Custom => " Enter Prove    Ctrl-J New line    Esc Save draft",
         .Prompt => " Enter Submit    Tab Complete    Up / Down History    Esc Back",
         .Confirm => " Press y to run    Esc Cancel",
-        .Browse => " j/k Move    p Prove    r Run    v Sessions    m Models    ? Keys    q Quit",
+        .Browse => {
+            let leave = if ui.prompt.return_to_prompt { "esc back" } else { "q quit" }
+            if width >= 76 { " ↑↓ move    p prove    r run    ctrl+b prompt    m models    ? keys    $leave" }
+            else if width >= 49 { " ↑↓ move   p prove   ctrl+b prompt   $leave" }
+            else { " ↑↓ move   p prove   $leave" }
+        },
     }
     let editing = ui.focus == .Search || ui.focus == .Prompt || ui.focus == .Custom
     let pos_x = 0u64

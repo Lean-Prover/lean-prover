@@ -56,6 +56,10 @@ priv fn check_core(pins: str, problems: Vec<std.json.Value>) fails { Problem } {
 
 priv fn problem_set(path: str, raw: str, set_name: str = "") -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
     let problems = load_problems(raw, true)?
+    if set_name == "putnam" {
+        let _ = putnam_inventory(problems, digest(raw))?
+        return problems
+    }
     let core = absolute(path)? == absolute(benchmark_path()?)?
     let frozen = if core && set_name.is_empty() { "core" } else { set_name.clone() }
     if !frozen.is_empty() {
@@ -68,13 +72,227 @@ priv fn problem_set(path: str, raw: str, set_name: str = "") -> Vec<std.json.Val
     problems
 }
 
+priv fn benchmark_route(opts: Options) -> std.json.Value {
+    let config = std.json.object()
+    config.push("max_steps", number(opts.max_steps))
+    if opts.route is .Some(r) {
+        if r.temperature is .Some(t) { config.push("temperature", std.json.Value.from_f64(t)) }
+        if !r.thinking.is_empty() { config.push("thinking", string(r.thinking)) }
+        if r.price is .Some(rate) {
+            config.push("input_rate", std.json.Value.from_f64(rate.incoming))
+            config.push("output_rate", std.json.Value.from_f64(rate.outgoing))
+            if rate.cached is .Some(c) { config.push("cached_rate", std.json.Value.from_f64(c)) }
+        }
+    }
+    merged(config.finish(), route_details(opts))
+}
+
+priv fn benchmark_project(root: str) -> str needs { std.sys.Fs } {
+    input_stamp(root, "", ["lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json",
+        "src/ProverSupport/ProverSupport.lean"])
+}
+
+priv fn benchmark_settings(opts: Options, profile: str, workers: u64, problems: Vec<std.json.Value> = [])
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let root = bundled()?
+    let project = benchmark_project(root)
+    let toolchain = (read("$root/lean-toolchain") ?? "").trim()
+    let engine = artifact_hash(std.sys.Process.self_path() ?? "")
+    let search = !env("PROVER_SEARCH").is_empty()
+    let route = benchmark_route(opts)
+    let overrides = std.json.object()
+    if opts.tiered {
+        let seen = Set.new<str>()
+        for item in problems {
+            let difficulty = text(item, "difficulty")
+            if !seen.insert(difficulty.clone()) { continue }
+            let chosen = benchmark_route(tier_settings(opts, difficulty)?)
+            if checkpoint_json(chosen) != checkpoint_json(route) { overrides.push(difficulty, chosen) }
+        }
+    }
+    let settings = object([("profile", string(profile)), ("lean", optional_string(toolchain)),
+        ("engine_binary_sha256", optional_string(engine)), ("jobs", number(opts.jobs)), ("tiered", boolean(opts.tiered)),
+        ("automation", boolean(env("PROVER_AUTOMATION") != "0")), ("search", boolean(search)),
+        ("search_depths", encode(search_depths(search))), ("width", number(opts.width)), ("overrides", overrides.finish()),
+        ("search_budget", number(std.num.parse_u64(env("PROVER_SEARCH_BUDGET")) ?? 1000)),
+        ("tactic", string(opts.tactic)), ("preamble_sha256", string(digest(opts.preamble))),
+        ("project_sha256", string(project)), ("parallel", number(workers)), ("timeout", number(opts.timeout)),
+        ("attempts", number(opts.attempts)), ("offline", boolean(opts.offline)),
+        ("adaptive", boolean(opts.adaptive)), ("hammers", boolean(!opts.skip_hammers)),
+        ("goal_feedback", boolean(opts.feedback)), ("full_file", boolean(opts.full_file))])
+    merged(settings, route)
+}
+
+priv fn require_benchmark_tools(opts: Options, profile: str) needs { Runtime } fails { Problem } {
+    let p = open_project("", opts.timeout)?
+    defer discard_dir(p.dir)
+    let tools: Vec<str> = ["leanchecker"]
+    if profile != "kernel" { tools.push("leanexport"); tools.push("lake") }
+    if profile == "lean4lean" { tools.push("lean4lean") }
+    for name in tools {
+        if !exists("${parent(p.lean)}/$name") { fail problem("benchmark requires $name beside Lean. No proofs attempted") }
+    }
+}
+
+priv fn scorable(row: std.json.Value, profile: str, preamble: str = "") -> bool {
+    let check = field(row, "check")
+    let cert = field(check, "certificate")
+    let statement = text(row, "statement").trim()
+    let .Ok(sig) = (try signature(statement)) else { return false }
+    let prefix = if preamble.is_empty() { header() } else { preamble.clone() }
+    flag(row, "proved") && flag(row, "verified") && text(row, "outcome") == "verified" &&
+        text(row, "statement_sha256") == digest(statement) && certified_theorem(check, text(row, "proof")) &&
+        text(cert, "profile") == profile && text(cert, "spec_sha256") == digest("$prefix$sig\n  sorry\n")
+}
+
+priv fn replay_benchmark_proof(row: std.json.Value, opts: Options, profile: str, validate: bool)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    if !scorable(row, profile, opts.preamble) { fail problem("unbound previous benchmark proof") }
+    let args = object([("statement", field(row, "statement")), ("lean_code", field(row, "proof"))])
+    let checked = validate_proof(args, opts.timeout, opts.preamble)?
+    let fresh = field(checked, "check")
+    if !flag(checked, "verified") || text(field(fresh, "certificate"), "sha256") !=
+       text(field(field(row, "check"), "certificate"), "sha256") {
+        fail problem("previous benchmark proof failed verification or its environment changed")
+    }
+    let mark = if validate { "validated" } else { "lean" }
+    merged(row, object([("check", fresh), ("verification", string(mark))]), ["error"])
+}
+
+// A refutation checks the negated theorem. It never increases the solve count.
+// Check saved bindings before considering a report, then replay on resume.
+priv fn bound_refutation(row: std.json.Value, profile: str) -> bool {
+    let evidence = field(row, "false")
+    let statement = text(row, "statement")
+    let .Ok(sig) = (try signature(statement)) else { return false }
+    let original = "${header()}$sig\n  sorry\n"
+    let goal = text(evidence, "proposition")
+    let negative = "${header()}theorem prover_negation : ¬ ($goal) := by\n  sorry\n"
+    let check = field(evidence, "check")
+    !flag(row, "proved") && !flag(row, "verified") && text(row, "outcome") == "refuted" &&
+        text(row, "proof").is_empty() && text(row, "error").is_empty() && !goal.trim().is_empty() &&
+        text(row, "statement_sha256") == digest(statement.trim()) && text(evidence, "negation_spec") == negative &&
+        text(field(check, "certificate"), "profile") == profile &&
+        certified_refutation(evidence, statement, digest(original))
+}
+
+priv fn replay_refutation(row: std.json.Value, profile: str, timeout: u64) -> std.json.Value
+    needs { Runtime } fails { Problem } {
+    if !bound_refutation(row, profile) { fail problem("unbound benchmark refutation for ${text(row, "id")}") }
+    let evidence = field(row, "false")
+    let statement = text(row, "statement")
+    let original = "${header()}${signature(statement)?}\n  sorry\n"
+    let proposal = object([("statement", field(evidence, "proposition"))])
+    let p = open_project("", timeout)?
+    defer discard_dir(p.dir)
+    let fresh = checked_refutation(p, statement, original, header(), proposal, text(evidence, "lean"))?
+    let actual = field(field(fresh, "check"), "certificate")
+    let previous = field(field(evidence, "check"), "certificate")
+    if !fresh.is_object() || text(actual, "sha256") != text(previous, "sha256") {
+        fail problem("refutation replay failed or the environment changed for ${text(row, "id")}")
+    }
+    merged(row, object([("false", fresh), ("verification", string("validated"))]))
+}
+
+// Recorded usage is self-reported. Reject contradictory route or usage
+// fields before reusing a checkpoint, even if a proof will be replayed.
+priv fn benchmark_usage(row: std.json.Value, route: std.json.Value) -> bool {
+    let calls = count(row, "model_calls")
+    let price = text(row, "pricing_status")
+    let cost = field(row, "cost_usd").as_f64() ?? -1.0
+    let tokens = count(row, "tokens")
+    if text(row, "model") != text(route, "model") ||
+       checkpoint_json(field(row, "provider")) != checkpoint_json(field(route, "provider")) ||
+       field(row, "model_calls").as_u64().is_none() || field(row, "tokens").as_u64().is_none() ||
+       field(row, "prompt_tokens").as_u64().is_none() || field(row, "completion_tokens").as_u64().is_none() ||
+       tokens != count(row, "prompt_tokens").saturating_add(count(row, "completion_tokens")) ||
+       !has_key(row, "cost_usd") { return false }
+    if calls == 0 { return price == "not_used" && tokens == 0 && cost == 0.0 }
+    if text(route, "model").is_empty() { return false }
+    if price == "estimated" { return cost.is_finite() && cost >= 0.0 }
+    (price == "unknown_usage" || price == "unknown_price" || price == "partial") && field(row, "cost_usd").is_null()
+}
+
+priv fn review_benchmark_row(row: std.json.Value, task: std.json.Value, settings: std.json.Value) fails { Problem } {
+    let id = text(task, "id")
+    let statement = text(task, "statement")
+    let tier = text(task, "difficulty")
+    if text(row, "id") != id || text(row, "statement") != statement || text(row, "difficulty") != tier ||
+       text(row, "statement_sha256") != digest(statement.trim()) || text(row, "statement_hash") != digest("${statement.trim()}\n") {
+        fail problem("benchmark task order or statement mismatch at $id")
+    }
+    let override = field(field(settings, "overrides"), tier)
+    let route = if override.is_object() { override } else { settings.clone() }
+    let seconds = field(row, "seconds").as_f64() ?? -1.0
+    if !benchmark_usage(row, route) || !seconds.is_finite() || seconds < 0.0 ||
+       field(row, "total_tokens").as_u64() != field(row, "tokens").as_u64() ||
+       field(row, "steps").as_u64() != field(row, "model_calls").as_u64() ||
+       count(row, "attempts") == 0 || count(row, "attempts") > count(settings, "attempts") {
+        fail problem("inconsistent route, time, attempts or usage at $id")
+    }
+    if has_key(row, "attempt_usage") {
+        let attempts = elements(field(row, "attempt_usage"))?
+        let totals = UsageTotals {}
+        if attempts.len() < 2 || attempts.len() > count(row, "attempts") { fail problem("inconsistent attempt count at $id") }
+        for part in attempts {
+            if !benchmark_usage(part, route) { fail problem("inconsistent attempt usage at $id") }
+            add_usage(mut totals, part)
+        }
+        if totals.calls != count(row, "model_calls") || totals.tokens != count(row, "tokens") {
+            fail problem("inconsistent attempt totals at $id")
+        }
+    }
+    let state = text(row, "outcome")
+    let proved = state == "verified"
+    let mark = text(row, "verification")
+    if !field(row, "proved").is_bool() || !field(row, "verified").is_bool() ||
+       flag(row, "proved") != proved || flag(row, "verified") != proved || !text(row, "error").is_empty() ||
+       (proved && mark != "lean" && mark != "validated") || (!proved && !text(row, "proof").is_empty()) ||
+       (state == "unresolved" && (!mark.is_empty() || verification_blocked(field(row, "check")))) ||
+       (state == "refuted" && !mark.is_empty() && mark != "lean" && mark != "validated") ||
+       (!proved && state != "unresolved" && state != "refuted") {
+        fail problem("inconsistent benchmark verdict at $id")
+    }
+}
+
+priv fn benchmark_outcome(run: Run) -> str {
+    let state = outcome(run)
+    if state == "error" || (state == "unresolved" && verification_blocked(run.check)) {
+        if run.error.contains("timed out") || text(run.check, "reason").contains("timed out") { return "timed_out" }
+        if toolchain_unavailable(run.error) || verification_blocked(run.check) { return "unavailable" }
+    }
+    state
+}
+
+priv fn benchmark_row(item: std.json.Value, run: Run, opts: Options) -> std.json.Value {
+    let state = benchmark_outcome(run)
+    let statement = text(item, "statement")
+    let verified = state == "verified" || state == "refuted"
+    merged(payload(run, opts), object([("id", field(item, "id")), ("difficulty", field(item, "difficulty")),
+        ("statement_hash", string(digest("${statement.trim()}\n"))), ("outcome", string(state)),
+        ("verification", if verified { string("lean") } else { .Null }), ("attempts", number(run.attempts))]))
+}
+
 priv fn benchmark(path: str, opts: Options, start: u64, limit: u64, report_path: str, workers: u64, set_name: str = "", validate: bool = false)
     -> std.json.Value needs { Runtime, std.tasks.Tasks } fails { Problem } {
     let raw = read(path)?
     let problems = problem_set(path, raw, set_name)?
     if problems.is_empty() || start > problems.len() { fail problem("no problems selected") }
+    let started = std.sys.Clock.now()
     let results: Vec<std.json.Value> = []
     let hash = digest(raw)
+    let profile = verification_profile()?
+    let dataset = dataset_info(problems, hash)?
+    let settings = benchmark_settings(opts, profile, workers, problems)?
+    let previous_wall = 0.0
+    if hash == putnam_sha256() {
+        try { require_benchmark_tools(opts, profile)? } catch {
+            Problem { message } => return merged(dataset, object([("status", string("blocked")), ("reason", string(message)),
+                ("verification_profile", string(profile)), ("settings", settings), ("score", std.json.Value.Null),
+                ("complete", boolean(false)), ("attempted", number(0)), ("unjudged", number(problems.len())),
+                ("remaining", number(problems.len())), ("results", array([]))])),
+        }
+    }
     if !report_path.is_empty() && exists(report_path) {
         if absolute(path)? == absolute(report_path)? { fail problem("report must be separate from problems") }
         if start > 1 {
@@ -82,18 +300,24 @@ priv fn benchmark(path: str, opts: Options, start: u64, limit: u64, report_path:
             if text(old, "problems_sha256") != hash || count(old, "max_steps") != opts.max_steps {
                 fail problem("report is from another benchmark or step budget")
             }
+            if has_key(old, "verification_profile") && text(old, "verification_profile") != profile {
+                fail problem("prior report uses a different verification profile")
+            }
+            if checkpoint_json(field(old, "settings")) != checkpoint_json(settings) ||
+               text(old, "solver") != "blood/1" || count(old, "schema_version") != 1 {
+                fail problem("prior benchmark environment or solver settings differ")
+            }
+            previous_wall = field(old, "wall_seconds").as_f64() ?? 0.0
             for item in elements(field(old, "results"))? {
                 if results.len() >= start-1 { break }
-                if text(item, "id") != text(problems[results.len()], "id") { fail problem("prior results out of order") }
-                let statement = text(problems[results.len()], "statement")
-                if statement != text(item, "statement") { fail problem("prior statement changed") }
-                if flag(item, "proved") {
-                    let checked = validate_proof(object([("statement", string(statement)), ("lean_code", field(item, "proof"))]))?
-                    if !flag(checked, "ok") { fail problem("previous benchmark proof failed verification") }
+                review_benchmark_row(item, problems[results.len()], settings)?
+                if text(item, "outcome") == "refuted" || field(item, "false").is_object() {
+                    results.push(replay_refutation(item, profile, opts.timeout)?)
+                } else if flag(item, "proved") {
+                    results.push(replay_benchmark_proof(item, opts, profile, validate)?)
+                } else {
+                    results.push(item.clone())
                 }
-                if validate && flag(item, "proved") {
-                    results.push(merged(item, object([("verification", string("validated"))])))
-                } else { results.push(item.clone()) }
             }
             if results.len() != start-1 { fail problem("prior report is missing results") }
         }
@@ -108,51 +332,116 @@ priv fn benchmark(path: str, opts: Options, start: u64, limit: u64, report_path:
         for run in runs {
             let item = problems[at]
             let statement = text(item, "statement")
-            let extras = object([("id", field(item, "id")), ("difficulty", field(item, "difficulty")),
-                ("statement_hash", string(digest("${statement.trim()}\n"))),
-                ("verification", if run.proof.is_empty() { .Null } else { string("lean") }),
-                ("trace", encode(run.events)), ("attempts", number(run.attempts))])
-            let row = merged(payload(run, opts), extras)
-            if validate && flag(row, "proved") {
-                let checked = validate_proof(object([("statement", string(statement)), ("lean_code", string(run.proof))]))?
-                if flag(checked, "ok") { row = merged(row, object([("verification", string("validated"))])) }
-                else {
-                    row = merged(row, object([("proved", boolean(false)), ("outcome", string("error")),
-                        ("verification", std.json.Value.Null), ("proof", std.json.Value.Null), ("error", field(checked, "reason"))]))
+            let row = merged(benchmark_row(item, run, opts), object([("trace", encode(run.events))]))
+            if validate && text(row, "outcome") == "refuted" {
+                row = replay_refutation(row, profile, opts.timeout)?
+            } else if validate && flag(row, "proved") {
+                let checked = validate_proof(object([("statement", string(statement)), ("lean_code", string(run.proof))]), opts.timeout)?
+                if flag(checked, "verified") {
+                    row = merged(row, object([("verification", string("validated")), ("check", field(checked, "check"))]))
+                } else {
+                    row = merged(row, object([("proved", boolean(false)), ("verified", boolean(false)), ("outcome", string("error")),
+                        ("verification", std.json.Value.Null), ("proof", std.json.Value.Null), ("check", field(checked, "check")),
+                        ("error", field(checked, "reason"))]))
                 }
             }
             results.push(move row)
             at += 1
         }
         if at == end || !report_path.is_empty() {
-            report = bench_summary(results, opts, hash, problems.len())
+            if read(path)? != raw || benchmark_project(bundled()?) != text(settings, "project_sha256") {
+                fail problem("benchmark inputs changed while solving")
+            }
+            let wall = previous_wall + elapsed(started)
+            report = bench_summary(results, opts, dataset, settings, wall)?
             if !report_path.is_empty() { write_mode(report_path, "${report.encode()}\n", 384)? }
         }
     }
     report
 }
 
-priv fn bench_summary(results: Vec<std.json.Value>, opts: Options, hash: str, total: u64) -> std.json.Value {
+priv fn bench_summary(results: Vec<std.json.Value>, opts: Options, dataset: std.json.Value,
+                      settings: std.json.Value, wall: f64, include_rows: bool = true) -> std.json.Value fails { Problem } {
     let score = 0u64
+    let blocked = 0u64
+    let rejected = 0u64
+    let errors = 0u64
+    let replayed = 0u64
+    let retries = 0u64
+    let unresolved = 0u64
+    let refuted = 0u64
+    let problems = count(dataset, "problems")
+    if results.len() > problems { fail problem("more benchmark results than tasks") }
+    let remaining = problems - results.len()
+    let unjudged = remaining
+    let seconds = 0.0
     let totals = UsageTotals {}
     for r in results {
-        if flag(r, "proved") { score += 1 }
+        let negative = text(r, "outcome") == "refuted"
+        if (negative || field(r, "false").is_object()) && !bound_refutation(r, text(settings, "profile")) {
+            fail problem("unbound benchmark refutation for ${text(r, "id")}")
+        }
+        let check = if negative { field(field(r, "false"), "check") } else { field(r, "check") }
+        if flag(r, "proved") {
+            if !scorable(r, text(settings, "profile")) { fail problem("unbound benchmark proof for ${text(r, "id")}") }
+            score += 1
+        } else if flag(r, "verified") || text(r, "outcome") == "verified" {
+            fail problem("inconsistent benchmark verdict for ${text(r, "id")}")
+        }
+        let failed = (!flag(r, "proved") && !negative && text(r, "outcome") != "unresolved") ||
+                     !text(r, "error").is_empty()
+        let missing = verification_blocked(check)
+        if failed { errors += 1 }
+        if missing { blocked += 1 }
+        if failed || missing { unjudged += 1 }
+        else if !flag(r, "proved") {
+            if text(r, "outcome") == "refuted" { refuted += 1 } else { unresolved += 1 }
+        }
+        let passes = count(r, "attempts")
+        if passes > 1 { retries = retries.saturating_add(passes - 1) }
+        if text(check, "verdict") == "rejected" { rejected += 1 }
+        if (flag(r, "proved") || negative) && flag(check, "replayed") { replayed += 1 }
+        seconds += field(r, "seconds").as_f64() ?? 0.0
         add_usage(mut totals, r)
     }
-    object([("score", number(score)), ("total", number(results.len())), ("total_tokens", number(totals.tokens)),
-        ("total_cost_usd", aggregate_price(totals)), ("pricing_status", string(totals.status)),
+    let complete = unjudged == 0
+    let coverage = if results.is_empty() { std.json.Value.Null }
+                   else { std.json.Value.from_f64(replayed.to_f64() / results.len().to_f64()) }
+    let cost = aggregate_price(totals)
+    let per_proof = if score != 0 && cost.as_f64() is .Some(usd) { std.json.Value.from_f64(usd/score.to_f64()) }
+                    else { std.json.Value.Null }
+    merged(dataset, object([("score", number(score)), ("total", number(results.len())), ("total_tokens", number(totals.tokens)),
+        ("attempted", number(results.len())), ("remaining", number(remaining)), ("unjudged", number(unjudged)),
+        ("unresolved", number(unresolved)), ("refuted", number(refuted)), ("retries", number(retries)),
+        ("status", string(if complete { "complete" } else { "incomplete" })), ("replay_coverage", coverage),
+        ("wall_seconds", std.json.Value.from_f64(wall)), ("solver_seconds", std.json.Value.from_f64(seconds)),
+        ("total_cost_usd", cost), ("cost_per_verified_usd", per_proof), ("pricing_status", string(totals.status)),
         ("model_calls", number(totals.calls)), ("max_steps", number(opts.max_steps)), ("solver", string("blood/1")),
-        ("problems_sha256", string(hash)), ("schema_version", number(1)),
-        ("complete", boolean(results.len() == total)), ("results", encode(results))])
+        ("schema_version", number(1)), ("verification_profile", field(settings, "profile")), ("settings", settings.clone()),
+        ("replayed", number(replayed)), ("rejected", number(rejected)), ("unverified", number(blocked)),
+        ("errors", number(errors)), ("complete", boolean(complete)),
+        ("results", if include_rows { encode(results) } else { std.json.Value.Null })]))
 }
 
 priv fn public_results(path: str, report: std.json.Value) needs { Runtime } fails { Problem } {
     let results: Vec<std.json.Value> = []
     for row in elements(field(report, "results"))? {
         let entry = std.json.object()
-        for key in ["id", "difficulty", "statement", "proved", "steps", "seconds", "tokens", "outcome", "verification",
+        for key in ["id", "difficulty", "statement", "proved", "verified", "statement_sha256",
+                    "steps", "seconds", "tokens", "outcome", "verification",
                     "cost_usd", "statement_hash", "model", "provider", "model_calls", "pricing_status", "attempts", "proof"] {
             if has_key(row, key) { entry.push(key, field(row, key)) }
+        }
+        let cert = field(field(row, "check"), "certificate")
+        if cert.is_object() { entry.push("certificate", cert) }
+        if text(row, "outcome") == "refuted" {
+            let negative = field(row, "false")
+            let evidence = std.json.object()
+            for k in ["statement_sha256", "original", "original_sha256", "proposition", "negation_spec", "lean"] {
+                evidence.push(k, field(negative, k))
+            }
+            evidence.push("certificate", field(field(negative, "check"), "certificate"))
+            entry.push("refutation", evidence.finish())
         }
         results.push(entry.finish())
     }
@@ -164,13 +453,19 @@ priv fn public_results(path: str, report: std.json.Value) needs { Runtime } fail
 }
 
 priv fn bench_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
-    let path = opt(cli, "problems", benchmark_path()?)
+    let path = selected_problems_path(cli)?
+    if opt(cli, "limit") == "0" { return inventory_command(cli, path)? }
     let out = opt(cli, "report")
     let compact = opt(cli, "results")
     let destinations = [p.clone() for p in [out.clone(), compact.clone()] if !p.is_empty()]
     prepare_outputs([path.clone()], destinations)?
     let report = benchmark(path, options(cli)?, numeric(cli, "start", 1)?, numeric(cli, "limit", 1000000, 1000000)?,
                            out, parallelism(cli)?, opt(cli, "set"), has(cli, "validate"))?
+    if text(report, "status") == "blocked" {
+        if has(cli, "json") { put_line(report.encode())? }
+        else { std.sys.Stdio.eprintln("PutnamBench could not start. ${text(report, "reason")}") }
+        return 2
+    }
     if !compact.is_empty() { public_results(compact, report)? }
     let results = elements(field(report, "results"))?
     if has(cli, "json") { put_line(report.encode())? }
@@ -181,11 +476,16 @@ priv fn bench_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails {
                 put_line("${text(row, "id")}  ${text(row, "outcome")}  ${text(row, "error")}")?
             }
         }
-        put_line("Score: ${count(report, "score")}/${results.len()}\nTotal tokens: ${count(report, "total_tokens")}")?
-        if has(cli, "validate") { put_line("Validated score: ${count(report, "score")}/${results.len()}")? }
+        if flag(report, "complete") {
+            put_line("Score: ${count(report, "score")}/${results.len()}")?
+            if has(cli, "validate") { put_line("Validated score: ${count(report, "score")}/${results.len()}")? }
+        } else {
+            put_line("No score. ${count(report, "unjudged")} unjudged, ${count(report, "score")} verified, ${count(report, "refuted")} refuted.")?
+        }
+        put_line("Total tokens: ${count(report, "total_tokens")}")?
         put_line("Estimated cost: ${cost_text(field(report, "total_cost_usd"))} (${text(report, "pricing_status")})")?
     }
-    if results.any({ r => text(r, "error").is_empty() }) { 0 } else { 2 }
+    if count(report, "unverified") > 0 || count(report, "errors") > 0 { 2 } else { 0 }
 }
 
 test "problem catalog filters tiers and checks both duplicate ids and frozen revisions" {

@@ -2,21 +2,26 @@
 # Build the two sibling checkouts without contacting a model or publishing.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
-web=${PROVER_WEB_DIR:-"$root/../lean-prover-web"}
+web=${PROVER_WEB_DIR:-"$root/../lean-prover-org-web"}
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     echo "Usage: ./scripts/build-local.sh [--setup] [--offline] [uv build options]"
     echo "Use --setup to prepare Python, npm and Lake dependencies. It can download packages."
     echo "Set PROVER_WEB_DIR to use a different web checkout."
     exit 0
 fi
-[[ -f "$web/scripts/check-docs.py" ]] || { echo "Set PROVER_WEB_DIR to the lean-prover-web checkout." >&2; exit 1; }
+[[ -f "$web/scripts/check-docs.py" ]] || { echo "Set PROVER_WEB_DIR to the lean-prover-org-web checkout." >&2; exit 1; }
 web=$(cd "$web" && pwd -P)
 cd "$root"
 export ASTRO_TELEMETRY_DISABLED=1
 export PATH="$root/.venv/bin:$PATH"
+missing=0
 for tool in uv lake node npm; do
-    command -v "$tool" >/dev/null || { echo "Missing $tool. See README.md." >&2; exit 1; }
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing $tool. See README.md." >&2
+        missing=1
+    fi
 done
+if (( missing )); then exit 1; fi
 node -e 'if (Number(process.versions.node.split(".")[0]) < 20) { console.error("Use Node 20 or newer."); process.exit(1) }'
 offline=false
 for arg in "$@"; do

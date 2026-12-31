@@ -1,0 +1,54 @@
+// A view of a fresh native check. No import or cached success path.
+namespace prover
+
+priv fn portable_report(report: Report, start: u64, spec_path: str) -> std.json.Value needs { Runtime } fails { Problem } {
+    if report.scope == "declarations" {
+        fail problem("a portable proof report requires a named theorem in the reference")
+    }
+    let cert = report.certificate.clone()
+    let source_hash = text(cert, "source_sha256")
+    let spec_hash = text(cert, "spec_sha256")
+    if source_hash.len() != 64 || spec_hash.len() != 64 { fail problem("missing checker input fingerprints") }
+    let source = read(report.file)?
+    let reference = read(spec_path)?
+    let state = if digest(source) != source_hash || digest(reference) != spec_hash { "stale" }
+        else if report.verified {
+            let standard = standard_axioms()
+            let environment = field(cert,"environment")
+            if text(environment,"lean") != lean_pin() ||
+               !valid_hex(text(field(environment,"project_sha256"), "lean-toolchain"),64) {
+                fail problem("a portable theorem report requires the pinned Lean toolchain")
+            }
+            if text(cert, "profile") != "kernel" {
+                fail problem("only the kernel profile is qualified for pinned portable reports")
+            }
+            if report.allowed_axioms.any({ a => !standard.contains(a) }) {
+                fail problem("portable reports require the standard axiom policy")
+            }
+            if !certified_theorem(encode(report), source) {
+                fail problem("incomplete verification evidence for a portable theorem report")
+            }
+            "verified"
+        }
+        else if report.checkers.any({ c => c.status == "timeout" }) { "timed_out" }
+        else if !report.findings.is_empty() && report.findings.all({ f => f.kind == "gap" || f.kind == "unfinished" }) { "unresolved" }
+        else { "failed" }
+    if state == "stale" { fail problem("inputs changed after checking, discard this result") }
+    let environment = field(cert, "environment")
+    let result = if state != "failed" { state.clone() }
+                 else if report.verdict == "rejected" { "rejected" } else { "unavailable" }
+    let portable = object([("schema", string("lean-prover-report/v1")), ("state", string(state)),
+            ("outcome",string(result)), ("scope",string("theorem")),
+            ("theorem_targets", encode(report.theorem_targets)),
+            ("reason", string(report.reason)), ("source_sha256", string(source_hash)), ("spec_sha256", string(spec_hash)),
+            ("environment_sha256", string(digest(checkpoint_json(environment)))), ("revision", string(source_hash)),
+            ("checked_at", string(std.time.format_rfc3339(std.sys.Clock.wall()))),
+            ("duration_ms", number((std.sys.Clock.now()-start)/1000000)),
+            ("certificate", cert), ("findings", encode(report.findings)), ("checkers", encode(report.checkers)),
+            ("theorems", encode(report.theorems)), ("replayed", boolean(report.replayed == .Some(true))),
+            ("target_matched", boolean(report.target_matched)), ("audit_ok", boolean(report.audit_ok))])
+    if state == "verified" && !bound_evidence(portable, source_hash, spec_hash) {
+        fail problem("portable proof report and certificate disagree")
+    }
+    portable
+}

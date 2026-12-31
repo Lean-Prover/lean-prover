@@ -1,0 +1,107 @@
+namespace prover
+
+test "task routing has explicit overrides, stays offline, and refuses a changed endpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR", tmp.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let t = Terminal { path: "", problems: [], opts: Options {}, tty: false }
+            terminal_providers(mut t, "route ollama --task proof --model here")?
+            terminal_providers(mut t, "route anthropic --task chat --model there")?
+            assert t.opts.route.is_none()
+            assert route(parse_cli(["ask", "theorem p : True", "--offline"])?)? is .Some(p) && p.model == "here" && p.name == "ollama"
+            assert route(parse_cli(["code"])?)? is .Some(c) && c.model == "there" && c.name == "anthropic"
+            assert (try route(parse_cli(["chat", "--offline"])?)).is_err()
+            assert route(parse_cli(["prove", "t", "--no-model"])?)?.is_none()
+            assert route(parse_cli(["prove", "t", "--provider", "vllm", "--model", "chosen"])?)? is .Some(m) && m.name == "vllm"
+            assert route(parse_cli(["bench"])?)?.is_none()
+            assert route(parse_cli(["mcp"])?)?.is_none()
+            assert saved_routes()?.len() == 2
+            save(provider_path(), r#"{"providers":[{"name":"ollama","base_url":"http://127.0.0.1:7654/v1"}]}"#)?
+            assert (try route(parse_cli(["tui"])?)).is_err()
+            assert !flag(saved_routes()?[0], "current")
+            terminal_providers(mut t, "unroute proof")?
+            assert route(parse_cli(["tui"])?)?.is_none()
+            assert (try terminal_providers(mut t, "route ollama --task unknown --model sample")).is_err()
+        }
+    }
+}
+
+test "detection uses distinct loopback URLs and strips all authentication" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR", tmp.path()), ("OPENAI_API_KEY", "private"),
+                                        ("OLLAMA_BASE_URL", "https://example.invalid/v1")])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            save(provider_path(), r#"{"providers":[{"name":"me","base_url":"http://localhost:9099/v1","api_key":"private","headers":{"X-Probe":"extra"}}]}"#)?
+            let routes = local_candidates()?
+            assert routes.len() == 4 && !routes.any({ r => !r.local })
+            for route in routes {
+                let config = curl_config(route, "models", true)?
+                assert !config.contains("private") && !config.contains("extra")
+                assert (try curl_config(route, "messages", true)).is_err()
+            }
+            assert connection_problem("HTTP 401") == "auth_required"
+            assert connection_problem("HTTP 429") == "rate_limited"
+            assert connection_problem("HTTP 404") == "unsupported"
+            assert connection_problem("request timed out") == "timeout"
+            let r = provider_route("me", "model", true)?
+            let marker = object([("keyring", string("unknown")), ("scope", string("other")), ("key", string("private"))])
+            assert (try stored_secret(marker, "key", r)).is_err()
+            assert (try storage_mode("unknown")).is_err()
+        }
+    }
+}
+
+test "Ed25519 proof records require an independently supplied public key and bind runtime evidence" {
+    let seed = std.crypto.sha256("fixture only")
+    let key = std.crypto.ed25519_public(seed)
+    let source = "theorem goal : True := by trivial\n"
+    let original = "theorem goal : True := by sorry\n"
+    let report = passing_report()?
+    report.certificate = certificate(report, source, digest(original), ["goal"], "kernel", fixture_environment(), digest("artifact"))
+    let record = proof_record(encode(report), source, original)?
+    let signed = signed_proof(record, seed)
+    let roundtrip = parse(signed.encode())?
+    check_authenticity(roundtrip, key)?
+    assert (try check_authenticity(record, key)).is_err()
+    assert (try check_authenticity(signed, std.crypto.ed25519_public(std.crypto.sha256("other")))).is_err()
+    for name in ["source", "reference", "packages", "certificate", "signature", "extra"] {
+        assert (try check_authenticity(merged(signed, object([(name.clone(), string("changed"))])), key)).is_err()
+    }
+    let cert = merged(report.certificate, object([("olean_sha256", string("replaced"))]))
+    assert (try check_authenticity(merged(signed, object([("certificate", cert)])), key)).is_err()
+    assert (try signing_material("lean-prover-ed25519-public/v1 ${std.enc.hex_32(key)}", true)).is_err()
+}
+
+test "isolation mounts writable compiler output separately from replay and refuses symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = absolute(tmp.path())?
+        let vars = std.sys.EnvMap.from([("HOME", "/home/user"), ("PROVER_ROOT", root.clone())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let folder = scratch("$root/.lake/prover")?
+            let stage = scratch(folder)?
+            let output = "$stage/ProverTarget.olean"
+            let args: Vec<str> = ["--json", "--root=$folder", "--setup=$folder/setup.json", "-o", output.clone(), "$folder/ProverTarget.lean"]
+            let flags = isolated_flags(root, "lean", args, ["OPENAI_API_KEY=private", "PATH=/usr/bin"], stage)?
+            assert flags.contains("--unshare-all") && flags.contains("--new-session") && flags.contains("--clearenv")
+            assert !flags.contains("OPENAI_API_KEY") && !flags.contains("private") && flags.contains("--bind")
+            let replay = isolated_flags(root, "leanchecker", ["--verbose", "ProverTarget"], [], "")?
+            assert !replay.contains("--bind") && replay.contains("--ro-bind") && replay.contains("--verbose")
+            assert (try isolated_flags(root, "leanchecker", ["--verbose", "ProverTarget"], [], stage)).is_err()
+            assert (try isolated_flags(root, "lean", args, [], root)).is_err()
+            save("$root/original", "unrelated")?
+            std.sys.Fs.symlink("$root/original", output)?
+            assert (try collect_isolated_build(stage, folder)).is_err()
+            assert !exists("$folder/ProverTarget.olean")
+            let isolated = isolated_env()?
+            provide { std.sys.Env.Fixed(move isolated) } {
+                assert verification_profile()? == "comparator" && isolation_enabled() && env("PROVER_LEAN_CACHE") == "0"
+            }
+        }
+    }
+}

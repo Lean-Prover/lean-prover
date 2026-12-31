@@ -1,0 +1,141 @@
+// Compare complete, locally produced reports. The aggregate deliberately omits
+// all raw proofs, prompts, traces, filesystem paths, URLs and diagnostic text.
+namespace prover
+
+priv fn comparison_keys() -> Vec<str> {
+    ["lean", "project_sha256", "engine_binary_sha256", "profile", "timeout", "parallel", "jobs",
+     "max_steps", "attempts", "width", "adaptive", "offline", "goal_feedback", "hammers", "full_file",
+     "automation", "search", "search_budget", "search_depths", "preamble_sha256", "tactic"]
+}
+
+priv fn same_budget(left: std.json.Value, right: std.json.Value) fails { Problem } {
+    if !text(left, "model").is_empty() || !field(left, "provider").is_null() ||
+       text(right, "model").is_empty() || text(field(right, "provider"), "name").is_empty() {
+        fail problem("provide a no-model report followed by a model-enabled report")
+    }
+    provider_model(text(right, "model"))?
+    provider_identifier(text(field(right, "provider"), "name"))?
+    for config in [left.clone(), right.clone()] {
+        if !field(config, "overrides").is_object() || !keys(field(config, "overrides")).is_empty() {
+            fail problem("use uniform model and budget settings for comparisons")
+        }
+    }
+    for key in comparison_keys() {
+        if !has_key(left, key) || field(left, key).encode() != field(right, key).encode() {
+            fail problem("reports have incompatible $key settings")
+        }
+    }
+    let policies: Vec<str> = ["kernel", "comparator", "lean4lean"]
+    if count(left, "timeout") == 0 || count(left, "timeout") > 86400 || count(left, "parallel") == 0 ||
+       count(left, "attempts") == 0 || count(left, "max_steps") == 0 || !valid_hex(text(left, "project_sha256"), 64) ||
+       !valid_hex(text(left, "engine_binary_sha256"), 64) || count(left, "jobs") == 0 || count(left, "width") == 0 ||
+       !policies.contains(text(left, "profile")) {
+        fail problem("missing or invalid solver settings")
+    }
+}
+
+priv fn comparison_summary(report: std.json.Value, problems: Vec<std.json.Value>, dataset: std.json.Value)
+    -> std.json.Value fails { Problem } {
+    let rows = elements(field(report, "results"))?
+    let settings = field(report, "settings")
+    let profile = text(settings, "profile")
+    let n = problems.len()
+    if !flag(report, "complete") || rows.len() != n || count(report, "attempted") != n ||
+       text(report, "status") != "complete" || text(report, "verification_profile") != profile ||
+       text(report, "solver") != "blood/1" || count(report, "schema_version") != 1 {
+        fail problem("expected a complete Blood benchmark report with all $n tasks judged")
+    }
+    for k in keys(dataset) {
+        if field(dataset, k).encode() != field(report, k).encode() { fail problem("benchmark set mismatch at $k") }
+    }
+    let wall = field(report, "wall_seconds").as_f64() ?? -1.0
+    if !wall.is_finite() || wall < 0.0 { fail problem("invalid benchmark timing") }
+    for i in 0..n {
+        let row = rows[i]
+        let id = text(problems[i], "id")
+        review_benchmark_row(row, problems[i], settings)?
+        if flag(row, "proved") {
+            if !scorable(row, profile) { fail problem("invalid verification evidence at $id") }
+        }
+    }
+    let stats = bench_summary(rows, Options { max_steps: count(settings, "max_steps") }, dataset, settings, wall, false)?
+    if !flag(stats, "complete") { fail problem("unjudged results cannot be compared") }
+    let public = std.json.object()
+    for k in ["attempted", "score", "unjudged", "unresolved", "refuted", "rejected", "replayed", "replay_coverage",
+              "retries", "wall_seconds", "solver_seconds", "total_tokens", "model_calls", "total_cost_usd",
+              "cost_per_verified_usd", "pricing_status"] {
+        if field(stats, k).encode() != field(report, k).encode() { fail problem("the recorded $k total disagrees with the per-task results") }
+        public.push(k, field(stats, k))
+    }
+    public.finish()
+}
+
+priv fn recheck_comparison(report: std.json.Value, timeout: u64) needs { Runtime } fails { Problem } {
+    for row in elements(field(report, "results"))? {
+        if text(row, "outcome") == "refuted" {
+            let _ = replay_refutation(row, text(report, "verification_profile"), timeout)?
+            continue
+        }
+        if !flag(row, "proved") { continue }
+        let target = object([("statement", field(row, "statement")), ("lean_code", field(row, "proof"))])
+        let result = validate_proof(target, timeout)?
+        let fresh = field(field(result, "check"), "certificate")
+        let old = field(field(row, "check"), "certificate")
+        if !flag(result, "verified") || text(fresh, "sha256") != text(old, "sha256") {
+            fail problem("replay failed or the environment changed for ${text(row, "id")}")
+        }
+    }
+}
+
+priv fn compare_putnam(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let validate = has(cli, "validate")
+    let dest = opt(cli, "output")
+    if !dest.is_empty() && !validate { fail problem("use --validate with trusted reports before writing a comparison") }
+    let path = "${resources()?}/benchmark/putnam.json"
+    let raw = read(path)?
+    let problems = load_problems(raw, true)?
+    let dataset = putnam_inventory(problems, digest(raw))?
+    let left = bounded_read(cli.args[0], 536870912)?
+    let right = bounded_read(cli.args[1], 536870912)?
+    let baseline = parse(left)?
+    let agent = parse(right)?
+    let settings = field(baseline, "settings")
+    let model = field(agent, "settings")
+    same_budget(settings, model)?
+    let first = comparison_summary(baseline, problems, dataset)?
+    let second = comparison_summary(agent, problems, dataset)?
+    let profile = text(settings, "profile")
+    let timeout = count(settings, "timeout")
+    if validate {
+        let opts = Options { timeout }
+        let local = benchmark_settings(opts, verification_profile()?, 1)?
+        for k in ["lean", "project_sha256", "engine_binary_sha256", "profile"] {
+            if field(settings, k).encode() != field(local, k).encode() { fail problem("restore the original $k before replay") }
+        }
+        if !dest.is_empty() {
+            prepare_outputs([cli.args[0].clone(), cli.args[1].clone(), path.clone()], [dest.clone()])?
+            if exists(dest) { fail problem("choose a new comparison output file") }
+        }
+        require_benchmark_tools(opts, profile)?
+        recheck_comparison(baseline, timeout)?
+        recheck_comparison(agent, timeout)?
+    }
+    let limits = std.json.object()
+    for k in comparison_keys() {
+        limits.push(k, field(settings, k))
+    }
+    let evidence = if validate { "fresh_replay" } else { "recorded_only" }
+    let delta = count(second, "score").to_i64() - count(first, "score").to_i64()
+    let result = merged(dataset, object([("format", string("lean-prover-comparison/v1")), ("evidence", string(evidence)),
+        ("automation_sha256", string(digest(left))), ("agent_sha256", string(digest(right))), ("settings", limits.finish()),
+        ("provider", field(field(model, "provider"), "name")), ("model", field(model, "model")),
+        ("automation", first.clone()), ("agent", second.clone()), ("additional_solves", std.json.Value.from_i64(delta))]))
+    if !dest.is_empty() { create_private(dest, "${result.encode()}\n")? }
+    if has(cli, "json") { put_line(result.encode())? }
+    else {
+        put_line("PutnamBench · supplied answers · $profile · $evidence")?
+        put_line("Automation  ${count(first, "score")}/672    Agent  ${count(second, "score")}/672    Change  $delta")?
+        put_line("Agent calls  ${count(second, "model_calls")}    Tokens  ${count(second, "total_tokens")}    Cost  ${cost_text(field(second, "total_cost_usd"))}")?
+    }
+    0
+}

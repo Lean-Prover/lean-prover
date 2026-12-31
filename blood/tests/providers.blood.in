@@ -1,0 +1,228 @@
+// Executable stand-ins for a desktop keyring and HTTP transport. These fixtures
+// operate only in their own temporary directory, using made-up keys and models.
+namespace provider_fixture
+
+priv bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+priv struct Failure { message: str }
+priv fn ensure(value: bool, message: str) fails { Failure } {
+    if !value { fail Failure { message: message.clone() } }
+}
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn fixture(args: Vec<str>) -> u8 needs { Host } fails { Failure, std.sys.IoError } {
+    if args.len() == 2 && args[0] == "--fixture-editor" {
+        let draft = args[1]
+        ensure(draft == "${std.sys.Fs.resolve(".")?}/draft.lean" && read(draft) == "draft α", "invalid editor draft")?
+        ensure(std.sys.Env.var("OPENAI_API_KEY").is_none(), "provider variable leaked to editor")?
+        std.sys.Fs.write_atomic(draft, "lemma editor_α : True := by\n  trivial\n")?
+        return 0
+    }
+    ensure(read("fixture") == "provider fixture only", "fixture marker missing")?
+    let input = std.sys.Stdio.read_all_bytes(65536)?
+    let data = input.to_str() ?? ""
+    ensure(!std.text.join(args, " ").contains("private-sample"), "secret on command line")?
+    let act = args.get(0) ?? ""
+    if act == "--disable" {
+        let at = for i in 0..args.len() { if args[i] == "--output" { break i+1 } } else { args.len() }
+        ensure(at < args.len() && args.contains("--noproxy"), "expected private curl output")?
+        if read("detect") == "on" {
+            ensure(data.contains("http://127.0.0.1:") && !data.contains("Authorization") &&
+                   !data.contains("private-sample") && !data.contains("data-binary") && !data.contains("x-api-key"),
+                   "unexpected discovery request")?
+        } else if data.contains(":9860") {
+            ensure(data.contains("Authorization: Bearer private-sample"), "missing keyring credential")?
+        }
+        let body = r#"{"data":[{"id":"proof-2"},{"id":"proof-1"},{"id":"proof-1"},{"id":"bad\u001btitle"}]}"#
+        if data.contains("data-binary") {
+            ensure(data.contains("Reply with OK.") && data.contains("proof-1"), "unexpected probe payload")?
+            std.sys.Fs.write_atomic("completion", "sent")?
+            if data.contains("\\\"stream\\\":true") {
+                let out = args[at]
+                let first = "data: {\"choices\":[{\"delta\":{\"content\":\"live α\"}}]}\n\n"
+                std.sys.Fs.write_atomic(out,first)?
+                std.sys.Clock.sleep(std.time.millis(500))
+                std.sys.Fs.write_atomic(out,"${first}data: {\"choices\":[{\"delta\":{\"content\":\"β\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+                std.sys.Stdio.write_out("200")?
+                return 0
+            }
+            body = if data.contains("/messages") { r#"{"content":[{"type":"text","text":"OK"}]}"# }
+                   else if data.contains("/responses") { r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}"# }
+                   else { r#"{"choices":[{"message":{"content":"OK"}}]}"# }
+        }
+        std.sys.Fs.write_atomic(args[at], body)?
+        std.sys.Stdio.write_out("200")?
+        return 0
+    }
+    ensure(args.len() >= 5 && args[args.len()-2] == "provider-id" && args[args.len()-1].len() == 64, "wrong keyring arguments")?
+    let slot = "key-${args[args.len()-1]}"
+    ensure(!slot.contains("/"), "invalid slot")?
+    match act {
+        "store" => {
+            ensure(data == "private-sample", "key was not received exactly on stdin")?
+            std.sys.Fs.write_atomic(slot, data)?
+        },
+        "lookup" => {
+            ensure(!read(slot).is_empty(), "unknown secret")?
+            std.sys.Stdio.write_out(read(slot))?
+        },
+        "clear" => std.sys.Fs.remove(slot)?,
+        _ => fail Failure { message: "unexpected keyring command" },
+    }
+    0
+}
+
+priv struct Harness { dir: str, exe: str }
+priv fn Harness.run(t: Harness, args: Vec<str>, input: str = "", code: u8 = 0) -> str needs { Host } fails { Failure, std.sys.IoError } {
+    let cmd = std.sys.command(t.exe)
+    cmd.args = ["providers"]
+    cmd.args.append_cloned(args)
+    cmd.cwd = t.dir.clone()
+    cmd.env = .Some(["PATH=${t.dir}:/usr/bin:/bin", "HOME=${t.dir}", "PROVER_OFFLINE=1", "OLLAMA_API_KEY=private-sample"])
+    cmd.timeout_ns = 15000000000
+    let pipe = std.sys.spawn_stdin(cmd)?
+    let sent = try pipe.write_all(input)
+    let out = pipe.close()?
+    ensure(sent.is_ok(), "could not send fixture input")?
+    ensure(!out.stdout.contains("private-sample") && !out.stderr.contains("private-sample"), "secret in output")?
+    ensure(out.status is .Code { code: rc } && rc == code && !out.timed_out,
+           "unexpected exit for ${std.text.join(args, " ")}  ${out.stderr}  ${out.stdout}")?
+    if code == 0 { ensure(out.stderr.is_empty(), "unexpected diagnostic")? }
+    out.stdout.clone()
+}
+
+// script(1) is the system PTY driver. Wait for actual frames on its flushed
+// transcript instead of depending on the scheduler or a fixed startup delay.
+priv fn bare_launch(t: Harness) needs { Host } fails { Failure, std.sys.IoError } {
+    let cmd = std.sys.command("script")
+    let root = std.sys.Fs.resolve("..")?
+    let path = "${t.dir}/launch.log"
+    cmd.args = ["-qefc", r#"stty rows 24 cols 80; prover 2>launch-errors"#, path.clone()]
+    cmd.cwd = t.dir.clone()
+    std.sys.Fs.symlink(t.exe, "${t.dir}/prover")?
+    cmd.env = .Some(["PATH=${t.dir}:/usr/bin:/bin", "HOME=${t.dir}", "PROVER_ROOT=$root", "TERM=xterm-256color",
+                     "PROVER_OFFLINE=1", "PROVER_NO_MODEL=1", "PROVER_LEAN_DIR=${t.dir}"])
+    cmd.stdout = .File { path: "${t.dir}/launch-console" }
+    cmd.timeout_ns = 10000000000
+    let pipe = std.sys.spawn_stdin(cmd)?
+    let end = std.sys.Clock.now()+5000000000
+    while std.sys.Clock.now() < end && !read(path).contains("ctrl+p commands") {
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    let exited = try pipe.write_all("\x04")
+    let result = pipe.close()?
+    let log = read(path)
+    ensure(log.contains("ctrl+p commands") && log.contains("\x1b[?1049h"), "bare prover did not open the workspace")?
+    ensure(exited.is_ok() && result.status is .Code { code: 0 } && !result.timed_out && log.contains("\x1b[?1049l")
+           && read("${t.dir}/launch-errors").is_empty(), "bare prover failed to restore the terminal")?
+}
+
+priv fn terminal_test(t: Harness) needs { Host } fails { Failure, std.sys.IoError } {
+    bare_launch(t)?
+    let cmd = std.sys.command("script")
+    let root = std.sys.Fs.resolve("..")?
+    let path = "${t.dir}/terminal.log"
+    cmd.args = ["-qefc", r#"stty rows 0 cols 0; exec "$PROVER_BINARY" --screen --offline --no-record 2>errors"#, path.clone()]
+    cmd.cwd = t.dir.clone()
+    cmd.env = .Some(["PATH=${t.dir}:/usr/bin:/bin", "HOME=${t.dir}", "PROVER_ROOT=$root", "PROVER_BINARY=${t.exe}",
+                     "TERM=dumb", "NO_COLOR=1", "PROVER_OFFLINE=1", "OPENAI_API_KEY=private-sample",
+                     "PROVER_LEAN_DIR=${t.dir}", "VISUAL=fixture-editor --fixture-editor"])
+    cmd.stdout = .File { path: "${t.dir}/console" }
+    cmd.timeout_ns = 18000000000
+    let pipe = std.sys.spawn_stdin(cmd)?
+    let failed = ""
+    let seen = 0u64
+    for (keys,expected) in [
+        ("","ctrl+p commands"), ("\x1bOP","Keyboard shortcuts"), ("\x1b","ctrl+p commands"),
+        ("\x1bOR","Example draft"), ("\x15","Prove a theorem"), ("\x1a","Draft edit undone"),
+        ("\x19","Draft edit restored"), ("\\forall\t","∀"), ("\x15","Prove a theorem"),
+        ("draft α\x10","Search commands"), ("theme\r","Search themes"),
+        ("\x1b","draft α"), ("\x02","problems"), ("\x02","draft α"),
+        ("\x18s","Checker self-test"), ("v","Checker self-test  ·  blocked"), ("\t","No proof steps yet"),
+        ("\t","No proof checked"), ("\x1b","draft α"),
+        ("\x18e","lemma editor_α"), ("\x15\x18m", "Search models"),
+        ("\x1b","ctrl+p commands"), ("/connect\r","Model providers"), ("/desk\r", "Filter  desk"),
+        ("S","Desktop keyring"), ("\x1b[200~private-sample\x1b[201~","Key entered"),
+        ("\r","API key saved for this endpoint"), ("\r","Models from desk"), ("\r","Selected proof-1 on desk"),
+        ("\tReply with OK.\r","Chat  ·  unverified"), ("\x18k","Full visible chat"),
+        ("\x1b","Chat  ·  unverified"), ("\x18u","Fork draft"), ("\x18r","Restored original chat"),
+        ("\x18x","Export conversation"), ("\x1b","Chat  ·  unverified"), ("/stream on\r","Live text on"),
+        ("Reply with OK.\r","Chat  ·  streaming"), ("","live αβ"), ("\x18n","New session"),
+        ("\x1b[200~x\r/quit\x1b[201~","/quit"), ("\x15/quit\r","\x1b[?1049l")
+    ] {
+        if !keys.is_empty() && (try pipe.write_all(keys)).is_err() { failed = "sending keys for $expected"; break }
+        let end = std.sys.Clock.now()+3000000000
+        let found = false
+        while std.sys.Clock.now() < end {
+            let log = read(path)
+            if log.len() >= seen && log[seen..log.len()].contains(expected) {
+                found = true
+                seen = log.len()
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        if !found { failed = "waiting for $expected"; break }
+    }
+    if !failed.is_empty() && (try pipe.write_all("\x04")).is_err() { failed.push(" (terminal closed)") }
+    let result = pipe.close()?
+    let log = read(path)
+    let errors = read("${t.dir}/errors")
+    ensure(failed.is_empty(), "terminal fixture failed $failed after $seen / ${log.len()} bytes. $errors ${result.stderr}")?
+    ensure(result.status is .Code { code: 0 } && !result.timed_out && errors.is_empty(), "terminal did not exit cleanly")?
+    ensure(!log.contains("private-sample") && !log.contains("bad\x1btitle") && !log.contains("\x1b[0m"), "unsafe terminal output")?
+    ensure(log.contains("\x1b[?2004l") && log.contains("\x1b[?25h"), "terminal was not restored")?
+    ensure(!std.sys.Fs.exists("${t.dir}/.prover/chats")?, "no-record chat was saved")?
+    std.sys.Stdio.write_out("Blood prompt PTY test passed (controlled transport).\n")?
+}
+
+priv fn exercise(exe: str, terminal: bool) needs { Host } fails { Failure, std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("providers")
+    let dir = "/tmp/provider-fixture-$pid-$seed"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write_atomic("$dir/fixture", "provider fixture only")?
+    for name in ["curl", "secret-tool", "fixture-editor"] { std.sys.Fs.symlink(std.sys.Process.self_path()?, "$dir/$name")? }
+    let t = Harness { exe: exe.clone(), dir: dir.clone() }
+    let _ = t.run(["add", "desk", "--url", "http://127.0.0.1:9860/private/v1", "--key", "-", "--key-store", "keyring"], "private-sample\n")?
+    let key_path = "$dir/.prover/provider-keys.json"
+    let stored = read(key_path)
+    ensure(stored.contains("keyring") && !stored.contains("private-sample"), "unexpected key on disk")?
+    std.sys.Fs.write_atomic("$dir/detect", "on")?
+    let detected = t.run(["detect", "--json"])?
+    ensure(!detected.contains("unavailable") && detected.contains("desk") && !detected.contains("private/") &&
+           !detected.contains("bad") && !detected.contains("openai.com"), "detection must only visit local model lists")?
+    std.sys.Fs.remove("$dir/detect")?
+    let info = t.run(["test", "desk", "--json"])?
+    ensure(info.contains(r#""models":["proof-1","proof-2"]"#) && !info.contains("private/") &&
+           read("$dir/completion").is_empty(), "unexpected connection test")?
+    let _ = t.run(["test", "desk", "--live"], "", 2)?
+    let _ = t.run(["setup", "desk"], "\n")?
+    ensure(read("$dir/.prover/models.json").is_empty(), "cancelled wizard saved a model")?
+    let _ = t.run(["setup", "desk"], "1\ny\ny\n")?
+    ensure(read("$dir/.prover/models.json").contains("proof-1") && read("$dir/completion") == "sent", "setup did not save after consent")?
+    if terminal { return terminal_test(t)? }
+    for api in ["responses", "messages"] {
+        let _ = t.run(["add", "custom-$api", "--url", "http://127.0.0.1:9870/v1/$api"])?
+        let result = t.run(["test", "custom-$api", "--model", "proof-1", "--live", "--json"])?
+        ensure(result.contains(r#""completion":"ok""#), "missing completion evidence")?
+    }
+    let _ = t.run(["test", "desk", "--model", "absent"], "", 1)?
+    let _ = t.run(["detect", "--live"], "", 2)?
+    let _ = t.run(["test", "anthropic"], "", 2)?
+    let _ = t.run(["forget", "desk"])?
+    ensure(!read(key_path).contains("keyring"), "the keyring link was not cleared")?
+    std.sys.Stdio.write_out("Provider protocol tests passed with controlled transport and Secret Service.\n")?
+}
+
+pub fn main() -> u8 needs { Host } {
+    let args = std.os.args()
+    try {
+        if args.len() == 2 && (args[0] == "--probe" || args[0] == "--terminal") {
+            exercise(std.sys.Fs.resolve(args[1])?,args[0]=="--terminal")?
+            0
+        } else { fixture(args)? }
+    } catch {
+        Failure { message } => { std.sys.Stdio.eprintln(message); 3 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("provider fixture I/O failed ($kind)"); 3 },
+    }
+}

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -25,9 +26,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
+from . import check, leantool, validate
 from .events import counterexample
 from .lean import check_file, patient
-from .prover_loop import prove
+from .problems import outcome_counts, statement_hash
+from .proofkit import digest
+from .proofkit.engine import strict_json
+from .prover_loop import _execution_failure, proof_outcome, prove
 from .validate import audit_file
 
 TACTICS = ("automation", "prover_finish", "prover_search")
@@ -60,7 +65,7 @@ class Problem:
 
 
 def load_problems(path: Path) -> list[Problem]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = strict_json(path.read_bytes())
     if isinstance(raw, dict):
         raw = raw.get("problems", [])
     problems = []
@@ -70,6 +75,8 @@ def load_problems(path: Path) -> list[Problem]:
             difficulty=p.get("difficulty") or p.get("tier") or "unknown",
             statement=p["statement"],
         ))
+    if len({p.id for p in problems}) != len(problems):
+        raise ValueError("duplicate problem id")
     return problems
 
 
@@ -94,32 +101,51 @@ def run_baseline(
     on_result: Callable[[dict], None] = lambda _: None,
 ) -> dict:
     tmp_dir.mkdir(parents=True, exist_ok=True)
+
     t0 = time.time()
 
     def automatic(p: Problem) -> dict:
         r = prove(p.statement, max_steps=0, verbose=False, record_session=False)
-        why = f"false: {counterexample(r.refutation)}" if r.refutation else r.error or r.open_goals or "not proved"
-        return {"proved": r.proved, "output": "" if r.proved else why[-400:],
-                **({"tactic": _signature_rest(r.proof, p.statement), "proof": r.proof} if r.proved else {})}
+        outcome = proof_outcome(r, p.statement)
+        if outcome == "verified":
+            return {"proved": True, "output": "", "outcome": outcome, "check": r.check,
+                    "tactic": _signature_rest(r.proof, p.statement), "proof": r.proof}
+        if outcome == "refuted":
+            why = counterexample(r.refutation)
+            return {"proved": False, "output": f"false: {why}", "outcome": outcome,
+                    "refutation_check": r.refutation, "false": why}
+        return {"proved": False, "output": (r.error or r.open_goals or "not proved")[-400:], "outcome": outcome,
+                **({"error": r.error} if r.error else {})}
 
     def native(p: Problem) -> dict:
-        f = tmp_dir / f"Baseline_{_safe_id(p.id)}.lean"
-        f.write_text(build_lean_file(p.statement, tactic, search_budget,
-                                     search_depth), encoding="utf-8")
-        ok, output = check_file(f, lean_dir, timeout=timeout)
-        if ok and not (audit := audit_file(f, lean_dir, expected_signature=p.statement)).ok:
-            ok, output = False, audit.reason
-        return {"proved": ok, "output": "" if ok else output[-400:],
-                **({"proof": f.read_text(encoding="utf-8")} if ok else {})}
+        # Two different problem ids can have the same filesystem-safe spelling.
+        with tempfile.TemporaryDirectory(dir=tmp_dir) as folder:
+            f = Path(folder) / f"Baseline_{_safe_id(p.id)}.lean"
+            candidate = build_lean_file(p.statement, tactic, search_budget, search_depth)
+            f.write_bytes(candidate.encode())
+            ok, output = check_file(f, lean_dir, timeout=timeout)
+            if not ok:
+                if failure := _execution_failure(output, lean_dir):
+                    outcome, problem = failure
+                    return {"proved": False, "output": problem, "outcome": outcome, "error": problem}
+                return {"proved": False, "output": output[-400:], "outcome": "unresolved"}
+            audit = audit_file(f, lean_dir, expected_signature=p.statement, timeout=timeout)
+            if (not audit.ok or f.read_bytes() != candidate.encode()
+                    or not validate.matches_proof(p.statement, candidate, audit.evidence)):
+                why = audit.reason if not audit.ok else "proof inputs changed"
+                return {"proved": False, "output": why[-400:], "outcome": "error", "error": why}
+            return {"proved": True, "output": "", "proof": candidate, "check": audit.evidence, "outcome": "verified"}
 
     def work(p: Problem) -> dict:
         start = time.time()
         found = (automatic if tactic == "automation" else native)(p)
         entry = {"id": p.id, "difficulty": p.difficulty, "statement": p.statement, **found,
+                 "statement_hash": statement_hash(p.statement), "statement_sha256": digest(p.statement.strip()),
+                 "verified": found["proved"], "steps": 0, "tokens": 0, "model_calls": 0,
                  "seconds": round(time.time() - start, 1)}
         with lock:
             done.append(entry)
-            print(f"[{len(done)}/{len(problems)}] {p.id:<28} {'OK' if entry['proved'] else 'FAIL'}",
+            print(f"[{len(done)}/{len(problems)}] {p.id:<28} {entry['outcome']}",
                   file=sys.stderr, flush=True)
             on_result(entry)
         return entry
@@ -132,7 +158,8 @@ def run_baseline(
     unsolved = [e for e in entries if not e["proved"]]
     return {
         "tactic": tactic,
-        "total": len(problems),
+        **outcome_counts(entries, len(problems), True),
+        "max_steps": 0, "model_calls": 0, "total_tokens": 0,
         "solved": len(solved),
         "seconds": round(time.time() - t0, 2),
         "search_budget": search_budget if tactic == "prover_search" else None,
@@ -165,6 +192,10 @@ def _tiers(solved: list[dict], all_problems: list[Problem]) -> dict[str, dict]:
 def print_report(report: dict) -> None:
     print(f"\ntactic:       {report['tactic']}")
     print(f"total:        {report['total']}")
+    if report.get("complete") is False:
+        print("Incomplete run. No aggregate score.")
+        print(f"checked proofs: {report['solved']}")
+        return
     pct_all = report["solved"] / report["total"] if report["total"] else 0.0
     print(f"solved:       {report['solved']}  ({pct_all:.0%})")
     print(f"wall time:    {report['seconds']}s")
@@ -205,6 +236,54 @@ def print_category_breakdown(report: dict) -> None:
             print(f"      solved: {' '.join(bucket['solved'])}")
 
 
+def _restore(raw: bytes, problems: list[Problem], args, settings: dict, root: Path) -> tuple[dict, float]:
+    """Restore a reviewed local checkpoint through the ordinary benchmark replay."""
+    from .cli.bench import _resume_row
+
+    saved = strict_json(raw)
+    known = {p.id: p for p in problems}
+    if not isinstance(saved, dict):
+        raise TypeError("expected a report")
+    if saved.get("tactic") != args.tactic:
+        raise ValueError(f"results of {saved.get('tactic')}")
+    rows: dict[str, dict] = {}
+    for key in ("solved_ids", "unsolved_ids"):
+        if not isinstance(saved.get(key), list):
+            raise TypeError("expected solved and unsolved rows")
+        for row in saved[key]:
+            name = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(name, str) or name not in known or name in rows:
+                raise ValueError(f"other problems or duplicate id ({name})")
+            if row.get("proved") is not (key == "solved_ids"):
+                raise ValueError("conflicting saved status")
+            rows[name] = row
+    if saved.get("settings") != settings:
+        raise ValueError("different problems, engine or search settings")
+    seconds = saved.get("seconds")
+    if type(seconds) not in (int, float) or seconds < 0:
+        raise ValueError("invalid saved duration")
+    kept = {}
+    for index, task in enumerate(problems, 1):
+        if task.id not in rows or (not args.resume and index >= args.start):
+            continue
+        row = rows[task.id]
+        if row.get("tokens") != 0 or row.get("model_calls") != 0 or row.get("steps") != 0:
+            raise ValueError("expected model-free rows")
+        if row.get("outcome") in {"error", "cancelled", "timed_out", "unavailable"}:
+            continue
+        checked = _resume_row(row, vars(task), root)
+        if checked["proved"]:
+            if args.tactic != "automation" and checked["proof"] != build_lean_file(
+                    task.statement, args.tactic, args.search_budget, args.search_depth):
+                raise ValueError("different native tactic")
+            checked["tactic"] = _signature_rest(checked["proof"], task.statement)
+            checked["output"] = ""
+        elif checked["outcome"] == "refuted":
+            checked["output"] = "false: verified negation"
+        kept[task.id] = checked
+    return kept, float(seconds) if kept else 0.0
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -227,64 +306,77 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--start", type=int, default=1,
                     help="resume from problem N (1-indexed)")
     ap.add_argument("--resume", action="store_true",
-                    help="try only the problems that the report does not have yet")
+                    help="replay a trusted local report and try the remaining problems")
     ap.add_argument("--results", default=None, metavar="FILE",
                     help="also write a short version for the website")
     ap.add_argument("--report-only", metavar="REPORT_JSON",
                     help="load a finished report and print summary/breakdown")
     args = ap.parse_args(argv)
 
-    from .cli.bench import _atomic_write_text, provenance, write_results
-    from .prover_loop import _resolve_lean_dir
+    from .cli.bench import (
+        _atomic_write_text,
+        _engine_sources,
+        provenance,
+        write_results,
+    )
+    from .prover_loop import _resolve_lean_dir, hammer_settings
 
     lean_dir = _resolve_lean_dir()
 
     if args.report_only:
-        report = json.loads(Path(args.report_only).read_text(encoding="utf-8"))
+        report = strict_json(Path(args.report_only).read_bytes())
+        print("Historical report only. No proof was replayed.")
         print_report(report)
         print_category_breakdown(report)
         return 0
 
-    problems = load_problems(Path(args.problems))
-    if not problems:
+    prov = provenance(args.problems)
+    try:
+        problems = load_problems(Path(args.problems))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"Invalid problem set: {exc}", file=sys.stderr)
+        return 1
+    if not problems or not prov["problems_sha256"]:
         print("no problems found", file=sys.stderr)
         return 1
-    slice_problems = problems[max(0, args.start - 1):]
+    if min(args.start, args.parallel, args.timeout, args.search_budget, args.search_depth) < 1 or args.start > len(problems):
+        print("Use positive limits and a start index in the problem set.", file=sys.stderr)
+        return 1
     out = Path(args.out or f"benchmark/{'automation' if args.tactic == 'automation' else 'lean'}_baseline.json")
-    prior: dict = {}
+    outputs = [out.resolve()] + ([Path(args.results).resolve()] if args.results else [])
+    if Path(args.problems).resolve() in outputs or len(set(outputs)) < len(outputs):
+        print("Choose separate problem, report and result files.", file=sys.stderr)
+        return 1
+    settings = {**prov, "engine_source_sha256": _engine_sources(), "project_sha256": check.project_digest(lean_dir),
+                "allowed_axioms": sorted(check.STANDARD_AXIOMS), "max_steps": 0, "parallel": args.parallel,
+                "timeout": args.timeout, "search_depth": args.search_depth, "search_budget": args.search_budget,
+                "tactic": args.tactic, "search": hammer_settings() if args.tactic == "automation" else None}
+    by_id, before, previous = {}, 0.0, None
     if out.exists():
         try:
-            prior = json.loads(out.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            print(f"{out} is unreadable ({exc}); fix or move it first", file=sys.stderr)
+            previous = out.read_bytes()
+            by_id, before = _restore(previous, problems, args, settings, lean_dir)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, leantool.LeanToolError) as exc:
+            print(f"Cannot use {out}: {exc}. Choose another file with --out.", file=sys.stderr)
             return 1
-        known = {p.id: " ".join(p.statement.split()) for p in problems}
-        others = [str(e.get("id")) for e in prior.get("solved_ids", []) + prior.get("unsolved_ids", [])
-                  if str(e.get("id")) not in known]
-        if others or prior.get("tactic", args.tactic) != args.tactic:
-            what = f"other problems ({', '.join(others[:3])}, ...)" if others else f"results of {prior['tactic']}"
-            print(f"{out} holds {what}. Choose another file with --out, or remove it.", file=sys.stderr)
-            return 1
-        for key in ("solved_ids", "unsolved_ids"):      # a changed statement has to be tried again
-            prior[key] = [e for e in prior.get(key, [])
-                          if " ".join(str(e.get("statement", known[str(e["id"])])).split()) == known[str(e["id"])]]
-
-    # Merge this slice into any prior report so `--start N` resumes instead of
-    # overwriting the already-solved ids. Newest result wins per id.
-    by_id = {str(e.get("id")): e for e in prior.get("solved_ids", []) + prior.get("unsolved_ids", [])}
-    if args.resume:
-        slice_problems = [p for p in slice_problems if p.id not in by_id]
-    began, before = time.time(), float(prior.get("seconds", 0.0))
+    slice_problems = [p for p in problems[args.start - 1:] if p.id not in by_id]
+    began = time.time()
     out.parent.mkdir(parents=True, exist_ok=True)
 
     def save(entry: dict | None = None) -> dict:
         """The report so far. Written after every problem: a run takes hours and may be interrupted."""
+        nonlocal previous
+        if (provenance(args.problems) != prov or check.project_digest(lean_dir) != settings["project_sha256"]
+                or (out.read_bytes() if out.exists() else None) != previous
+                or not entry and _engine_sources() != settings["engine_source_sha256"]):
+            raise RuntimeError("benchmark inputs or checkpoint changed while solving")
         if entry:
             by_id[str(entry["id"])] = entry
         solved = sorted((e for e in by_id.values() if e["proved"]), key=lambda e: str(e["id"]))
         report = {
-            "tactic": args.tactic,
-            "total": len(by_id),
+            "tactic": args.tactic, "settings": settings, "problems_sha256": prov["problems_sha256"],
+            **outcome_counts(list(by_id.values()), len(problems), True),
+            "max_steps": 0, "model_calls": 0, "total_tokens": 0,
             "solved": len(solved),
             "seconds": round(before + time.time() - began, 2),
             "search_budget": args.search_budget if args.tactic == "prover_search" else None,
@@ -293,22 +385,29 @@ def main(argv: list[str] | None = None) -> int:
             "solved_ids": solved,
             "unsolved_ids": sorted((e for e in by_id.values() if not e["proved"]), key=lambda e: str(e["id"])),
         }
-        _atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2))
+        encoded = json.dumps(report, ensure_ascii=False, indent=2)
+        _atomic_write_text(out, encoded)
+        previous = encoded.encode()
         return report
 
     print(f"baseline: {len(slice_problems)} problems this run, tactic={args.tactic}, "
           f"lean_dir={lean_dir}", file=sys.stderr)
-    run_baseline(slice_problems, lean_dir, lean_dir / "tmp", tactic=args.tactic, timeout=args.timeout,
-                 search_budget=args.search_budget, search_depth=args.search_depth, parallel=args.parallel, on_result=save)
-    report = save()
+    try:
+        run_baseline(slice_problems, lean_dir, lean_dir / "tmp", tactic=args.tactic, timeout=args.timeout,
+                     search_budget=args.search_budget, search_depth=args.search_depth, parallel=args.parallel, on_result=save)
+        report = save()
+    except (RuntimeError, OSError) as exc:
+        print(f"Could not save this run: {exc}", file=sys.stderr)
+        return 1
     print_report(report)
     print(f"\nreport written to {out}")
     if args.results:
         # In the order of the problem file, which goes from easy to hard.
-        tried = [{**by_id[p.id], "steps": 0, "tokens": 0} for p in problems if p.id in by_id]
+        tried = [by_id[p.id] for p in problems if p.id in by_id]
         write_results(args.results, tried, argparse.Namespace(name="Lean automation, no model", max_steps=0),
-                      provenance(args.problems), solver=args.tactic)
-    return 0
+                      prov, solver=args.tactic, complete=report["complete"], settings=settings, problems=len(problems))
+    return 2 if by_id and all(row["outcome"] in {"error", "timed_out", "unavailable"}
+                             for row in by_id.values()) else 0
 
 
 if __name__ == "__main__":

@@ -56,6 +56,15 @@ def _run_options(args):
                 "PROVER_MODEL": getattr(args, "model", None),
                 "PROVER_OFFLINE": "1" if args.offline else None,
                 "PROVER_NO_MODEL": "1" if getattr(args, "no_model", False) else None}
+    if args.cmd in ("mcp", "rpc", "acp"):
+        from ..provider_config import models_disabled
+
+        granted = getattr(args, "use_model", False) or selected["PROVER_MODEL"] or selected["PROVER_PROVIDER"]
+        if granted and (selected["PROVER_NO_MODEL"] or models_disabled()):
+            raise ValueError("agent model access conflicts with --no-model or PROVER_NO_MODEL")
+        if not granted:
+            # A provider configured for an interactive CLI is not consent for an agent.
+            selected.update(PROVER_NO_MODEL="1", PROVER_OFFLINE="1")
     updates = {k: v for k, v in selected.items() if v}
     previous = {k: os.environ.get(k) for k in updates}
     workspace = getattr(args, "workspace", None) if args.cmd in ("mcp", "rpc", "acp", "call", "codemode") else None
@@ -197,7 +206,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="frozen set to drift-check against (benchmark/sets/<name>.toml); "
                         "defaults to 'core' only when running the core benchmark")
     b.add_argument("--max-steps", type=int, default=proj_max_steps)
-    b.add_argument("--start", type=int, default=1, help="resume from problem N (1-indexed)")
+    b.add_argument("--start", type=int, default=1, help="start at N (1-indexed). Only use trusted local reports, saved proofs execute again")
     b.add_argument("--report", default=None)
     b.add_argument("--parallel", type=int, default=proj_workers, help="number of parallel workers (default: repo/1, sequential)")
     b.add_argument("--no-goal-feedback", action="store_true",
@@ -262,8 +271,8 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="prover_search node budget (default 1000)")
     lbn.add_argument("--search-depth", type=int, default=3,
                      help="prover_search depth (default 3)")
-    lbn.add_argument("--start", type=int, default=1, help="resume from problem N (1-indexed)")
-    lbn.add_argument("--resume", action="store_true", help="try only the problems that the report does not have yet")
+    lbn.add_argument("--start", type=int, default=1, help="start at N (1-indexed). Only use trusted local reports, saved proofs execute again")
+    lbn.add_argument("--resume", action="store_true", help="replay a trusted local report and try the remaining problems")
     lbn.add_argument("--results", default=None, metavar="FILE", help="also write a short version for the website")
     lbn.add_argument("--report-only", metavar="REPORT_JSON", default=None,
                      help="load a finished report and print summary/breakdown")
@@ -382,7 +391,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="frozen set to drift-check against (benchmark/sets/<name>.toml); "
                          "defaults to 'core' only when running the core benchmark")
     lb.add_argument("--max-steps", type=int, default=proj_max_steps)
-    lb.add_argument("--name", default=None, help="entry name (default: model or env)")
+    lb.add_argument("--name", default=None, help="entry label, separate from recorded model use")
     lb.add_argument("--results", default=None,
                     help="with --run, also write a compact per-problem results JSON "
                          "(web-friendly: no trace/attempts bloat)")
@@ -423,8 +432,10 @@ def _build_parser() -> argparse.ArgumentParser:
         if name not in ("prove", "ask", "chat", "code", "formalize", "fill", "synth-data", "doctor"):
             command.add_argument("--model", help="model ID (default: PROVER_MODEL)")
         command.add_argument("--offline", action="store_true", help="disable remote model, search and update calls")
+        if name in ("mcp", "rpc", "acp"):
+            command.add_argument("--use-model", action="store_true", help="allow model use by this agent session")
         if name in ("mcp", "rpc", "acp", "call", "codemode"):
             command.add_argument("--workspace", help="run in this Lean project directory")
-        if name in ("prove", "ask", "mcp", "rpc", "call", "codemode", "bench", "acp", "project", "tui"):
+        if name in ("prove", "ask", "mcp", "rpc", "call", "codemode", "bench", "leaderboard", "acp", "project", "tui"):
             command.add_argument("--no-model", action="store_true", help="Lean automation only")
     return ap

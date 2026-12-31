@@ -1,7 +1,9 @@
 namespace prover
 
-priv fn comparison_config(path: str, raw: str, opts: Options, set_name: str) -> std.json.Value needs { Runtime } fails { Problem } {
+priv fn comparison_config(path: str, raw: str, opts: Options, set_name: str, workers: u64) -> std.json.Value needs { Runtime } fails { Problem } {
     let problems = problem_set(path, raw, set_name)?
+    let profile = verification_profile()?
+    let settings = benchmark_settings(opts, profile, workers, problems)?
     let hashes = std.json.object()
     for row in problems {
         hashes.push(text(row, "id"), string(digest("${text(row, "statement").trim()}\n")))
@@ -9,14 +11,43 @@ priv fn comparison_config(path: str, raw: str, opts: Options, set_name: str) -> 
     let pin = "${bundled()?}/lean-toolchain"
     let toolchain = if exists(pin) { read(pin)?.trim() } else { read("${resources()?}/lean/lean-toolchain")?.trim() }
     object([("schema_version", number(1)), ("solver", string("blood/1")), ("toolchain", string(toolchain)),
+            ("tiers", tier_scores(problems)), ("verification_profile", string(profile)), ("settings", settings), ("allowed_axioms", encode(standard_axioms())),
+            ("model_mode", string(if opts.route.is_none() { "disabled" } else { "enabled" })),
             ("statement_hashes", hashes.finish()), ("problems_sha256", string(digest(raw))), ("max_steps", number(opts.max_steps))])
+}
+
+priv fn consistent_board_totals(row: std.json.Value, config: std.json.Value) -> bool {
+    let expected = field(config, "tiers")
+    let tiers = field(row, "tiers")
+    let total = count(row, "total")
+    let score = count(row, "score")
+    for key in ["score", "total", "refuted", "unresolved", "model_calls", "total_tokens"] {
+        if field(row, key).as_u64().is_none() { return false }
+    }
+    if !tiers.is_object() || tiers.len() != expected.len() ||
+       score.saturating_add(count(row, "refuted")).saturating_add(count(row, "unresolved")) != total { return false }
+    if text(config, "model_mode") == "disabled" && (count(row, "model_calls") != 0 || count(row, "total_tokens") != 0 ||
+       (field(row, "total_cost_usd").as_f64() ?? -1.0) != 0.0) { return false }
+    let solved = 0u64
+    for level in keys(expected) {
+        let tier = field(tiers, level)
+        let n = count(field(expected, level), "total")
+        if count(tier, "total") != n || field(tier, "proved").as_u64().is_none() || count(tier, "proved") > n { return false }
+        solved += count(tier, "proved")
+    }
+    solved == score
 }
 
 priv fn board_drift(row: std.json.Value, config: std.json.Value) -> Vec<str> {
     let reasons: Vec<str> = []
-    for key in ["schema_version", "solver", "toolchain", "max_steps", "problems_sha256"] {
-        if field(row, key).encode() != field(config, key).encode() { reasons.push(key.clone()) }
+    for key in ["schema_version", "solver", "toolchain", "max_steps", "problems_sha256", "verification_profile",
+                "settings", "allowed_axioms", "model_mode"] {
+        if checkpoint_json(field(row, key)) != checkpoint_json(field(config, key)) { reasons.push(key.clone()) }
     }
+    if !flag(row, "complete") || count(row, "total") != field(config, "statement_hashes").len() {
+        reasons.push("coverage")
+    }
+    if !consistent_board_totals(row, config) { reasons.push("totals") }
     let known = field(row, "statement_hashes")
     let current = field(config, "statement_hashes")
     if !known.is_object() || known.len() != current.len() || keys(current).any({ id => text(known, id) != text(current, id) }) {
@@ -29,7 +60,8 @@ priv fn read_board(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails 
     if !exists(path) { return [] }
     let rows = elements(json_document(path)?)?
     for row in rows {
-        if text(row, "name").is_empty() || count(row, "total") == 0 || count(row, "score") > count(row, "total") {
+        if text(row, "name").is_empty() || field(row, "score").as_u64().is_none() ||
+           count(row, "total") == 0 || count(row, "score") > count(row, "total") {
             fail problem("invalid leaderboard entry in $path")
         }
     }
@@ -98,18 +130,23 @@ priv fn board_entry(config: std.json.Value, report: std.json.Value, name: str, r
         }
     }
     merged(config, object([("name", string(name)), ("score", field(report, "score")), ("total", field(report, "total")),
-        ("tiers", tier_scores(results)), ("date", string(time[0..10].clone())), ("timestamp", string(time)),
+        ("complete", field(report, "complete")), ("refuted", field(report, "refuted")), ("unresolved", field(report, "unresolved")),
+        ("total_tokens", field(report, "total_tokens")), ("model_calls", field(report, "model_calls")),
+        ("total_cost_usd", field(report, "total_cost_usd")), ("pricing_status", field(report, "pricing_status")),
+        ("wall_seconds", field(report, "wall_seconds")), ("tiers", tier_scores(results)),
+        ("date", string(time[0..10].clone())), ("timestamp", string(time)),
         ("benchmark_commit", optional_string(commit))]))
 }
 
 priv fn leaderboard_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
-    let path = opt(cli, "problems", benchmark_path()?)
+    let path = selected_problems_path(cli)?
     let name = opt(cli, "board", "leaderboard.json")
     let rows = read_board(name)?
     if !has(cli, "run") && rows.is_empty() { put_line("Leaderboard is empty. Run prover leaderboard --run.")?; return 0 }
     let raw = read(path)?
     let opts = options(cli)?
-    let config = comparison_config(path, raw, opts, opt(cli, "set"))?
+    let workers = parallelism(cli)?
+    let config = comparison_config(path, raw, opts, opt(cli, "set"), workers)?
     if !has(cli, "run") {
         sort_board(mut rows)
         let n = 0u64
@@ -136,13 +173,17 @@ priv fn leaderboard_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } f
     prepare_outputs([path.clone()], destinations)?
     let label = clean_text(opt(cli, "name", if opts.route is .Some(r) { r.model.clone() } else { "Lean" }))?
     if label.is_empty() || label.contains("\n") { fail problem("expected a single-line entry name") }
-    let report = benchmark(path, opts, 1, 1000000, "", parallelism(cli)?, opt(cli, "set"))?
+    let report = benchmark(path, opts, 1, 1000000, "", workers, opt(cli, "set"))?
     let results = elements(field(report, "results"))?
     if !flag(report, "complete") || results.any({ row => text(row, "outcome") == "error" }) {
         std.sys.Stdio.eprintln("incomplete benchmark or failed checks. Score not recorded")
         return 1
     }
     if text(report, "problems_sha256") != digest(raw) || read(path)? != raw { fail problem("problem set changed during run") }
+    if checkpoint_json(field(report, "settings")) != checkpoint_json(field(config, "settings")) ||
+       checkpoint_json(config) != checkpoint_json(comparison_config(path, raw, opts, opt(cli, "set"), workers)?) {
+        fail problem("benchmark settings or inputs changed during run")
+    }
     let entry = board_entry(config, report, label, results)?
     record_score(name, config, entry)?
     put_line("Recorded $label  ${count(entry, "score")}/${results.len()} -> $name")?

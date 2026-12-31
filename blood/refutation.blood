@@ -1,0 +1,68 @@
+// A goal may be stronger than the original theorem. Only Lean's elaborated
+// negation of the whole statement may be used as the target of a refutation.
+namespace prover
+
+priv fn matches_negation(original: Module, negative: Module) -> bool {
+    let goals = [c.clone() for c in original.constants if c.line.is_some()]
+    let claims = [c.clone() for c in negative.constants if c.line.is_some()]
+    if goals.len() != 1 || claims.len() != 1 { return false }
+    let goal = goals[0]
+    let claim = claims[0]
+    let .Some(expected) = goal.negation else { return false }
+    goal.kind == "theorem" && claim.kind == "theorem" && goal.levels == 0 && claim.levels == 0 &&
+        claim.name == "prover_negation" && !claim.hidden && !expected.text.is_empty() &&
+        expected.used.is_empty() && claim.signature.used.is_empty() && expected.text == claim.signature.text
+}
+
+// Consistency of a fresh result. Imported evidence always needs a new local run.
+priv fn certified_refutation(data: std.json.Value, statement: str, original_hash: str) -> bool {
+    if !data.is_object() || text(data, "statement_sha256") != digest(statement) ||
+       text(data, "original_sha256") != original_hash || digest(text(data, "original")) != original_hash ||
+       text(data, "negation_spec").is_empty() { return false }
+    let report = field(data, "check")
+    let cert = field(report, "certificate")
+    let .Ok(targets) = (try decode<Vec<str>>(field(cert, "targets"))) else { return false }
+    targets.len() == 1 && targets[0] == "prover_negation" &&
+        text(cert, "spec_sha256") == digest(text(data, "negation_spec")) &&
+        certified_theorem(report, text(data, "lean"))
+}
+
+priv fn checked_refutation(p: Project, statement: str, original: str, prefix: str, proposal: std.json.Value,
+                           candidate: str = "") -> std.json.Value needs { Runtime } fails { Problem } {
+    let goal = text(proposal, "statement")
+    let proof = text(proposal, "proof")
+    if goal.trim().is_empty() || (proof.is_empty() && candidate.is_empty()) { return .Null }
+    let sig = "${prefix}theorem prover_negation : ¬ ($goal) :="
+    let reference = "$sig by\n  sorry\n"
+    let source = if candidate.is_empty() { "$sig\n  $proof\n" } else { candidate.clone() }
+    guard_source(original, false)?
+    guard_source(sig, true)?
+    guard_source(source, true)?
+    let start = std.sys.Clock.now()
+    let dir = scratch(p.dir)?
+    defer discard_dir(dir)
+    let before = environment_evidence(p, p)?
+    if text(before.evidence, "lean") == lean_pin() {
+        let _ = checked_version(p, lean_pin())?
+    }
+    let errors: Vec<Finding> = []
+    let positive = compile_module(p, "$dir/original", original, mut errors, true)?
+    if !errors.is_empty() { fail problem("the original theorem does not compile: ${errors[0].text}") }
+    let _ = index_constants(positive)?
+    let negative = compile_module(p, "$dir/spec", reference, mut errors)?
+    if !errors.is_empty() || !matches_negation(positive, negative) { return .Null }
+    let report = Report { file: "Refutation.lean", spec: .Some("Negation.lean"), receipt: receipt(p, [])? }
+    verify_candidate(p, p, dir, source, .Some(negative), digest(reference), true, false, before, mut report)?
+    if positive.artifact.is_empty() || helper_hash("$dir/original/ProverTarget.olean") != positive.artifact ||
+       compiled_sidecars("$dir/original") != positive.sidecars || read("$dir/original/ProverTarget.lean")? != original {
+        fail problem("original statement changed during refutation")
+    }
+    report.seconds = elapsed(start)
+    if !report.verified { return .Null }
+    let data = object([("statement_sha256", string(digest(statement))), ("proposition", string(goal)),
+                       ("original", string(original)), ("original_sha256", string(digest(original))),
+                       ("negation_spec", string(reference)), ("lean", string(source)), ("check", encode(report)),
+                       ("proof", if proof.is_empty() { string(source) } else { string(proof) }),
+                       ("values", field(proposal, "values"))])
+    if certified_refutation(data, statement, digest(original)) { move data } else { .Null }
+}

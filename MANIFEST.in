@@ -1,3 +1,4 @@
+include LICENSE
 include benchmark/problems.json benchmark/sets/core.toml
 include lean/lean-toolchain lean/lakefile.toml lean/lake-manifest.json
 include lean/src/Prover.lean lean/src/ProverSupport/ProverSupport.lean

@@ -1,0 +1,458 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lean-prover.org/schemas/verification-report-v1.json",
+  "title": "Lean-Prover verification report v1",
+  "description": "A transport record. Only a fresh check against a trusted specification can establish the current verdict.",
+  "type": "object",
+  "required": [
+    "schema",
+    "state",
+    "reason",
+    "source_sha256",
+    "spec_sha256",
+    "environment_sha256",
+    "revision",
+    "duration_ms",
+    "checked_at",
+    "certificate",
+    "findings",
+    "checkers",
+    "theorems",
+    "replayed",
+    "target_matched",
+    "audit_ok"
+  ],
+  "properties": {
+    "schema": {
+      "const": "lean-prover-report/v1"
+    },
+    "state": {
+      "enum": [
+        "draft",
+        "suggested",
+        "checking",
+        "verified",
+        "refuted",
+        "unresolved",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "stale"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "source_sha256": {
+      "$ref": "#/$defs/digest"
+    },
+    "spec_sha256": {
+      "$ref": "#/$defs/digest"
+    },
+    "environment_sha256": {
+      "$ref": "#/$defs/digest"
+    },
+    "local_sources_sha256": {
+      "$ref": "#/$defs/digest"
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "checked_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "certificate": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "checkers": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "theorems": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "replayed": {
+      "type": "boolean"
+    },
+    "target_matched": {
+      "type": "boolean"
+    },
+    "audit_ok": {
+      "type": "boolean"
+    },
+    "outcome": {
+      "description": "Optional detail for v1 readers. A failed check can reflect rejection or unavailable evidence.",
+      "enum": [
+        "verified",
+        "refuted",
+        "unresolved",
+        "rejected",
+        "unavailable",
+        "cancelled",
+        "timed_out",
+        "stale"
+      ]
+    },
+    "scope": {
+      "description": "A theorem check certifies only the supplied formal target. It establishes no natural language intent or project-wide guarantee.",
+      "const": "theorem"
+    },
+    "theorem_targets": {
+      "description": "Named theorems in the supplied reference. Candidate-only lemmas may appear in the audit but do not expand this set. Earlier v1 writers omitted this field.",
+      "$ref": "#/$defs/names"
+    }
+  },
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "names": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "uniqueItems": true
+    },
+    "theorem": {
+      "type": "object",
+      "required": [
+        "name",
+        "line",
+        "axioms"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "axioms": {
+          "$ref": "#/$defs/names"
+        }
+      }
+    },
+    "passedChecker": {
+      "type": "object",
+      "required": [
+        "name",
+        "status",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "enum": [
+            "leanchecker",
+            "bubblewrap",
+            "leanexport",
+            "lake comparator",
+            "lean4lean"
+          ]
+        },
+        "status": {
+          "const": "passed"
+        },
+        "sha256": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "passedChecks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/passedChecker"
+      },
+      "uniqueItems": true,
+      "contains": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "const": "leanchecker"
+          }
+        }
+      },
+      "minContains": 1,
+      "maxContains": 1
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "lean",
+        "lean_sha256",
+        "helper_sha256",
+        "options_sha256",
+        "project_sha256"
+      ],
+      "properties": {
+        "lean": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lean_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "helper_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "options_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "local_imports_sha256": {
+          "description": "Content identity of local import files observed by the native checker. Earlier v1 receipts may omit it.",
+          "$ref": "#/$defs/digest"
+        },
+        "project_sha256": {
+          "type": "object",
+          "required": [
+            "lean-toolchain"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/digest"
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "verified"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "target_matched": {
+            "const": true
+          },
+          "audit_ok": {
+            "const": true
+          },
+          "replayed": {
+            "const": true
+          },
+          "certificate": {
+            "type": "object",
+            "required": [
+              "schema",
+              "verdict",
+              "sha256",
+              "source_sha256",
+              "spec_sha256",
+              "declarations_sha256",
+              "checkers",
+              "environment",
+              "targets",
+              "olean_sha256",
+              "profile",
+              "partial",
+              "target_matched",
+              "audit_ok",
+              "axioms",
+              "allowed_axioms",
+              "theorems"
+            ],
+            "properties": {
+              "schema": {
+                "const": "lean-prover/v1"
+              },
+              "verdict": {
+                "const": "verified"
+              },
+              "targets": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                },
+                "uniqueItems": true,
+                "minItems": 1
+              },
+              "environment": {
+                "$ref": "#/$defs/environment"
+              },
+              "sha256": {
+                "$ref": "#/$defs/digest"
+              },
+              "source_sha256": {
+                "$ref": "#/$defs/digest"
+              },
+              "spec_sha256": {
+                "$ref": "#/$defs/digest"
+              },
+              "declarations_sha256": {
+                "$ref": "#/$defs/digest"
+              },
+              "olean_sha256": {
+                "$ref": "#/$defs/digest"
+              },
+              "profile": {
+                "enum": [
+                  "kernel",
+                  "comparator",
+                  "lean4lean"
+                ]
+              },
+              "partial": {
+                "const": false
+              },
+              "target_matched": {
+                "const": true
+              },
+              "audit_ok": {
+                "const": true
+              },
+              "axioms": {
+                "$ref": "#/$defs/names"
+              },
+              "allowed_axioms": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/names"
+                  },
+                  {
+                    "not": {
+                      "contains": {
+                        "const": "sorryAx"
+                      }
+                    }
+                  }
+                ]
+              },
+              "theorems": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/theorem"
+                },
+                "uniqueItems": true
+              },
+              "checkers": {
+                "$ref": "#/$defs/passedChecks"
+              },
+              "scope": {
+                "const": "theorem"
+              },
+              "theorem_targets": {
+                "$ref": "#/$defs/names",
+                "minItems": 1
+              }
+            }
+          },
+          "findings": {
+            "maxItems": 0
+          },
+          "theorems": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/theorem"
+            },
+            "uniqueItems": true
+          },
+          "checkers": {
+            "$ref": "#/$defs/passedChecks"
+          },
+          "outcome": {
+            "const": "verified"
+          },
+          "theorem_targets": {
+            "minItems": 1
+          }
+        },
+        "if": {
+          "anyOf": [
+            {
+              "required": [
+                "theorem_targets"
+              ]
+            },
+            {
+              "properties": {
+                "certificate": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "scope"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "theorem_targets"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "then": {
+          "required": [
+            "scope",
+            "theorem_targets"
+          ],
+          "properties": {
+            "certificate": {
+              "required": [
+                "scope",
+                "theorem_targets"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "const": "verified"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "const": "verified"
+          }
+        }
+      }
+    }
+  ]
+}

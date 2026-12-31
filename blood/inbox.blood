@@ -99,7 +99,7 @@ priv fn reply_search(cli: Cli, brief: std.json.Value, root: str, mut evidence: s
     let review = operate("review_patch", patch, root)?
     let check = field(review, "check")
     evidence = merged(evidence, object([("check", check.clone()), ("sha256", field(review, "sha256"))]))
-    if !flag(review, "ok") || !flag(check, "ok") || !flag(check, "replayed") || text(review, "base_sha256") != hash ||
+    if !flag(review, "ok") || !certified(check, source) || text(review, "base_sha256") != hash ||
        field(review, "written").as_bool() != .Some(false) || text(review, "source") != source {
         evidence = merged(evidence, object([("error", string("file did not pass review with kernel replay"))]))
         return .Null

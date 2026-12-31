@@ -5,11 +5,7 @@ priv fn hammer_event(mut run: Run, tactic: str, i: u64, total: u64, ok: bool, ou
                             ("tactic", string(tactic)), ("ok", boolean(ok)), ("output", string(excerpt(output, 500)))]))
 }
 
-priv fn support_prepass(mut run: Run, p: Project, original: str, sig: str, opts: Options, signals: RunSignals)
-    needs { Runtime } fails { Problem } {
-    let search = !env("PROVER_SEARCH").is_empty()
-    let name = if search { "prover_search" } else { "prover_finish" }
-    let budget = std.num.parse_u64(env("PROVER_SEARCH_BUDGET")) ?? 1000
+priv fn search_depths(search: bool) -> Vec<u64> needs { std.sys.Env } {
     let depths: Vec<u64> = []
     if search {
         for item in env("PROVER_SEARCH_DEPTH").split(",") {
@@ -18,20 +14,33 @@ priv fn support_prepass(mut run: Run, p: Project, original: str, sig: str, opts:
         }
     }
     if depths.is_empty() { depths.push(3) }
+    depths
+}
+
+priv fn support_prepass(mut run: Run, p: Project, original: str, sig: str, opts: Options, signals: RunSignals)
+    needs { Runtime } fails { Problem } {
+    let search = !env("PROVER_SEARCH").is_empty()
+    let name = if search { "prover_search" } else { "prover_finish" }
+    let budget = std.num.parse_u64(env("PROVER_SEARCH_BUDGET")) ?? 1000
+    let depths = search_depths(search)
     for i in 0..depths.len() {
         if signals.stop.load(.Acquire) != 0 { return }
         let config = baseline_options(name, opts.timeout, budget, depths[i])?
         let candidate = "${config.preamble}$sig\n  ${config.tactic}\n"
         guard_source(candidate, true)?
-        let report = verify(p, "Proof.lean", candidate, .Some(original.clone()))?
-        let ok = report.ok && !report.theorems.is_empty()
-        let message = if report.findings.is_empty() { "" } else { report.findings[0].text.clone() }
+        let report = verify(p, "Proof.lean", candidate, .Some(original.clone()), true, false, audit_progress(run.events,signals))?
+        run.check = encode(report)
+        let message = proof_failure(report)
+        let ok = message.is_empty()
         hammer_event(mut run, config.tactic, i+1, depths.len(), ok, message)
         if ok { run.proof = candidate.clone(); return }
+        if verification_blocked(run.check) { run.goals = message.clone(); return }
         if message.contains("ProverSupport") && (message.contains("unknown module") || message.contains("does not exist")) {
             let gaps = automate(p, Target { path: "proof" }, original, 2000, false, opts.jobs)?
             if gaps.len() == 1 && !gaps[0].solution.is_empty() {
-                let (proof, error) = verify_tactic(p, original, gaps[0], gaps[0].solution)?
+                let (proof, error, check) = verify_tactic(p, original, gaps[0], gaps[0].solution, audit_progress(run.events,signals))?
+                run.check = move check
+                if verification_blocked(run.check) { run.goals = error.clone() }
                 hammer_event(mut run, gaps[0].solution, 1, 1, !proof.is_empty(), error)
                 run.proof = proof.clone()
             }

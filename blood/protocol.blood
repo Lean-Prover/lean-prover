@@ -36,7 +36,23 @@ priv fn rpc_error(id: std.json.Value, message: str) -> std.json.Value {
     object([("id", id.clone()), ("success", boolean(false)), ("error", string(message))])
 }
 
-priv fn rpc(root: str, msg: std.json.Value, access: Options = Options {}) -> std.json.Value needs { Runtime } fails { Problem } {
+// Only a client explicitly asking for a document session retains the LSP.
+// Authorization, file identity and saved revision are checked on every frame.
+priv fn rpc_document(mut live: Inspection, args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let request = checked_args("inspect_position", args, live.workspace)?
+    let view = Snapshot.open(text(request, "path"), live.workspace)?
+    if text(request, "base_sha256") != view.base { fail problem("document session needs the current base_sha256") }
+    if live.file != view.file || live.base != view.base {
+        live.invalidate()
+        live.file = view.file.clone()
+        live.base = view.base.clone()
+        live.doc = new_document(live.file)
+    }
+    let source = field(args, "source").as_str() ?? view.source()
+    inspect_branch(mut live, view.branch(source), args)?
+}
+
+priv fn rpc(root: str, msg: std.json.Value, access: Options, mut live: Inspection) -> std.json.Value needs { Runtime } fails { Problem } {
     if !msg.is_object() { return rpc_error(.Null, "frame must be a JSON object") }
     let id = protocol_id(msg)
     let kind = text(msg, "type")
@@ -57,7 +73,19 @@ priv fn rpc(root: str, msg: std.json.Value, access: Options = Options {}) -> std
             if name.is_empty() { return rpc_error(id, "expected params.name and params.arguments") }
             let args = if kind == "prove" { merged(params, object([]), ["problem_id"]) }
                        else { params.get("arguments") ?? object([]) }
-            let answer = call_tool(root, name, args, access)
+            let answer = if name == "inspect_position" && text(params, "session") == "document" {
+                let started = std.sys.Clock.now()
+                let result = try { rpc_document(mut live, args)? } catch {
+                    Problem { message } => {
+                        live.invalidate()
+                        object([("error", string(message))])
+                    },
+                }
+                tool_response(name, result, started, "")
+            } else {
+                live.invalidate()
+                call_tool(root, name, args, access)
+            }
             let content = if kind == "prove" { field(answer, "result") } else { answer.clone() }
             merged(content, object([("id", id.clone()), ("success", field(answer, "ok"))]))
         },
@@ -107,38 +135,56 @@ priv fn mcp_one(root: str, msg: std.json.Value, access: Options = Options {}, si
     object([("jsonrpc", string("2.0")), ("id", id), ("result", result)])
 }
 
-priv fn rpc_reply(root: str, line: std.bytes.Bytes, access: Options) -> std.json.Value needs { Runtime } {
+priv fn rpc_reply(root: str, line: std.bytes.Bytes, access: Options, mut live: Inspection) -> std.json.Value needs { Runtime } {
     if line.len() > 4194304 { return rpc_error(.Null, "frame too large") }
     let raw = line.to_str() ?? "{"
     if raw.trim().is_empty() { return .Null }
     let .Ok(msg) = (try std.json.decode_value_bytes(raw, 64)) else { return rpc_error(.Null, "parse error") }
-    try { rpc(root, msg, access)? } catch { Problem { message } => rpc_error(protocol_id(msg), message) }
+    try { rpc(root, msg, access, mut live)? } catch { Problem { message } => rpc_error(protocol_id(msg), message) }
 }
 
 priv fn serve_rpc(root: str, access: Options) needs { Runtime } fails { Problem } {
     let input = Input { chunk: std.bytes.Bytes.new() }
+    let live = Inspection { workspace: root.clone(), file: "", base: "", doc: new_document("") }
+    defer Inspection.close(move live)
     while next_line(mut input)? is .Some(line) {
-        let reply = rpc_reply(root, line, access)
+        let reply = rpc_reply(root, line, access, mut live)
         if !reply.is_null() { put_line(reply.encode())? }
     }
 }
 
+priv fn agent_model_requested(cli: Cli) -> bool needs { std.sys.Env } fails { Problem } {
+    let requested = has(cli, "model") || has(cli, "provider") || has(cli, "use-model")
+    if requested && (has(cli, "no-model") || enabled("PROVER_NO_MODEL")) {
+        fail problem("agent model access conflicts with --no-model or PROVER_NO_MODEL")
+    }
+    requested
+}
+
 priv fn agent_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
     if cli.command == "capabilities" {
-        if has(cli, "json") { put_line(capabilities(true, true, true, true).encode())? }
+        if has(cli, "json") { put_line(capabilities(true, true, true).encode())? }
         else { for t in catalog() { put_line("${t.name}  ${t.description}")? } }
         return 0
     }
     // An inherited provider configuration cannot turn on model calls in an agent server.
-    let access = Options { offline: has(cli, "offline") || enabled("PROVER_OFFLINE") }
-    if has(cli, "model") || has(cli, "provider") || has(cli, "use-model") {
-        if has(cli, "no-model") { fail problem("choose --no-model or a model route") }
+    let server = cli.command == "mcp" || cli.command == "rpc"
+    let access = Options { offline: server || has(cli, "offline") || enabled("PROVER_OFFLINE") }
+    if has(cli,"stdlib") {
+        if cli.args[0] != "validate_proof" && cli.args[0] != "prove_theorem" {
+            fail problem("--stdlib applies to validate_proof and prove_theorem")
+        }
+        access.standard = true
+        access.preamble = std_header()
+    }
+    if agent_model_requested(cli)? {
         access = options(cli)?
         if access.route.is_none() { fail problem("model access needs an enabled model route") }
     }
     access.direct = cli.command == "call" || cli.command == "rpc" || cli.command == "mcp"
     access.record = access.direct && !enabled("PROVER_NO_SESSIONS")
-    access.default_model = access.direct && has(cli, "use-model")
+    // A server grant permits requests. Each RPC or MCP call opts in separately.
+    access.default_model = cli.command == "call" && has(cli, "use-model")
     let root = absolute(opt(cli, "workspace", "."))?
     let stat = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => fail problem("invalid workspace") }
     if !(stat.kind is .Dir) { fail problem("workspace must be a directory") }

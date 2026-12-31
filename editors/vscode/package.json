@@ -5,6 +5,7 @@
   "publisher": "lean-prover",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "engines": { "vscode": "^1.75.0" },
   "categories": ["Programming Languages", "Other"],
   "keywords": ["lean", "lean4", "theorem proving", "sorry"],

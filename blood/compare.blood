@@ -90,13 +90,24 @@ priv fn run_comparison(p: Project, path: str, source: str, gaps: Vec<Gap>, mut p
             row.push("trace", array(move trace))
         } else {
             let site = answers[i]
-            if site.start != gap.site.start || site.stop != gap.site.stop || site.goals != gap.site.goals {
+            if site.start != gap.site.start || site.stop != gap.site.stop ||
+               site.decl != gap.site.decl || site.goals != gap.site.goals {
                 fail problem("goal changed during search")
             }
-            plan.attempts += site.attempts.len()
+            // firstThatWorks only returns the winning Attempt. The timing
+            // map records the completed calls, including unsuccessful ones.
+            proof = winner(site.attempts)
+            if !site.times.is_object() || (!proof.is_empty() && site.times.len() == 0) {
+                fail problem("missing tactic timings")
+            }
+            for key in keys(site.times) {
+                if !seeds.contains(key) || field(site.times, key).as_u64().is_none() {
+                    fail problem("unexpected tactic timing")
+                }
+            }
+            plan.attempts += site.times.len()
             row.push("candidates", encode(seeds))
             row.push("attempts", site.times)
-            proof = winner(site.attempts)
         }
         row.push("solution", optional_string(proof))
         plan.proofs.push(move proof)
@@ -107,7 +118,9 @@ priv fn run_comparison(p: Project, path: str, source: str, gaps: Vec<Gap>, mut p
 
 priv fn compare_search(cli: Cli) -> std.json.Value needs { Runtime } fails { Problem } {
     let path = absolute(cli.args[0])?
+    let revision = stamp(path)?
     let source = require_base(path, "")?
+    let base = digest(source)
     let limit = numeric(cli, "attempts", 4, 8)?
     let seconds = numeric(cli, "seconds", 10, 120)?
     let search = has(cli, "explore")
@@ -117,6 +130,7 @@ priv fn compare_search(cli: Cli) -> std.json.Value needs { Runtime } fails { Pro
     let p = open_project(path, numeric(cli, "timeout", 600)?)?
     defer discard_dir(p.dir)
     let initial = receipt(p, [path.clone()])?
+    let before = environment_evidence(p, p)?
     let target = Target { path: path.clone() }
     let raw = scan(p, target, source, object([]))?
     require_clean(raw.messages)?
@@ -128,12 +142,13 @@ priv fn compare_search(cli: Cli) -> std.json.Value needs { Runtime } fails { Pro
         run_comparison(p, path, source, gaps, mut plan, search, limit, seconds, width)?
     }
     let replays = std.json.object()
-    let verified = Map.new<str, bool>()
+    let verified = Map.new<str, Vec<str>>()
     let results = std.json.object()
     for plan in strategies {
         let count = plan.proofs.filter({ proof => !proof.is_empty() }).len()
         let row = object([("gaps", encode(plan.results)), ("attempts_used", number(plan.attempts)),
-                          ("wall_seconds", std.json.Value.from_f64(plan.seconds)), ("closed", number(count)), ("verified", number(0))])
+                          ("wall_seconds", std.json.Value.from_f64(plan.seconds)), ("closed", number(count)), ("verified", number(0)),
+                          ("completed_targets", array([])), ("shared_replay", boolean(false))])
         if search { row = merged(row, object([("mode", string(plan.mode))])) }
         // Other strategies can complete a file for replay, but never increase this strategy's score.
         let complete = gaps.clone()
@@ -151,18 +166,33 @@ priv fn compare_search(cli: Cli) -> std.json.Value needs { Runtime } fails { Pro
             let hash = digest(candidate)
             if !verified.contains(hash) {
                 let check = verify(p, path, candidate, .Some(source.clone()))?
-                verified.insert(hash.clone(), check.ok && check.replayed == .Some(true))
-                replays.push(hash, object([("source", string(candidate)), ("check", encode(check))]))
+                let raw = encode(check)
+                let exact = certified_theorem(raw, candidate) && text(check.certificate, "spec_sha256") == base
+                let targets: Vec<str> = if exact { check.theorem_targets.clone() } else { [] }
+                verified.insert(hash.clone(), move targets)
+                replays.push(hash, object([("source", string(candidate)), ("check", raw)]))
             }
-            let score = if verified.lookup(hash) ?? false { count } else { 0u64 }
-            row = merged(row, object([("replay_sha256", string(hash)), ("verified", number(score))]))
+            let .Some(targets) = verified.lookup(hash) else { fail problem("missing search replay") }
+            let score = 0u64
+            let shared = count < gaps.len()
+            let completed: Vec<str> = []
+            for i in 0..gaps.len() {
+                let name = gaps[i].site.decl
+                if plan.proofs[i].is_empty() || !targets.contains(name) { continue }
+                score += 1
+                if !shared && !completed.contains(name) { completed.push(name.clone()) }
+            }
+            completed.sort()
+            row = merged(row, object([("replay_sha256", string(hash)), ("verified", number(score)),
+                                     ("completed_targets", encode(completed)), ("shared_replay", boolean(shared))]))
         }
         results.push(plan.name, row)
     }
-    if read(path)? != source || initial.encode() != receipt(p, [path.clone()])?.encode() {
+    let after = environment_evidence(p, p)?
+    if after.revision != before.revision || after.evidence.encode() != before.evidence.encode() ||
+       read(path)? != source || stamp(path)? != revision || initial.encode() != receipt(p, [path.clone()])?.encode() {
         fail problem("project changed during search")
     }
-    let base = digest(source)
     let report = object([("gaps", number(gaps.len())), ("attempt_limit", number(limit)),
                          ("seconds_per_attempt", number(seconds)), ("effective_seconds", number(seconds)),
                          ("model_calls", number(0)), ("parallel", number(1)), ("strategies", results.finish()),

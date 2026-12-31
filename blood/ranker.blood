@@ -161,13 +161,21 @@ priv fn train_ranker(path: str, out: str, timeout: u64) -> std.json.Value needs 
     rows.sort_by { a, b => a.hash.cmp(b.hash) }
     let code = ""
     for name in ["Ring", "Positivity", "Linarith", "NormNum"] { code.push("import Mathlib.Tactic.$name\n") }
+    // Keep the canonical training batch ID stable across the move from
+    // anonymous examples to named declarations retained for kernel replay.
+    let batch = code.clone()
+    let reference = code.clone()
     let train: Vec<ArithmeticExample> = []
     let held: Vec<ArithmeticExample> = []
     for i in 0..rows.len() {
-        code.push("example ${rows[i].goal} := by ${rows[i].tactic}\n")
+        batch.push("example ${rows[i].goal} := by ${rows[i].tactic}\n")
+        let claim = "theorem rankExample$i ${rows[i].goal} := by"
+        reference.push("$claim sorry\n")
+        code.push("$claim ${rows[i].tactic}\n")
         if i%5 == 0 { held.push(rows[i].clone()) } else { train.push(rows[i].clone()) }
     }
-    let error = pilot_check(code, timeout, "")?
+    let report = pilot_check(code, reference, timeout)?
+    let error = proof_failure(report)
     if !error.is_empty() {
         return object([("ok", boolean(false)), ("status", string("corpus check failed")), ("diagnostics", string(error))])
     }
@@ -182,7 +190,7 @@ priv fn train_ranker(path: str, out: str, timeout: u64) -> std.json.Value needs 
     }
     let metrics = object([("train", number(train.len())), ("held_out", number(held.len())), ("skipped", number(skipped)),
                           ("baseline", string(baseline)), ("baseline_matches", number(naive)), ("top_1_matches", number(matches)),
-                          ("verified_batch_sha256", string(digest(code)))])
+                          ("verified_batch_sha256", string(digest(batch))), ("certificate", report.certificate.clone())])
     prepare_outputs([path.clone()], [out.clone()])?
     let data = merged(model, object([("metrics", metrics.clone())]))
     create_private(out, "${data.encode()}\n")?

@@ -52,10 +52,11 @@ def cmd_update(args: argparse.Namespace) -> int:
             print(f"update available: {info.current_version} -> {info.latest_version}")
         if args.install:
             result = run_updater(version=args.version)
-            print(f"{result.command} (exit {result.returncode})")
-            print(result.output)
+            if result.command:
+                print(f"{result.command} (exit {result.returncode})")
+            print(result.output, file=sys.stdout if result.ok else sys.stderr)
             return 0 if result.ok else 1
-        print("run with --install to upgrade")
+        print("update your checkout with git pull to upgrade")
         return 0
     print(f"lean-prover {info.current_version} is up to date")
     return 0

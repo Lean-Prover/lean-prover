@@ -9,7 +9,7 @@ priv fn tui_preferences() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
     config_object("${configuration()}/tui.json") ?? .Null
 }
 
-priv fn save_preference(name: str, value: std.json.Value) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn save_preference(name: str, value: std.json.Value, child: str = "") needs { std.sys.Env, std.sys.Fs } fails { Problem } {
     let dir = configuration()
     let file = "$dir/tui.json"
     mkdir(dir)?
@@ -18,7 +18,9 @@ priv fn save_preference(name: str, value: std.json.Value) needs { std.sys.Env, s
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.lock(fd, .Exclusive)?
         let existing = config_object(file)?
-        let updated = merged(existing, object([(name.clone(), value.clone())]))
+        let setting = if child.is_empty() { value.clone() }
+                      else { merged(field(existing,name),object([(child.clone(),value.clone())])) }
+        let updated = merged(existing, object([(name.clone(), setting)]))
         write_mode(file, "${updated.encode()}\n", 384)?
     } catch {
         std.sys.IoError { .. } => fail problem("could not lock the settings directory"),

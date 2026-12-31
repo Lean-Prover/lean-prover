@@ -243,12 +243,16 @@ def test_live_updates_and_wire_framing(api, monkeypatch):
 
 def test_second_process_typescript_client(api, tmp_path, monkeypatch):
     """Use pipes between the Node fetch adapter and Python's real HTTP handler."""
-    if not (shutil.which("tsc") and shutil.which("node")):
-        pytest.skip("TypeScript and Node required")
-    monkeypatch.setattr(sdk, "call", lambda *a, **kw: {"ok": True, "result": {"ok": False}})
     client = Path(__file__).resolve().parents[1] / "clients" / "typescript"
-    subprocess.run(["tsc", "--strict", "--target", "es2022", "--module", "commonjs", "--outDir",
-                    str(tmp_path), str(client / "index.ts")], check=True, timeout=90)
+    compiler = client / "node_modules" / "typescript" / "bin" / "tsc"
+    if not shutil.which("node") or not compiler.is_file():
+        pytest.skip("Requires Node and the locked clients/typescript dependencies")
+    monkeypatch.setattr(sdk, "call", lambda *a, **kw: {"ok": True, "result": {"ok": False}})
+    # Resolve Node's declarations from the SDK package, even when pytest runs
+    # from a different directory. Keep the generated client in this test only.
+    subprocess.run(["node", str(compiler), "--strict", "--types", "node", "--target", "es2022",
+                    "--module", "commonjs", "--outDir", str(tmp_path), "index.ts"],
+                   cwd=client, check=True, timeout=90)
     test = r"""
 const {Prover} = require("./index.js")
 const input = require("node:readline").createInterface({input:process.stdin})[Symbol.asyncIterator]()

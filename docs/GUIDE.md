@@ -37,8 +37,22 @@ that one instead: `export PROVER_LEAN_DIR=/path/to/project`.
 
 ### Prover
 
+For the native terminal, follow the [Blood build instructions](../blood/README.md#build-and-run).
+From the repository root, run
+
 ```bash
-pip install -e ".[tui]"         # without [tui]: no terminal app
+make -C blood
+blood/target/prover --offline --no-model --no-record
+```
+
+This opens the prompt without contacting a provider. You can explore the
+interface before installing Lean. To connect a model, launch again without
+`--no-model`. Keep `--offline` to restrict model traffic to loopback.
+
+For the Python installation, run
+
+```bash
+pip install -e ".[tui]"
 prover version
 ```
 
@@ -219,53 +233,56 @@ If `prover` is not on the PATH of VS Code, set `prover.command` to its full path
 
 ```bash
 prover check src/Main.lean
-prover check Solution.lean --against Challenge.lean
+prover check src/Demo/Done.lean --against src/Demo/Spec.lean
 ```
 
-```
+The first command gives a file diagnostic. The second compares your candidate
+to a separately approved specification. Here is an illustrative Python CLI
+report for three named targets.
+
+```text
 verified: src/Demo/Done.lean (3 theorems)
   square
   odd_square
   two_facts
   axioms: Classical.choice, Quot.sound, propext
   statements: same as src/Demo/Spec.lean
-  kernel: every declaration checked again
+  kernel: target module replayed against trusted imports
   with: leanprover/lean4:v4.33.0, mathlib db584cd6d46c
 ```
 
-With `--against`, every statement of the second file must be proved in the
-first with the same meaning. What counts is what Lean understood, so a changed
-definition, instance or notation is found even when the text looks the same.
-Exit code 0 means proved, 1 means not proved, 2 means that it could not be
-checked. In a GitHub workflow:
+A trusted reference fixes the formal declarations and the definitions they
+use. Review the original intent and assumptions before approving it. Both
+clients require [module replay](ECOSYSTEM.md#trusted-statement-and-result).
+A missing or ambiguous checker report leaves the result unverified.
+
+Exit 0 means the requested check succeeded. A file diagnostic or a comparison
+of definitions alone can succeed without proving a theorem. Exit 1 indicates
+an unsuccessful check. Exit 2 indicates a usage or execution error. Inspect
+`--json` for the verdict, exact source and specification hashes, theorem names,
+axioms and replay status. In CI, require the approved targets as well as a
+verified result. The command below produces file diagnostics only.
 
 ```yaml
 - run: prover check src/*.lean --github
 ```
 
-`--json` adds a receipt: the hash of the file, the Lean version, and the exact
-revision of every package.
-
 ### Look for counterexamples
 
 ```bash
-prover disprove "n * n < 20"
-prover disprove src/Main.lean             # every gap of a file; also File.lean:theorem
+prover disprove "theorem bound (n : Nat) : n * n < 20" --json
+prover disprove src/Main.lean
 ```
 
-```
-false. Counterexample: n = 5
+For the first statement, `n = 5` gives `25 < 20`, which is false. A witness
+suggests a refutation. The CLI can report a refuted theorem only when it checks
+the full negation against the original statement and replays the proof.
+A counterexample for one goal in a file may leave the whole theorem open.
 
-Lean accepts this refutation:
-
-example : ¬ (∀ {n : ℕ}, n * n < 20) :=
-  fun h => absurd (@h 5) (by decide)
-```
-
-It tries small numbers, truth values, short lists and finite types, and gives
-up after `--cases` (2000). "No counterexample found" says nothing about whether
-a statement is true. With `--max-steps 10`, a model then tries to prove the
-opposite. The exit code is 0 when something was refuted.
+The search tries small numbers, truth values, short lists and finite types.
+It stops at `--cases` (default 2,000). An unsuccessful search establishes
+neither truth nor falsity. Only opt in to model assistance after reviewing
+the provider and input. The command exits 0 when a refutation has been checked.
 
 ### Shorten proofs
 
@@ -371,7 +388,49 @@ summary: what was said stays, and of every tool call one line.
 
 ## 5. The terminal app
 
-`prover` opens it; `prover tui -p 4` proves four problems at once. The list of
+### Blood terminal
+
+From the repository root, run `blood/target/prover` in a
+terminal. Press F1 to find shortcuts, F3 to load an editable example and
+F4 to connect a model. Use Ctrl-P to search commands. Ctrl-X shows the
+session and proof shortcuts. Ctrl-B opens the problem browser, where Tab
+brings a selected statement into the editor.
+
+In the editor, Tab switches modes. In Prove and Check, it also expands
+Lean symbols such as `\forall`. Shift-arrows select text, Ctrl-C copies
+a selection and Ctrl-Z or Ctrl-Y undoes or redoes a draft edit. Ctrl-J
+adds a new line. Enter submits the draft.
+
+To check a suggested tactic against a goal you choose, follow these steps.
+
+1. In Prove, enter `∀ n : Nat, n + 0 = n` or use `@` to choose a goal.
+2. To ask a model for help, use [`/connect`](PROVIDERS.md#blood-terminal),
+   switch to Chat and request a Lean tactic block. Chat replies are unverified.
+3. Enter `/try ∀ n : Nat, n + 0 = n`. The prover takes a tactic from the
+   answer and keeps the statement you supplied.
+4. Press Ctrl-X then D to compare the proof draft with your goal. Press Esc
+   to return and Enter to check locally. Check mode makes no model calls.
+5. Press Ctrl-X then W to inspect the proof steps. Select a tactic and press
+   `t` to review it against the same goal. Ctrl-X then V opens the evidence.
+   Only a fresh verified result can be saved with `/certificate proof.json`.
+
+Use Ctrl-X then S to open Status. Press `v` to run six local checker tests
+with no model. From a shell use `blood/target/prover doctor --verify --offline`.
+A missing toolchain blocks verification and the command exits unsuccessfully.
+If Enter opens setup because Lake is missing, Esc restores your draft. When
+models are enabled, `c` in Status opens it in Chat for review without sending.
+
+To try a different chat answer, press Ctrl-X then K and choose a question.
+Edit it before sending. `/undo` and `/redo` change the visible turns without
+deleting the parent chat. Use `/parent` and `/child` after a fork, or
+`/transcript notes.md` to save visible messages in a new private file.
+
+The [terminal reference](../blood/README.md#interactive-sessions-and-clients)
+covers sessions, the editor, streaming, shortcuts and line mode.
+
+### Python terminal
+
+Run `prover` to open the application. Use `/workers 4` to run four proofs in parallel. The list of
 problems is on the left. On the right are the log, open goals, errors and the
 proof.
 
@@ -415,11 +474,20 @@ files in `~/.prover/themes/`.
 ## 6. Benchmarks
 
 ```bash
-prover lean-baseline --parallel 2                 # automation only: free
-prover bench --max-steps 20 --report report.json
-prover leaderboard --run --name my-model          # run and record
-prover leaderboard --show
+prover lean-baseline --parallel 2
+prover bench --offline --no-model --report run.json --results results.json
+prover leaderboard --run --no-model --offline --name local
+prover leaderboard --show --no-model --offline
 ```
+
+Use a trusted checkout with a prepared Lean and Mathlib installation. The
+commands above need no model or Cloud account. `--no-model` prevents
+inference. `--offline` restricts network features. Neither flag isolates
+arbitrary project code. Choose a separate path for each input and output.
+
+A model-free run can still take several tactic steps. Read `model_calls` and
+token usage separately. An unpriced call has unknown cost. The entry name is
+a local label. A label alone cannot establish how a proof was obtained.
 
 - [x] Core loop + error parsing with source context
 - [x] 108-problem graded benchmark
@@ -429,13 +497,13 @@ prover leaderboard --show
 - [x] Per-problem file isolation → parallel benchmark runs (`--parallel N`)
 - [x] Goal-state feedback (not just errors) via Lean LSP (`getInteractiveGoals`)
 - [x] MCP server with tools listed by `prover capabilities --json`
-- [x] Local leaderboard (`prover leaderboard --run --show`)
+- [x] Local history through separate `prover leaderboard --run` and `--show` commands
 - [x] TUI: custom prove, session replay, parallel workers, Errors panel
 - [x] Clipboard (tau port: pyperclip + OSC-52 fallback, selection-aware)
 - [x] Slash commands (`/help` `/prove` `/branch <id> [turn]` …, tau pattern)
 - [x] Session resume + branching (index.jsonl, prove --resume from, branch_at)
 - [x] History compaction (failed-attempts summary, tau memory model)
-- [x] Live leaderboard (https://lean-prover.org/#board, served from lean-prover-web / leaderboard.json)
+- [x] Separate [historical benchmark page](https://lean-prover.org/benchmarks/) with local report comparison
 
 | Problems | File | |
 |---|---|---|
@@ -445,20 +513,42 @@ prover leaderboard --show
 | PutnamBench | `benchmark/putnam.json` | 672 |
 | FormalQual | `benchmark/formalqual.json`, `…_test.json` | 23 + 23 |
 
-Lean has compared every imported statement with its original: they compile and
-mean the same, except one FormalQual theorem, which uses a name that this Mathlib
-does not have. Statements that do not compile, or that nobody can prove because
-they leave their own answer open, stay in a file but do not count.
-`prover bench --validate` lists them.
+The import records describe compilation of 244 statements per MiniF2F split,
+672 PutnamBench statements and 22 of 23 in the first FormalQual set. A
+compilation count alone says nothing about the number of proofs or alignment
+with the original language. Inspect assumptions and intended answers before
+trusting a specification. Keep the MiniF2F test set out of development.
 
-`--report` has everything: attempts, times, tokens. `--results FILE` writes a
-short version for the website, one entry per problem (`id`, `difficulty`,
-`statement`, `proved`, `steps`, `seconds`, `tokens`). A run can go on where it
-stopped with `--start N`. `prover search --beam 3` works through a problem file
-in another way: it keeps the three most promising attempts at every step.
+`--report` records details for local review. Check it for private data before
+sharing. `--results FILE` writes a compact report. Neither command changes the
+public archive. The website compares imported text and reported results in
+your browser. Verification requires a separate local replay.
 
-If the model does not answer, a problem counts as not tried. When none could be
-tried, the run ends with exit code 2 and nothing is recorded.
+When resuming with `--start N`, retain the original report and problem file.
+A saved proof needs another check against the same inputs. A verified
+refutation counts separately from a proof. Errors, cancellations and missing
+tools can leave a report incomplete. Both CLIs then omit the score from
+their printed summary. Inspect the command exit and the report together.
+The Python compatibility CLI still exits successfully when some tasks were
+judged and others failed. A nonzero exit can also leave useful diagnostics.
+
+For new reports, require `complete` to be true and `unjudged` to be zero
+before quoting any aggregate. `score` is the count of checked proofs among
+the attempted tasks. `refuted` counts checked negations, `unresolved` counts
+open tasks and `unjudged` includes both failed checks and tasks missing from
+the set. `remaining` counts those missing tasks. The four outcome counts
+should add up to `problems`. An imported number is a claim until replayed.
+
+Keep incomplete runs out of the leaderboard. Changes to the search
+configuration, including the depth sequence or search budget, start a
+separate comparison. Earlier entries stay in local history. The Python
+CLI saves interrupted work beside the full report as `NAME.partial.json`.
+Choose separate paths for the input set, the report and the compact export.
+
+For any comparison, also check the dataset revision and split, Lean, Mathlib,
+axioms, number of attempts, model access, worker count, time and memory
+limits, and hardware. The local summary cannot attest to every condition.
+See the [measurement contract](LANDSCAPE.md#measurement-contract-and-priority-gaps).
 
 Import a benchmark yourself:
 

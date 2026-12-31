@@ -1,13 +1,19 @@
 namespace prover
 
-priv fn enqueue_proof(mut ui: Screen, row: std.json.Value) {
+// Capture the route at submission. Later provider changes cannot redirect queued text.
+priv struct ScreenTicket {
+    problem: std.json.Value, options: Options, mode: str = "Prove", group: bool = false,
+    chat: Option<Conversation> = .None,
+}
+
+priv fn enqueue_proof(mut ui: Screen, row: std.json.Value, opts: Options, mode: str = "Prove") {
     let id = text(row, "id")
-    if id != "proof" && (ui.active.contains(id) || ui.queued.any({ p => text(p, "id") == id })) {
+    if id != "proof" && (ui.active.contains(id) || ui.queued.any({ p => text(p.problem, "id") == id })) {
         ui.notice = "Already queued  $id"
         return
     }
     ui.stopping = false
-    ui.queued.push(row.clone())
+    ui.queued.push(ScreenTicket { problem: row.clone(), options: opts.clone(), mode: mode.clone() })
     ui.notice = "Queued  $id"
 }
 
@@ -18,7 +24,7 @@ priv fn pending_rows(ui: Screen, t: Terminal) -> Vec<std.json.Value> {
 priv fn screen_stop(mut ui: Screen) {
     ui.queued = []
     ui.resume = ProofSeed {}
-    ui.stopping = !ui.active.is_empty()
+    ui.stopping = !ui.active.is_empty() || ui.probe.is_some()
     ui.notice = if ui.stopping { "Stopping after the current check or request" } else { "No active batch." }
 }
 
@@ -50,10 +56,10 @@ priv fn screen_command(mut ui: Screen, mut t: Terminal, command: str)
             if name == "/prove" && args.is_empty() {
                 if ui.visible.is_empty() { fail problem("select a problem first") }
                 screen_detail(mut ui)
-                enqueue_proof(mut ui, t.problems[t.current])
+                enqueue_proof(mut ui, t.problems[t.current], t.opts)
             } else {
                 let s = if name == "/prove" { args.clone() } else { command.clone() }
-                enqueue_proof(mut ui, object([("id", string("proof")), ("statement", string(s))]))
+                enqueue_proof(mut ui, object([("id", string("proof")), ("statement", string(s))]), t.opts)
             }
             return
         },
@@ -61,7 +67,8 @@ priv fn screen_command(mut ui: Screen, mut t: Terminal, command: str)
             if !ui.active.is_empty() || !ui.queued.is_empty() { fail problem("already running a batch") }
             let rows = pending_rows(ui, t)
             let n = if args.is_empty() { rows.len() } else { natural(args, "problem count", t.problems.len())? }
-            ui.queued = rows.slice(0, std.num.min(n, rows.len()))
+            ui.queued = [ScreenTicket { problem: row.clone(), options: t.opts.clone(), group: true }
+                         for row in rows.slice(0, std.num.min(n, rows.len()))]
             ui.stopping = false
             if ui.queued.is_empty() { ui.notice = "No pending problems." }
             return
@@ -69,8 +76,12 @@ priv fn screen_command(mut ui: Screen, mut t: Terminal, command: str)
         "/login" => {
             if !args.is_empty() && !t.opts.offline { ui.external = command.clone(); return }
         },
+        "/providers" => {
+            let (action, _) = split_arg(args)
+            if action == "key" { return begin_key(mut ui,t,args)? }
+        },
         "/new" | "/reload" | "/branch" | "/fork" => {
-            if !ui.active.is_empty() || !ui.queued.is_empty() { fail problem("stop the active batch first") }
+            if !ui.active.is_empty() || !ui.queued.is_empty() || ui.probing { fail problem("stop the active batch first") }
             if name == "/branch" || name == "/fork" {
                 let (id, turn) = if name == "/fork" { (session_id(t.session), args.clone()) } else { split_arg(args) }
                 let (row, seed) = session_branch(t, id, turn)?
@@ -78,7 +89,7 @@ priv fn screen_command(mut ui: Screen, mut t: Terminal, command: str)
                 if !seed.changed.is_empty() { note.push("\nChanged since this session: ${std.text.join(seed.changed, ", ")}") }
                 screen_detail(mut ui, "Branch from ${seed.id}", note)
                 ui.resume = move seed
-                enqueue_proof(mut ui, row)
+                enqueue_proof(mut ui, row, t.opts)
                 return
             }
         },
@@ -86,6 +97,15 @@ priv fn screen_command(mut ui: Screen, mut t: Terminal, command: str)
     }
     let before = t.current
     let answer = screen_capture(mut t, command)?
+    if name == "/new" {
+        clear_thread(mut ui)
+        ui.prompt.chat = .None
+        ui.prompt.relative = .None
+        ui.prompt.edit = ChatEdit {}
+        ui.prompt.current = ""
+        ui.prompt.clipboard = ""
+        ui.prompt.inspector = Inspector { setup:ui.prompt.inspector.setup.clone(), diagnostic:ui.prompt.inspector.diagnostic.clone() }
+    }
     if name == "/new" || name == "/reload" {
         ui.outcomes = Map.new<str, str>()
         ui.results = Map.new<str, str>()
@@ -147,10 +167,26 @@ priv fn screen_submit(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: 
 
 priv fn screen_event(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal, key: Key)
     needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if ui.prompt.secret.is_some() { return type_key(mut ui,t,key)? }
     let code = if key.name == "Text" { key.value.clone() } else { key.name.clone() }
+    if !ui.compose && ui.focus == .Browse && ui.prompt.return_to_prompt && (code == "q" ||
+       code == "Escape" && ui.title.is_empty() && ui.query.is_empty()) {
+        prompt_switch(mut ui)
+        return
+    }
+    if !ui.compose && ui.focus == .Browse && (code == "Ctrl-B" || code == "Ctrl-P" || code == "F1" || code == "F4") {
+        prompt_switch(mut ui)
+        if ui.prompt.mode == "Chat" { ui.prompt.chat_route = chat_target(t)? }
+        if code == "Ctrl-P" { open_picker(mut ui,t,"Commands")? }
+        if code == "F1" { open_picker(mut ui,t,"Shortcuts")? }
+        if code == "F4" { prompt_manager(mut ui,t,"/connect")? }
+        return
+    }
+    if ui.compose { return prompt_event(mut hooks, mut ui, mut t, key, code)? }
     if code == "Mouse" { return screen_mouse(mut ui, mut t, key.value)? }
     if code == "Ctrl-C" || code == "Ctrl-D" { screen_stop(mut ui); ui.done = true; return }
     if code == "TooLong" { fail problem("paste too long") }
+    if ui.focus == .Providers || ui.focus == .Discovered { return provider_key_event(mut ui, mut t, code)? }
     if code == "Escape" {
         if ui.focus == .Custom { ui.draft = ui.line.clone() }
         if ui.focus == .Browse && ui.title.is_empty() { ui.query = "" }
@@ -179,6 +215,18 @@ priv fn screen_event(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: T
         }
         return
     }
+    let blocked = no_lean(ui) && ui.prompt.inspector.setup.lake.is_empty()
+    if code == "Tab" || blocked && (code == "p" || code == " ") {
+        if ui.visible.is_empty() { fail problem("select a problem first") }
+        let p = t.problems[t.current]
+        let choice = Choice { title:text(p,"id"),value:"${t.current}" }
+        prompt_switch(mut ui)
+        if ui.prompt.mode != "Chat" && !ui.line.is_empty() { stash_prompt(mut ui)? }
+        choose_problem(mut ui,mut t,choice)?
+        if code != "Tab" { inspect_tab(mut ui.prompt.inspector,"Status") }
+        return
+    }
+    if code == "r" && blocked { fail problem("Lake unavailable. Open the composer with Ctrl-B and use /status.") }
     match code {
         "q" => { screen_stop(mut ui); ui.done = true },
         "?" => screen_command(mut ui, mut t, "/help")?,
@@ -194,7 +242,7 @@ priv fn screen_event(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: T
         "c" => { let draft = ui.draft.clone(); edit_screen(mut ui, .Custom, draft) },
         "Ctrl-E" => {
             let .Ok(row) = (try ui.queued.pop()) else { fail problem("no queued proof") }
-            edit_screen(mut ui, .Custom, text(row, "statement"))
+            edit_screen(mut ui, .Custom, text(row.problem, "statement"))
         },
         "Paste" => edit_screen(mut ui, .Custom, key.value),
         "r" => {

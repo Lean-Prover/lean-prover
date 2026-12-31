@@ -54,17 +54,26 @@ priv fn aliases(paths: Vec<str>) -> Map<str, u64> {
 
 priv fn import_names(source: str) -> Vec<str> {
     let imports: Vec<str> = []
-    let active = false
+    let pending = false
+    let same_line = false
     let end = 0u64
     for t in tokens(source) {
-        if source[end..t.start].contains("\n") { active = false }
-        let word = t.word
-        if word == "import" { active = true }
+        if source[end..t.start].contains("\n") { same_line = false }
+        let word = t.word.strip_prefix("﻿") ?? t.word.clone()
+        if word == "import" { pending = true }
+        else if pending && word == "all" {}
         else if word == "module" || word == "prelude" || word == "private" || word == "public" || word == "meta" {}
-        else if !active { break }
-        else if word == "." && !imports.is_empty() { imports[imports.len()-1].push(".") }
-        else if !imports.is_empty() && imports[imports.len()-1].ends_with(".") { imports[imports.len()-1].push(word) }
-        else { imports.push(word.replace("«", "").replace("»", "")) }
+        else if !pending && !same_line { break }
+        else {
+            // Keep an unfinished import across newlines and nested comments.
+            // Also accept a same-line list of modules in existing task plans.
+            let part = word.replace("«", "").replace("»", "")
+            if word == "." && !imports.is_empty() { imports[imports.len()-1].push(".") }
+            else if !imports.is_empty() && imports[imports.len()-1].ends_with(".") { imports[imports.len()-1].push(part) }
+            else { imports.push(part) }
+            pending = false
+            same_line = true
+        }
         end = t.stop
     }
     imports
@@ -118,10 +127,14 @@ priv fn task_list(data: std.json.Value, checkpoint: bool) -> Vec<std.json.Value>
     rows
 }
 
-priv fn json_document(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+priv fn json_source(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail problem("cannot stat $path") }
     if !(stat.kind is .File) || stat.len > 67108864 { fail problem("expected a JSON file up to 64 MiB") }
-    parse(read(path)?)?
+    read(path)?
+}
+
+priv fn json_document(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    parse(json_source(path)?)?
 }
 
 priv fn plan_project(input: str, decompose: bool = false) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
@@ -207,6 +220,7 @@ test "derive deterministic order and reject cyclic and missing imports" {
     assert (try dependency_order(["a", "b"], [["b"], ["a"]])).is_err()
     assert (try dependency_order(["a"], [["unknown"]])).is_err()
     assert import_names("/- import Ghost -/\nmodule\npublic import A.B C -- import D\nimport E\n\ndef k := \"import F\"") == ["A.B", "C", "E"]
+    assert import_names("﻿module\npublic meta import all /- ignore /- import X -/\n -/\nA.«by»\nimport\n B\ndef c := 1") == ["A.by","B"]
     let names = aliases(["A/Foo.lean", "B/Foo.lean"])
     assert names.lookup("Foo") == .Some(2) && names.lookup("B.Foo") == .Some(1)
 }

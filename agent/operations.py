@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import check, fill, lean, leantool, refactor, shorten, steps
 from .mcp_files import _lean_file
+from .proofkit.modules import FileRevision, current, observe_project
 
 
 def _tool(name, description, properties, *required):
@@ -201,12 +202,21 @@ def _inspect(path: Path, args: dict) -> dict:
 
 def review(path: Path, source: str, base: str | None = None, repair: str | None = None) -> dict:
     """Always derive verification evidence from the current file and candidate."""
-    original = path.read_bytes().decode()
+    revision = FileRevision.capture(path)
+    original = revision.data.decode()
     if base is not None and digest(original) != base:
         raise ValueError("source changed since preview")
     project = leantool.open_project(path)
-    setup = leantool.file_setup(project, path)
     before = check.receipt(project, path)
+    watched = observe_project(project.root, source, original)
+
+    def unchanged() -> bool:
+        return (check.receipt(project, path) == before and current(project.root, watched)
+                and revision.current())
+
+    setup = leantool.file_setup(project, path)
+    if not unchanged():
+        raise ValueError("source or project changed during setup")
     with project.workdir() as folder:
         reference = path
         if repair:
@@ -219,7 +229,7 @@ def review(path: Path, source: str, base: str | None = None, repair: str | None 
         candidate = folder / "Candidate.lean"
         candidate.write_bytes(source.encode())
         report = check.verify(project, candidate, setup, folder, spec=spec)
-    if path.read_bytes() != original.encode() or check.receipt(project, path) != before:
+    if not unchanged():
         raise ValueError("source changed during verification")
     report.file, report.receipt = str(path), before
     return {**({"repair_declaration": repair} if repair else {}), "path": str(path), "source": source,
@@ -234,8 +244,9 @@ def handle(name, args, progress, stop, workspace):
         return execute(args, workspace, progress, stop)
     if name == "formalize":
         from .formalize import formalize
+        from .provider_config import models_disabled
 
-        if os.getenv("PROVER_NO_MODEL") == "1":
+        if models_disabled():
             raise ValueError("formalization requires a model")
         result = formalize(args["text"], max_attempts=args.get("max_attempts", 4))
         return {"compiled": result.ok, "original": args["text"], "statement": result.statement,

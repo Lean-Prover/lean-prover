@@ -1,0 +1,200 @@
+// An explicit, model-free check of the installed compiler and replay path.
+// The workspace contributes only its toolchain pin. Never build its sources.
+namespace prover
+
+priv struct LocalSetup {
+    pin: str = "", lean: str = "", lake: str = "", profile: str = "",
+    mathlib: bool = false, sandbox: str = "", blocked: str = "",
+    context: str = "", project: str = "", elan: bool = false, managed: bool = false,
+}
+
+@derive(std.Json)
+priv struct ControlResult {
+    name: str, expected: str, actual: str, ok: bool, detail: str = "",
+}
+
+@derive(std.Json)
+priv struct CheckerTest {
+    ok: bool = false, status: str = "idle", reason: str = "", toolchain: str = "", profile: str = "",
+    version: str = "", model_calls: u64 = 0, cases: Vec<ControlResult> = [],
+}
+
+priv fn local_setup(context: str = "") -> LocalSetup needs { Runtime } {
+    let env_info = LocalSetup {
+        context:context.clone(), elan:std.sys.which("elan",.AllowScripts).is_some(),
+        lean: std.sys.which("lean",.AllowScripts) ?? "",
+        lake: std.sys.which("lake",.AllowScripts) ?? "",
+        sandbox: env("PROVER_SANDBOX").trim().lower(),
+    }
+    if env_info.sandbox.is_empty() { env_info.sandbox = "off" }
+    try {
+        env_info.profile = verification_profile()?
+        // A whole file uses its enclosing Lake project. Standalone goals
+        // and files outside Lake use the configured prover workspace.
+        let base = if context.is_empty() { "" } else { lake_root(context)? }
+        if base.is_empty() { base = bundled()? }
+        env_info.project = base.clone()
+        let managed = managed_bin(base)
+        if !managed.is_empty() {
+            env_info.managed = true
+            env_info.lean = "$managed/lean"
+            env_info.lake = "$managed/lake"
+        }
+        env_info.mathlib = exists("$base/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean")
+        let pin = bounded_read("$base/lean-toolchain",512) ?? ""
+        env_info.pin = pin.trim()
+        if env_info.pin.is_empty() {
+            if !context.is_empty() { fail problem("The selected project has no readable lean-toolchain file.") }
+            fail problem("Set PROVER_LEAN_DIR to a project with a lean-toolchain file.")
+        }
+        if env_info.pin.starts_with("-") || env_info.pin.split_whitespace().len() != 1 ||
+           (try clean_text(env_info.pin)).is_err() {
+            fail problem("The lean-toolchain file must contain a single toolchain name.")
+        }
+        if env_info.lean.is_empty() || env_info.lake.is_empty() {
+            let hint = if env_info.pin == lean_pin() && !host_release().folder.is_empty() { " Run prover setup --install-lean." } else { "" }
+            fail problem("Install ${env_info.pin} with Lake and leanchecker. Put lean and lake on PATH.$hint")
+        }
+        if isolation_enabled() {
+            fail problem("Isolated replay needs a trusted prebuilt project. Use check FILE --against SPEC --isolated.")
+        }
+    } catch {
+        Problem { message } => { env_info.blocked = screen_text(message) },
+    }
+    env_info
+}
+
+// For an Elan proxy, run the selected toolchain without the installation
+// flag. A missing toolchain should produce a diagnosis instead of a download.
+priv fn probe_lake(root: str, vars: Map<str,str>, pin: str, timeout: u64) -> std.sys.Output
+    needs { Runtime } fails { Problem } {
+    if !managed_bin(root).is_empty() { return run_process(root,vars,"lake",["env"],timeout)? }
+    let .Some(lake) = std.sys.which("lake",.AllowScripts) else { fail problem("Lake is missing") }
+    let program = absolute(lake)?
+    if std.sys.which("elan",.AllowScripts) is .Some(elan) {
+        let a = try std.sys.Fs.stat(elan)
+        let b = try std.sys.Fs.stat(program)
+        if a is .Ok(left) && b is .Ok(right) && left.dev == right.dev && left.inode == right.inode {
+            return run_process(root,vars,absolute(elan)?,["run",pin.clone(),"lake","env"],timeout)?
+        }
+    }
+    run_process(root,vars,lake,["env"],timeout)?
+}
+
+priv fn version_matches_pin(pin: str, actual: str) -> bool {
+    let .Ok(value) = (try actual.split_once("version ")) else { return false }
+    let version = value.after.split(",").get(0) ?? ""
+    if version.is_empty() || !actual.starts_with("Lean ") { return false }
+    let .Ok(wanted) = (try pin.strip_prefix("leanprover/lean4:v")) else { return true }
+    version == wanted || version == "$wanted)"
+}
+
+priv struct CheckerCase { name: str, source: str, expected: str, kind: str = "" }
+
+priv fn checker_cases() -> Vec<CheckerCase> {
+    let valid = "theorem goal : True := by trivial\n"
+    [
+        CheckerCase { name:"Valid proof",source:valid.clone(),expected:"verified" },
+        CheckerCase { name:"Changed statement",source:"theorem goal : True ∧ True := by exact ⟨trivial, trivial⟩\n",expected:"rejected",kind:"statement" },
+        CheckerCase { name:"Placeholder",source:"theorem goal : True := by sorry\n",expected:"rejected",kind:"gap" },
+        CheckerCase { name:"Extra axiom",source:"axiom unapproved : True\ntheorem goal : True := by exact unapproved\n",expected:"rejected",kind:"axiom" },
+        CheckerCase { name:"Type error",source:"theorem goal : True := by exact Nat.zero\n",expected:"rejected",kind:"error" },
+        CheckerCase { name:"Replay disabled",source:valid.clone(),expected:"unverified",kind:"disabled" },
+    ]
+}
+
+priv fn evaluate_control(item: CheckerCase, reference: str, report: Report) -> ControlResult {
+    let expected = item.expected
+    let ok = report.verdict == expected
+    if expected == "verified" {
+        ok = ok && report.verified && report.replayed == .Some(true) && report.target_matched &&
+             report.theorems.any({ th => th.name == "goal" }) && certified(encode(report),item.source) &&
+             text(report.certificate,"spec_sha256") == digest(reference)
+    } else if expected == "rejected" {
+        ok = ok && !report.verified && report.findings.any({ f => f.kind == item.kind })
+    } else {
+        ok = ok && !report.verified && report.target_matched && report.audit_ok && report.replayed.is_none() &&
+             report.checkers.any({ item => item.name == "leanchecker" && item.status == "disabled" })
+    }
+    ControlResult { name:item.name.clone(),expected:expected.clone(),actual:report.verdict.clone(),ok,
+                    detail:screen_text(excerpt(report.reason,512)) }
+}
+
+priv fn standard_project(pin: str, timeout: u64) -> Project needs { Runtime } fails { Problem } {
+    let base = absolute(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+    let dir = scratch(base)?
+    errdefer discard_dir(dir)
+    save("$dir/lean-toolchain","$pin\n")?
+    save("$dir/lakefile.toml","name = \"ProverCheckerTest\"\n")?
+    let p = open_project(dir,timeout,pin)?
+    if p.root != dir { fail problem("the checker test needs its private Lake project") }
+    p
+}
+
+priv fn checked_version(p: Project, pin: str) -> str needs { Runtime } fails { Problem } {
+    let version = run_process(p.root,p.vars,p.lean,["--version"],p.timeout)?
+    if !succeeded(version) { fail problem("Lean could not report its version") }
+    let actual = screen_text(excerpt(version.stdout.trim(),240))
+    if !version_matches_pin(pin,actual) { fail problem("Installed Lean does not match $pin. Found $actual.") }
+    actual
+}
+
+priv fn run_controls(mut result: CheckerTest, timeout: u64, signals: RunSignals) needs { Runtime } fails { Problem } {
+    let p = standard_project(result.toolchain,timeout)?
+    defer discard_dir(p.root)
+    result.version = checked_version(p,result.toolchain)?
+    let reference = "theorem goal : True := by sorry\n"
+    for item in checker_cases() {
+        if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+        signals.phase.store(result.cases.len()+1,.Release)
+        let report = verify(p,"Goal.lean",item.source,.Some(reference.clone()),item.kind!="disabled")?
+        let row = evaluate_control(item,reference,report)
+        result.cases.push(row.clone())
+        if !row.ok {
+            if report.verdict == "unverified" && item.expected == "verified" {
+                fail problem("Replay unavailable. ${row.detail}")
+            }
+            result.status = "failed"
+            fail problem("${item.name} did not give the expected result. ${row.detail}")
+        }
+    }
+    result.ok = true
+    result.status = "passed"
+    result.reason = "All six local checker tests passed."
+}
+
+priv fn test_checker(timeout: u64, signals: RunSignals, context: str = "") -> CheckerTest needs { Runtime } {
+    let setup = local_setup(context)
+    let result = CheckerTest { status:"blocked",toolchain:setup.pin.clone(),profile:setup.profile.clone() }
+    try {
+        if !setup.blocked.is_empty() { fail problem(setup.blocked) }
+        if signals.stop.load(.Acquire) == 0 { run_controls(mut result,timeout,signals)? }
+    } catch {
+        Problem { message } => { result.reason = screen_text(excerpt(message,900)) },
+    }
+    if signals.stop.load(.Acquire) != 0 {
+        result.ok = false
+        result.status = "cancelled"
+        result.reason = "Checker test cancelled."
+    }
+    result
+}
+
+priv fn checker_doctor(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if !cli.routes.is_empty() || !repeated(cli,"require").is_empty() || has(cli,"live") ||
+       has(cli,"provider") || has(cli,"model") || has(cli,"repair") {
+        fail problem("run doctor --verify separately from provider checks")
+    }
+    let result = test_checker(numeric(cli,"timeout",60)?,RunSignals {})
+    if has(cli,"json") { put_line(encode(result).encode())? }
+    else {
+        put_line("Local Lean checker  ·  ${result.profile}  ·  ${result.status}")?
+        if !result.version.is_empty() { put_line(result.version)? }
+        for row in result.cases {
+            let mark = if row.ok { "pass" } else { "FAIL" }
+            put_line("  $mark  ${row.name}   ${row.actual}   expected ${row.expected}")?
+        }
+        put_line(result.reason)?
+    }
+    if result.ok { 0 } else { 1 }
+}

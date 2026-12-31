@@ -80,9 +80,10 @@ priv fn local_rename(p: Project, original: str, change: Rename, reverse: bool) -
     rename_edits(json_document(index)?, change.owner, original, change, reverse)?
 }
 
-priv fn declaration_preview(p: Project, path: str, original: str, args: std.json.Value, candidate: str)
+priv fn declaration_preview(p: Project, path: str, original: str, args: std.json.Value, candidate: str, crlf: bool)
     -> (str, Report, std.json.Value) needs { Runtime } fails { Problem } {
     let start = std.sys.Clock.now()
+    let before = environment_evidence(p, p)?
     let spans = named_spans(p, path, original)?
     let action = text(args, "action")
     let selected = text(args, "declaration")
@@ -95,7 +96,7 @@ priv fn declaration_preview(p: Project, path: str, original: str, args: std.json
         source = if candidate.is_empty() { repair.changed.clone() } else { candidate.clone() }
         info = merged(info, object([("repair_declaration", string(repair.name)), ("diagnostics", encode(repair.diagnostics))]))
     }
-    let dir = "${p.dir}/reference"
+    let dir = "${p.dir}/spec"
     let spec = load_spec(p, dir, reference)?
     let names = qualified_spans(spec, spans)?
     if action == "merge" {
@@ -153,7 +154,8 @@ priv fn declaration_preview(p: Project, path: str, original: str, args: std.json
         }
     }
     let report = Report { file: path.clone(), receipt: object([]) }
-    verify_candidate(p, p.dir, source, .Some(move spec), true, false, mut report)?
+    if crlf { source = source.replace("\n", "\r\n") }
+    verify_candidate(p, p, p.dir, source, .Some(move spec), digest(reference), true, false, before, mut report)?
     report.seconds = elapsed(start)
     (source, report, info)
 }
@@ -169,13 +171,12 @@ priv fn refactor_patch(path: str, args: std.json.Value, candidate: str = "", tim
     let p = open_project(path, timeout)?
     defer discard_dir(p.dir)
     let before = receipt(p, [path.clone()])?
-    let (source, report, info) = declaration_preview(p, path, clean, args, candidate.replace("\r\n", "\n"))?
+    let (source, report, info) = declaration_preview(p, path, clean, args, candidate.replace("\r\n", "\n"), crlf)?
     if read(path)? != original || before.encode() != receipt(p, [path.clone()])?.encode() {
         fail problem("source or project changed during refactoring")
     }
     report.receipt = before.clone()
-    let result = if crlf { source.replace("\n", "\r\n") } else { source.clone() }
-    Patch { path: path.clone(), original, source: result, info, ok: report.ok && text(args, "action") != "exercise", check: encode(report) }
+    Patch { path: path.clone(), original, source, info, ok: comparison_passed(report) && text(args, "action") != "exercise", check: encode(report) }
 }
 
 test "merging keeps comments and rejects new imports" {

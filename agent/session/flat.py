@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Self
 
 
+def recording_disabled() -> bool:
+    return os.getenv("PROVER_NO_SESSIONS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _default_dir() -> Path:
     from ..paths import ProverPaths
 
@@ -65,7 +69,7 @@ class Session:
 
     def open(self) -> bool:
         """Prepare the session file. Returns False if recording is off."""
-        if not self._enabled or os.environ.get("PROVER_NO_SESSIONS") == "1":
+        if not self._enabled or recording_disabled():
             return False
         if self._fh is not None:
             self.close()

@@ -11,19 +11,53 @@ priv fn public_route(r: Route) -> std.json.Value {
     object([("name", string(r.name)), ("kind", string(kind)), ("origin", string(origin))])
 }
 
-priv fn list_models(r: Route) -> Vec<str> needs { Runtime } fails { Problem } {
-    let config = curl_config(r, "models")?
-    let data = provider_json(config, std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", 30)?
+priv fn list_models(r: Route, timeout: u64 = 30, anonymous: bool = false, signals: RunSignals = RunSignals {})
+    -> Vec<str> needs { Runtime } fails { Problem } {
+    let config = curl_config(r, "models", anonymous)?
+    let data = parse(provider_body(config, std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", timeout, false, signals)?)?
     let models: Vec<str> = []
     for item in elements(field(data, "data"))? {
         let id = text(item, "id")
-        if !id.is_empty() && !models.contains(id) { models.push(move id) }
+        if (try provider_model(id)).is_ok() && (try clean_text(id)).is_ok() && !models.contains(id) { models.push(move id) }
+        if models.len() >= 4096 { break }
     }
     models.sort()
     models
 }
 
+priv fn provider_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let entries = provider_entries()?
+    let names = [text(entry, "name") for entry in entries]
+    for builtin in presets() { if !names.contains(builtin) { names.push(builtin.clone()) } }
+    names
+}
+
 priv fn providers_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let action = cli.args.get(0) ?? ""
+    let extra = match action {
+        "detect" | "status" | "routes" | "forget" => "",
+        "unroute" => "expect-endpoint",
+        "setup" => "", "test" => "model live expect-endpoint", "route" => "task model expect-endpoint",
+        "add" => "url kind model env-key key key-store", "use" => "model expect-endpoint",
+        "" => "models", _ => fail problem("unknown provider action. See prover providers --help"),
+    }
+    for key in cli.options.keys_view() {
+        if key != "offline" && key != "json" && !extra.split_whitespace().contains(key) {
+            fail problem("unexpected --$key option. See prover providers --help")
+        }
+    }
+    if has(cli, "key-store") && !has(cli, "key") { fail problem("choose --key-store with --key -") }
+    match action {
+        "status" => return provider_status(cli)?,
+        "detect" | "test" | "setup" => return connection_command(cli)?,
+        "routes" | "route" | "unroute" => return task_route_command(cli)?,
+        "forget" => { if has(cli, "json") { fail problem("use providers forget NAME") }; forget_key(cli.args[1])?; return 0 },
+        "add" | "use" => return provider_setup(cli)?,
+        _ => {},
+    }
+    for key in ["url", "kind", "env-key", "key", "model"] {
+        if has(cli, key) { fail problem("specify providers add NAME or providers use NAME. See prover providers --help") }
+    }
     let output = has(cli, "json")
     if has(cli, "models") {
         let r = provider_route(opt(cli, "models"), "", has(cli, "offline") || enabled("PROVER_OFFLINE"))?
@@ -34,10 +68,7 @@ priv fn providers_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
         return if models.is_empty() { 1 } else { 0 }
     }
     let rows: Vec<std.json.Value> = []
-    let entries = provider_entries()?
-    let names = [text(entry, "name") for entry in entries]
-    for builtin in presets() { if !names.contains(builtin) { names.push(builtin.clone()) } }
-    for name in names {
+    for name in provider_names()? {
         let row = public_route(provider_route(name, "", false)?)
         if !output { put_line("$name  ${text(row, "kind")}  ${text(row, "origin")}")? }
         rows.push(move row)

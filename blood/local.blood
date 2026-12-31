@@ -20,35 +20,20 @@ priv fn credentials_path() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("PROVER_CREDENTIALS_PATH") ?? "${configuration()}/credentials"
 }
 
-priv fn llama_key(route: Route) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+priv fn llama_key(route: Route) -> str needs { Runtime } fails { Problem } {
     let data = config_object(credentials_path())?
     let credential = field(data, "llama.cpp")
     let scope = text(field(credential, "extras"), "endpoint")
-    let key = text(credential, "access_token")
     let endpoint = route.base.strip_suffix("/v1") ?? route.base.clone()
-    if !key.is_empty() && scope == endpoint { return key }
+    if scope == endpoint {
+        let key = stored_secret(credential, "access_token", route)?
+        if !key.is_empty() { return key }
+    }
     env("LLAMA_API_KEY")
 }
 
 priv fn local_use(model: str) needs { Runtime } fails { Problem } {
-    if model.is_empty() || model.contains("\n") || model.contains("\r") { fail problem("use requires --model ID") }
-    let path = "${configuration()}/models.json"
-    let store = config_object(path)?
-    let profiles: Vec<std.json.Value> = []
-    let selected = object([("name", string(model)), ("provider", string("llama.cpp"))])
-    if has_key(store, "profiles") {
-        for item in elements(field(store, "profiles"))? {
-            if text(item, "name").is_empty() { fail problem("invalid profile in $path") }
-            if text(item, "name") == model {
-                if text(item, "provider") != "llama.cpp" { fail problem("another provider already has a profile named $model") }
-                selected = item.clone()
-            } else { profiles.push(item.clone()) }
-        }
-    }
-    profiles.push(move selected)
-    let data = merged(store, object([("active", string(model)), ("profiles", array(move profiles))]))
-    prepare_outputs([], [path.clone()])?
-    write_mode(path, "${data.encode()}\n", 384)?
+    activate_provider("llama.cpp", model)?
     put_line("Selected llama.cpp model $model")?
 }
 
@@ -68,15 +53,8 @@ priv fn configure_local(cli: Cli) needs { Runtime } fails { Problem } {
     prepare_outputs([], [path.clone()])?
     if has(cli, "key") {
         let key = if opt(cli, "key") == "-" { stdin_text()?.trim_end() } else { opt(cli, "key") }
-        if key.is_empty() || key.contains("\r") || key.contains("\n") || key.contains("\x00") { fail problem("invalid key") }
-        let credentials = credentials_path()
-        let data = config_object(credentials)?
-        let entry = object([("provider", string("llama.cpp")), ("access_token", string(key)), ("issued_at", now),
-                            ("extras", object([("endpoint", string(endpoint))]))])
-        let updated = merged(data, object([("llama.cpp", entry)]))
-        may_write(credentials)?
-        mkdir(parent(credentials))?
-        write_mode(credentials, "${updated.encode()}\n", 384)?
+        let base = normalized_base(endpoint, "llama.cpp", true)?
+        store_key(Route { name: "llama.cpp", model: model.clone(), base, prefix: "LLAMA", local: true }, key)?
     }
     write_mode(path, "${snapshot.encode()}\n", 384)?
     put_line("Configured llama.cpp at $endpoint")?
@@ -89,6 +67,7 @@ priv fn reset_local() needs { Runtime } fails { Problem } {
     if exists(path) { may_write(path)? }
     if has_key(data, "llama.cpp") {
         may_write(credentials)?
+        remove_secret(field(data, "llama.cpp"))?
         let updated = merged(data, object([]), ["llama.cpp"])
         write_mode(credentials, "${updated.encode()}\n", 384)?
     }

@@ -1,0 +1,108 @@
+// Task rules are explicit choices from the user's configuration directory.
+// A changed endpoint requires review before it receives any new project text.
+namespace prover
+
+priv fn workload(command: str) -> str {
+    match command {
+        "prove" | "ask" | "tui" | "disprove" => "proof",
+        "chat" | "code" => "chat",
+        "bench" | "leaderboard" => "bench",
+        "fill" | "formalize" | "project" => command.clone(),
+        _ => "",
+    }
+}
+
+priv fn route_tasks() -> Vec<str> { ["proof", "chat", "fill", "formalize", "bench", "project"] }
+priv fn task_routes_path() -> str needs { std.sys.Env } { "${configuration()}/routes.json" }
+
+priv fn endpoint_scope(r: Route) -> str {
+    digest(std.json.encode<Vec<str>>([r.name.clone(), wire_name(r), r.base.clone()]))
+}
+
+priv fn task_route(cli: Cli, offline: bool) -> Option<Route> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let task = workload(cli.command)
+    if task.is_empty() || has(cli, "provider") || has(cli, "model") || has(cli, "models") ||
+       !env("PROVER_MODEL").is_empty() || !env("PROVER_PROVIDER").is_empty() ||
+       (task == "project" && !has(cli, "use-model")) { return .None }
+    let rules = config_object(task_routes_path())?
+    if !has_key(rules, task) { return .None }
+    let rule = field(rules, task)
+    let name = text(rule, "provider")
+    let model = text(rule, "model")
+    provider_identifier(name)?
+    provider_model(model)?
+    let r = provider_route(name, model, offline)?
+    if endpoint_scope(r) != text(rule, "scope") {
+        fail problem("the $task endpoint changed. Review providers routes and set the rule again")
+    }
+    .Some(move r)
+}
+
+priv fn saved_routes() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let rules = config_object(task_routes_path())?
+    let rows: Vec<std.json.Value> = []
+    for task in route_tasks() {
+        if !has_key(rules, task) { continue }
+        let rule = field(rules, task)
+        let name = text(rule, "provider")
+        let model = text(rule, "model")
+        provider_identifier(name)?
+        provider_model(model)?
+        let current = (try provider_route(name, model, false)) is .Ok(r) && endpoint_scope(r) == text(rule, "scope")
+        rows.push(object([("task", string(task)), ("provider", string(name)), ("model", string(model)), ("current", boolean(current))]))
+    }
+    rows
+}
+
+priv fn task_route_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let action = cli.args[0]
+    if action != "routes" {
+        let remove = action == "unroute"
+        let task = if remove { cli.args[1].clone() } else { opt(cli, "task") }
+        if !route_tasks().contains(task) { fail problem("choose --task proof, chat, fill, formalize, bench or project") }
+        let rule = std.json.Value.Null
+        if !remove {
+            if enabled("PROVER_NO_MODEL") { fail problem("model access is disabled") }
+            let name = cli.args[1]
+            let model = opt(cli, "model")
+            provider_identifier(name)?
+            provider_model(model)?
+            let r = provider_route(name, model, has(cli, "offline") || enabled("PROVER_OFFLINE"))?
+            require_endpoint(cli, r)?
+            if client_provider(wire_name(r)) { fail problem("task routes require an HTTP provider") }
+            rule = object([("provider", string(name)), ("model", string(model)), ("scope", string(endpoint_scope(r)))])
+        }
+        let path = task_routes_path()
+        mkdir(parent(path))?
+        may_write(path)?
+        try {
+            let fd = std.sys.Fs.open(parent(path), .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .Exclusive)?
+            let rules = config_object(path)?
+            if remove && has(cli, "expect-endpoint") {
+                let old = field(rules, task)
+                if text(old, "scope") != opt(cli, "expect-endpoint") { fail problem("task endpoint changed. Refresh the provider list") }
+                let r = provider_route(text(old, "provider"), "", has(cli, "offline") || enabled("PROVER_OFFLINE"))?
+                require_endpoint(cli, r)?
+            }
+            let after = if remove { merged(rules, object([]), [task.clone()]) }
+                        else { merged(rules, object([(task.clone(), rule)])) }
+            write_mode(path, "${after.encode()}\n", 384)?
+        } catch {
+            std.sys.IoError { .. } => fail problem("cannot lock the routing configuration"),
+            _ => ?
+        }
+        if !has(cli, "json") { put_line(if remove { "Cleared $task route." } else { "Saved $task route for future sessions." })? }
+    }
+    let rows = saved_routes()?
+    if has(cli, "json") { put_line(object([("routes", array(move rows))]).encode())? }
+    else {
+        if rows.is_empty() { put_line("No task routes. Using normal model selection.")? }
+        for row in rows {
+            let status = if flag(row, "current") { "" } else { "  review required" }
+            put_line("${text(row, "task")}  ${text(row, "provider")}  ${text(row, "model")}$status")?
+        }
+    }
+    0
+}

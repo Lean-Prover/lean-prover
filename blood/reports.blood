@@ -33,15 +33,24 @@ priv fn report_trace(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fail
     trace
 }
 
-priv fn report_row(path: str, id: str, trace: Vec<std.json.Value>) -> std.json.Value {
+priv fn report_row(path: str, id: str, statement: str, trace: Vec<std.json.Value>) -> std.json.Value {
     for event in trace {
         if text(event, "event") != "result" { continue }
-        return object([("id", string(id)), ("proved", boolean(flag(event, "proved"))),
+        // A historical flag is meaningful only for the legacy ID-only summary.
+        // For a reviewed statement, require matching native evidence even to recover a result.
+        let profile = text(field(field(event, "check"), "certificate"), "profile")
+        let solved = if statement.is_empty() { flag(event, "proved") }
+                     else { text(event, "statement") == statement && scorable(event, profile) }
+        let row = object([("id", string(id)), ("proved", boolean(solved)),
             ("steps", number(count(event, "steps"))), ("seconds", event.get("seconds") ?? number(0)),
             ("tokens", event.get("total_tokens") ?? (event.get("tokens") ?? number(0))),
             ("prompt_tokens", number(count(event, "prompt_tokens"))),
             ("completion_tokens", number(count(event, "completion_tokens"))),
             ("cost_usd", event.get("cost_usd") ?? number(0)), ("session", string(path)), ("trace", encode(trace))])
+        if statement.is_empty() { return row }
+        return merged(row, object([("statement", string(statement)), ("statement_sha256", string(digest(statement.trim()))),
+            ("verified", boolean(solved)), ("outcome", string(if solved { "verified" } else { "unresolved" })),
+            ("proof", if solved { field(event, "proof") } else { .Null }), ("check", field(event, "check"))]))
     }
     .Null
 }
@@ -49,10 +58,12 @@ priv fn report_row(path: str, id: str, trace: Vec<std.json.Value>) -> std.json.V
 priv fn report_sessions(problems: Vec<std.json.Value>) -> Map<str, std.json.Value> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
     let dir = sessions_dir()
     let by_suffix = Map.new<str, Vec<str>>()
+    let statements = Map.new<str, str>()
     let requested = Set.new<str>()
     for item in problems {
         let id = text(item, "id")
         if id.is_empty() || !requested.insert(id.clone()) { fail problem("missing or duplicate problem id") }
+        statements.insert(id.clone(), text(item, "statement"))
         let key = session_suffix(id)
         let ids = by_suffix.lookup(key) ?? []
         ids.push(id.clone())
@@ -85,7 +96,7 @@ priv fn report_sessions(problems: Vec<std.json.Value>) -> Map<str, std.json.Valu
         // Earlier Blood sessions all ended with "-proof". Match the start
         // event instead of attributing them to the first problem in the set.
         if (key != "proof" && session_suffix(id) != key) || !requested.contains(id) || found.contains(id) { continue }
-        found.insert(id.clone(), report_row(file.path, id, trace))
+        found.insert(id.clone(), report_row(file.path, id, statements.lookup(id) ?? "", trace))
         if found.len() == problems.len() { break }
     }
     found
@@ -129,8 +140,11 @@ priv fn recover_report(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
         "mixed: $names"
     }
     let report = merged(report_totals(rows, problems.len())?, object([("attempted", number(rows.len())), ("model", string(model))]))
+    if rows.any({ r => has_key(r, "statement") }) {
+        report = merged(report, object([("status", string("recorded_only")), ("complete", boolean(false))]))
+    }
     data_write(output, "${report.encode()}\n")?
-    put_line("score: ${count(report, "score")}/${problems.len()} (attempted ${rows.len()})")?
+    put_line("Recorded score: ${count(report, "score")}/${problems.len()} (attempted ${rows.len()})")?
     for tier in tiers {
         if totals.lookup(tier) is .Some(n) { put_line("  $tier: ${scores.lookup(tier) ?? 0}/$n")? }
     }
@@ -160,7 +174,14 @@ priv fn merge_reports(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
     distinct_paths(input, output)?
     let main_report = json_document(output)?
     let rows = report_results(main_report)?
-    let retry = report_results(json_document(input)?)?
+    let retry_report = json_document(input)?
+    let retry = report_results(retry_report)?
+    let profile = text(main_report, "verification_profile")
+    let native = !profile.is_empty()
+    if native && (text(field(main_report, "settings"), "profile") != profile || text(retry_report, "verification_profile") != profile ||
+       checkpoint_json(field(main_report, "settings")) != checkpoint_json(field(retry_report, "settings"))) {
+        fail problem("cannot merge runs with different checking or solver settings")
+    }
     let indices = Map.new<str, u64>()
     for i in 0..rows.len() { indices.insert(text(rows[i], "id"), i) }
     let flips: Vec<str> = []
@@ -170,6 +191,9 @@ priv fn merge_reports(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
         let .Some(i) = indices.lookup(id) else { continue }
         if flag(rows[i], "proved") { continue }
         if !flag(row, "proved") { failed += 1; continue }
+        if !text(rows[i], "statement").is_empty() && text(rows[i], "statement") != text(row, "statement") {
+            fail problem("missing or changed retry statement for $id")
+        }
         for key in ["statement", "statement_hash", "statement_revision"] {
             if has_key(row, key) && has_key(rows[i], key) && field(row, key) != field(rows[i], key) {
                 fail problem("retry belongs to a different statement for $id")
@@ -187,9 +211,27 @@ priv fn merge_reports(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
         report = merged(report, object([("model_calls", number(totals.calls)),
             ("pricing_status", string(totals.status)), ("total_cost_usd", aggregate_price(totals))]))
     }
+    if native {
+        // Recompute all counters for the retained attempts. No log text is executed.
+        let opts = Options { max_steps: count(main_report, "max_steps") }
+        let wall = (field(main_report, "wall_seconds").as_f64() ?? 0.0) + (field(retry_report, "wall_seconds").as_f64() ?? 0.0)
+        report = bench_summary(rows, opts, main_report, field(main_report, "settings"), wall)?
+    }
+    if !native && text(main_report, "status") == "recorded_only" {
+        for row in rows {
+            if !flag(row, "proved") { continue }
+            let recorded = text(field(field(row, "check"), "certificate"), "profile")
+            if !scorable(row, recorded) {
+                fail problem("a matching full proof report is required to merge ${text(row, "id")}")
+            }
+        }
+    }
+    if native || text(main_report, "status") == "recorded_only" {
+        report = merged(report, object([("status", string("recorded_only")), ("complete", boolean(false))]))
+    }
     data_write(output, "${report.encode()}\n")?
     put_line("merged ${retry.len()} retry results into $output")?
-    put_line("new score: ${count(report, "score")}/${rows.len()}")?
+    put_line("new recorded score: ${count(report, "score")}/${rows.len()}")?
     if !flips.is_empty() { put_line("flips (${flips.len()}): ${std.text.join(flips, ", ")}")? }
     else { put_line("no new flips in this retry")? }
     if failed > 0 { put_line("still failing: $failed")? }

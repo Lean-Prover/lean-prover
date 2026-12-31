@@ -1,0 +1,164 @@
+// Pin official release archives. Never take a download URL from a workspace.
+// https://github.com/leanprover/lean4/releases/expanded_assets/v4.33.0
+namespace prover
+
+priv fn lean_pin() -> str { "leanprover/lean4:v4.33.0" }
+priv struct LeanRelease {
+    folder: str = "", archive: str = "", sha256: str = "", zip: bool = false, max_bytes: u64 = 590000000,
+}
+
+priv fn lean_release(os: str, arch: str) -> LeanRelease {
+    // The macOS zip uses the system's bsdtar without requiring an external zstd.
+    if os == "Darwin" && arch == "arm64" {
+        return LeanRelease { folder:"lean-4.33.0-darwin_aarch64",archive:"lean-4.33.0-darwin_aarch64.zip",
+            sha256:"127a31b34c29bb9891ff93ffa22589f40e1732518ee5dbd2b2b6c1d62ad4f920",zip:true,max_bytes:850000000 }
+    }
+    if os == "Linux" && arch == "aarch64" {
+        return LeanRelease { folder:"lean-4.33.0-linux_aarch64",archive:"lean-4.33.0-linux_aarch64.tar.zst",
+            sha256:"f961a417cba10b6ea0a9d136712d5952813817ffd6680041f09a233526f803a9" }
+    }
+    if os == "Linux" && arch == "x86_64" {
+        return LeanRelease { folder:"lean-4.33.0-linux",archive:"lean-4.33.0-linux.tar.zst",
+            sha256:"4b3fb03c29a1e0a253fb1d11f9bae3725f19a0dc6fc09b3ea16d2c9df3349e2c" }
+    }
+    LeanRelease {}
+}
+
+priv fn host_release() -> LeanRelease needs { std.sys.Env } {
+    let os = match std.os.target() { .Linux => "Linux", .MacOs => "Darwin", _ => "" }
+    let arch = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64", .Some(.Aarch64) => if os == "Darwin" { "arm64" } else { "aarch64" }, .None => "",
+    }
+    lean_release(os,arch)
+}
+
+priv fn managed_home() -> str needs { std.sys.Env } {
+    let base = configuration()
+    if env("HOME").is_empty() && env("PROVER_CONFIG_DIR").is_empty() { return "" }
+    if !std.path.is_abs(base) || base.contains(":") || base.contains("\n") || base.contains("\r") { return "" }
+    std.path.normalize(base)
+}
+
+priv fn managed_files() -> Vec<str> {
+    ["bin/lean","bin/lake","bin/leanchecker","lib/lean/Init.olean","lib/lean/Std.olean"]
+}
+
+// Match proofkit's private layout check before picking a toolchain or
+// publishing an extracted stage. Availability is distinct from a replay.
+priv fn managed_layout(dir: str) -> bool needs { std.sys.Fs } {
+    let seen: Vec<str> = []
+    for name in managed_files() {
+        let path = "$dir/$name"
+        let .Ok(meta) = (try std.sys.Fs.lstat(path)) else { return false }
+        if !(meta.kind is .File) || meta.len == 0 || (absolute(path) ?? "") != path { return false }
+        if name.starts_with("bin/") && meta.mode.to_u32() & 73 == 0 { return false }
+        let id = "${meta.dev} ${meta.inode}"
+        if seen.contains(id) { return false }
+        seen.push(id)
+    }
+    true
+}
+
+// Only the matching pinned projects may use our private toolchain. Do not
+// replace a system command, change the shell PATH or set an Elan default.
+priv fn managed_bin(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = managed_home()
+    if home.is_empty() { return "" }
+    let release = host_release()
+    if release.folder.is_empty() { return "" }
+    let dir = "$home/toolchains/${release.folder}"
+    if !exists("$dir/PROVER-ARCHIVE") || (absolute(dir) ?? "") != dir { return "" }
+    let pin = (bounded_read("$root/lean-toolchain",512) ?? "").trim()
+    if pin != lean_pin() || (bounded_read("$dir/PROVER-ARCHIVE",128) ?? "").trim() != release.sha256 { return "" }
+    if managed_layout(dir) { "$dir/bin" } else { "" }
+}
+
+// Local change detection only. The release marker cannot authenticate later changes.
+priv fn managed_revision(bin: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if bin.is_empty() { return "" }
+    let dir = parent(bin)
+    let state = stamp("$dir/PROVER-ARCHIVE")?
+    for name in managed_files() { state.push(stamp("$dir/$name")?) }
+    digest(state)
+}
+
+priv fn lean_tools(root: str) -> (str,str) needs { std.sys.Fs, std.sys.Env } {
+    let bin = managed_bin(root)
+    if !bin.is_empty() { return ("$bin/lean","$bin/lake") }
+    (std.sys.which("lean",.AllowScripts) ?? "", std.sys.which("lake",.AllowScripts) ?? "")
+}
+
+priv fn unpack_command(dir: str, name: str, args: Vec<str>, seconds: u64, hint: str) -> str
+    needs { Runtime } fails { Problem } {
+    let program = if name == "cp" && std.os.target() is .MacOs { "/bin/cp" } else { "/usr/bin/$name" }
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = dir.clone()
+    command.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C"])
+    command.timeout_ns = seconds*1000000000
+    let .Ok(result) = (try std.sys.Process.run_status(command)) else { fail problem("Cannot run $name. $hint") }
+    if !succeeded(result) { fail problem("$hint ${screen_text(excerpt(detail(result),400))}") }
+    result.stdout.trim()
+}
+
+priv fn check_archive(dir: str, release: LeanRelease) needs { Runtime } fails { Problem } {
+    let executable = if release.zip { "shasum" } else { "sha256sum" }
+    let args: Vec<str> = if release.zip { ["-a","256","archive"] } else { ["archive"] }
+    let output = unpack_command(dir,executable,args,120,"Cannot checksum the Lean archive.")?
+    if (output.split_whitespace().get(0) ?? "") != release.sha256 {
+        fail problem("Lean archive SHA-256 mismatch. Use the official ${release.archive}. Nothing was extracted.")
+    }
+}
+
+priv fn install_toolchain(archive: str, offline: bool) -> str needs { Runtime } fails { Problem } {
+    let base = bundled()?
+    let pin = (bounded_read("$base/lean-toolchain",512) ?? "").trim()
+    if pin != lean_pin() { fail problem("The managed installer supports only ${lean_pin()}. Found $pin.") }
+    let home = managed_home()
+    if home.is_empty() { fail problem("Set HOME or an absolute PROVER_CONFIG_DIR to install Lean.") }
+    if !managed_bin(base).is_empty() { return "already installed" }
+    let release = host_release()
+    if release.folder.is_empty() { fail problem("Install ${lean_pin()} on PATH. Managed setup supports Linux x86-64, Linux ARM64 and Apple silicon macOS.") }
+    if offline && archive.is_empty() { fail problem("Offline setup needs --archive ${release.archive}.") }
+    if !release.zip && !exists("/usr/bin/zstd") { fail problem("Install zstd for tar to extract the Lean toolchain.") }
+    mkdir(home)?
+    if absolute(home)? != home { fail problem("The toolchain installation directory must not be a symlink.") }
+    let store = install_dir(home,"toolchains")?
+    let dest = "$store/${release.folder}"
+    let work = scratch(store)?
+    defer discard_dir(work)
+    try {
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$store/install.lock"),.ReadWriteCreateNoFollow,384)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+        if !managed_bin(base).is_empty() { return "already installed" }
+        if exists(dest) || (try std.sys.Fs.lstat(dest)).is_ok() { fail problem("Refusing to replace $dest.") }
+        if archive.is_empty() {
+            let url = "https://github.com/leanprover/lean4/releases/download/v4.33.0/${release.archive}"
+            let _ = unpack_command(work,"curl",["--disable","--fail","--silent","--show-error","--location",
+                "--proto","=https","--proto-redir","=https","--connect-timeout","15","--max-time","1200",
+                "--max-filesize","${release.max_bytes}","--output","archive",url],1210,
+                "Lean download failed. Retry or provide the official release with --archive.")?
+        } else {
+            let path = absolute(archive)?
+            let info = std.sys.Fs.stat(path)?
+            if !(info.kind is .File) || info.len > release.max_bytes { fail problem("Expected a Lean release archive file.") }
+            // Check and extract exactly the same bytes in our private staging directory.
+            let _ = unpack_command(work,"cp",[path,"archive"],180,"Cannot copy the Lean archive.")?
+        }
+        check_archive(work,release)?
+        let stage = "$work/lean"
+        std.sys.Fs.create_dir_mode(stage,448)?
+        let args: Vec<str> = if release.zip { ["-xf","archive","-C",stage.clone(),"--strip-components","1"] }
+                   else { ["--zstd","--no-same-owner","--no-same-permissions","--strip-components=1",
+                           "--extract","--file","archive","--directory",stage.clone()] }
+        let _ = unpack_command(work,"tar",args,900,"Unable to unpack Lean. Check disk space and tar.")?
+        if !managed_layout(stage) { fail problem("The archive must provide lean, lake, leanchecker, Init.olean and Std.olean.") }
+        create_private("$stage/PROVER-ARCHIVE","${release.sha256}\n")?
+        std.sys.Fs.rename(stage,dest)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("Cannot install Lean under $store ($kind)."),
+        _ => ?
+    }
+    "installed"
+}

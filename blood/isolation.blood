@@ -1,0 +1,105 @@
+// Each process gets its own private /tmp and PID and network namespaces.
+// The only writable host mounts are an empty staging directory for one compilation
+// or a freshly created JSON output for one inspection. Replay and comparison see
+// read-only inputs. The Lake project, imports and toolchain must still be trusted.
+namespace prover
+
+priv fn isolated_env() -> std.sys.EnvMap needs { std.sys.Env } fails { Problem } {
+    let independent = verification_profile()? == "lean4lean"
+    try {
+        let vars = std.sys.Env.snapshot()
+        vars = vars.set("PROVER_SANDBOX", "isolated")?
+        vars = vars.set("PROVER_COMPARATOR", if independent { "lean4lean" } else { "required" })?
+        vars = vars.set("PROVER_LEAN_CACHE", "0")?
+        vars.set("PROVER_LEAN_SERVER", "0")?
+    } catch { std.Malformed { .. } => fail problem("cannot set up isolated verification") }
+}
+
+priv fn isolation_enabled() -> bool needs { std.sys.Env } { env("PROVER_SANDBOX").trim().lower() == "isolated" }
+
+priv fn isolation_fingerprint() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let .Some(bin) = std.sys.which("bwrap", .BinaryOnly) else { fail problem("isolation unavailable. Install Bubblewrap") }
+    let hash = artifact_hash(bin)
+    if hash.is_empty() { fail problem("isolation unavailable. Cannot identify Bubblewrap") }
+    hash
+}
+
+priv fn isolated_check(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if !has(cli, "against") || has(cli, "no-replay") || has(cli, "signature-only") || cli.args.len() != 1 {
+        fail problem("use check FILE --against REFERENCE --isolated with replay enabled")
+    }
+    let vars = isolated_env()?
+    provide { std.sys.Env.Fixed(move vars) } { check_command(cli)? }
+}
+
+priv fn isolated_flags(root: str, program: str, args: Vec<str>, entries: Vec<str>, writable: str, managed: str = "")
+    -> Vec<str> needs { Runtime } fails { Problem } {
+    if root == "/" || root == "/tmp" || root == env("HOME") || absolute(root)? != root {
+        fail problem("isolation needs a dedicated prebuilt Lake project")
+    }
+    let flags: Vec<str> = ["--unshare-user", "--unshare-all", "--disable-userns", "--new-session",
+        "--die-with-parent", "--cap-drop", "ALL", "--clearenv", "--dev", "/dev", "--proc", "/proc",
+        "--tmpfs", "/tmp", "--dir", "/tmp/home"]
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache"] {
+        if exists(path) { flags.append_move(["--ro-bind", path.clone(), path.clone()]) }
+    }
+    let elan = std.sys.Env.var_non_empty("ELAN_HOME") ?? "${env("HOME")}/.elan"
+    if !std.path.is_abs(elan) || elan == "/" { fail problem("isolation requires an absolute ELAN_HOME") }
+    for path in ["$elan/bin", "$elan/toolchains", "$elan/settings.toml", "${resources()?}/agent/leantools"] {
+        if exists(path) { flags.append_move(["--ro-bind", path.clone(), path.clone()]) }
+    }
+    if !managed.is_empty() { flags.append_move(["--ro-bind",parent(managed),parent(managed)]) }
+    // Project source is only visible to trusted Lake setup. The proof processes
+    // receive the prebuilt dependencies and configuration, never the home directory.
+    let stage = args.get(0) ?? ""
+    if program == "lake" && (stage == "env" || stage == "setup-file") {
+        flags.append_move(["--ro-bind", root.clone(), root.clone()])
+    } else {
+        flags.append_move(["--dir", root.clone()])
+        for path in config_files(root) {
+            flags.append_move(["--ro-bind", path.clone(), path.clone()])
+        }
+        let build = "$root/.lake"
+        if exists(build) {
+            if absolute(build)? != build { fail problem("isolation refuses a symlinked build directory") }
+            flags.append_move(["--ro-bind", build.clone(), build.clone()])
+        }
+    }
+    if !writable.is_empty() {
+        if !writable.starts_with("$root/.lake/prover/run-") || absolute(writable)? != writable {
+            fail problem("isolation requires a private output location")
+        }
+        let compile = stage == "--json" && args.len() == 6 && args[3] == "-o" && args[4] == "$writable/ProverTarget.olean"
+        let inspect = stage == "--run" && args.len() == 4 && args[3] == writable && writable.ends_with("/response.json")
+        if !compile && !inspect { fail problem("isolation refuses this writable output") }
+        flags.append_move(["--bind", writable.clone(), writable.clone()])
+    }
+    let allowed = child_keys()
+    for entry in entries {
+        let .Ok(pair) = (try entry.split_once("=")) else { continue }
+        let key = pair.before
+        if !allowed.contains(key) || key == "HOME" || key == "TMPDIR" || key == "TEMP" || key == "TMP" ||
+           key == "ELAN_HOME" || key == "USER" || key == "LOGNAME" { continue }
+        flags.append_move(["--setenv", key.clone(), pair.after.clone()])
+    }
+    let executable = if program == "lake" && !managed.is_empty() { "$managed/lake" } else { program.clone() }
+    flags.append_move(["--setenv", "HOME", "/tmp/home", "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "ELAN_HOME", elan, "--chdir", root.clone(), "--", executable])
+    flags.append_cloned(args)
+    flags
+}
+
+// Only these fixed regular files can leave the compiler's output directory.
+// In particular, never follow a symlink created during elaboration.
+priv fn collect_isolated_build(stage: str, dir: str) needs { std.sys.Fs } fails { Problem } {
+    for name in ["ProverTarget.olean", "ProverTarget.olean.private", "ProverTarget.olean.server", "ProverTarget.ir"] {
+        let path = "$stage/$name"
+        if !exists(path) && name != "ProverTarget.olean" { continue }
+        try {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 134217728)?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$name"), .CreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+        } catch { std.sys.IoError { .. } => fail problem("isolated compiler did not produce a regular $name") }
+    }
+}

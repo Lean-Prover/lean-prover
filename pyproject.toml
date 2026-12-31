@@ -22,7 +22,7 @@ prover = "agent.main:cli"
 include = ["agent*"]
 
 [tool.setuptools.package-data]
-agent = ["py.typed", "*.html", "tui/*.tcss", "leantools/*.lean"]
+agent = ["py.typed", "*.html", "tui/*.tcss", "leantools/*.lean", "proofkit/*.schema.json"]
 
 [tool.ruff]
 target-version = "py311"

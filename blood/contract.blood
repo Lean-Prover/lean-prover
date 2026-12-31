@@ -221,14 +221,18 @@ priv fn contract_draft(source: str, expected: str) -> std.json.Value fails { Pro
         let inputs = std.json.object()
         for i in 0..xs.len() { inputs.push(c.names[i], std.json.Value.from_i64(xs[i])) }
         let concrete = std.text.join(["($x : Int)" for x in xs], " ")
-        code.push("theorem pilotCounterexample : pilotImplementation $concrete ≠ pilotSpecification $concrete := by decide\n")
+        code.push("theorem pilotCounterexample : pilotImplementation $concrete ≠ pilotSpecification $concrete := by")
+        result.push("reference", string("$code sorry\n"))
+        code.push(" decide\n")
         result.push("inputs", inputs.finish())
         result.push("actual", parse(a)?)
         result.push("expected", parse(b)?)
         result.push("lean", string(code))
         return result.finish()
     }
-    code.push("theorem pilotContract $binder : pilotImplementation $args = pilotSpecification $args := by\n  unfold pilotImplementation pilotSpecification\n  ring\n")
+    code.push("theorem pilotContract $binder : pilotImplementation $args = pilotSpecification $args := by")
+    result.push("reference", string("$code sorry\n"))
+    code.push("\n  unfold pilotImplementation pilotSpecification\n  ring\n")
     result.push("lean", string(code))
     result.finish()
 }

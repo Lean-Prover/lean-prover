@@ -8,30 +8,30 @@ priv struct Tool {
 
 priv fn catalog() -> Vec<Tool> {
     [
-        Tool { name: "prove_theorem", description: "Write and verify a Lean 4 proof for a theorem statement about Mathlib. Lean's kernel checks the result — returns verified proof text. A false statement is answered with a counterexample, a failed run with the best attempt and its open goals. Statement may be given with or without `:= by` / trailing sorry.",
-               required: ["statement"], optional: ["statement_sha256", "use_model", "max_steps", "goal_feedback", "hint",
-               "max_model_calls", "cost_budget_usd", "token_budget", "reserve_input", "seconds"] },
-        Tool { name: "benchmark_score", description: "Run some problems of a benchmark, five unless told otherwise, and report the score. Takes minutes, and calls the model where automation is not enough.",
-               optional: ["limit", "problems", "max_steps"] },
+        Tool { name: "prove_theorem", description: "Try local automation for a reviewed Lean theorem. A verified result requires statement agreement, an axiom audit and kernel replay. Model use requires explicit permission.",
+               required: ["statement"], optional: ["max_steps", "goal_feedback", "use_model", "hint", "statement_sha256",
+               "seconds", "max_model_calls", "token_budget", "cost_budget_usd", "reserve_input"] },
+        Tool { name: "benchmark_score", description: "Run up to five benchmark problems by default. Model use requires explicit permission. Unjudged tasks and refutations do not increase the score.",
+               optional: ["problems", "max_steps", "limit", "use_model"] },
         Tool { name: "problems", description: "List benchmark problems, optionally filtered by difficulty tier.", optional: ["difficulty"], effects: [] },
-        Tool { name: "validate_proof", description: "Check a proof that is not in a project: no `sorry`, no new axioms, the expected statement if one is given, and accepted by Lean's kernel.",
+        Tool { name: "validate_proof", description: "Check proof text against a separately reviewed statement. Verification requires the original target, an axiom audit and kernel replay.",
                required: ["lean_code"], optional: ["statement"] },
         Tool { name: "loogle_search", description: "Search Mathlib by name or type on loogle.lean-lang.org. `find_lemmas` works offline.",
                required: ["query"], optional: ["limit"], effects: ["network"] },
         Tool { name: "project_status", description: "What a Lean project still has to prove: how many theorems are finished all the way down, every `sorry` with the theorems that wait for it (the most needed first), axioms of the project, and files edited since the last `lake build`. Reads compiled files, so it takes seconds even with Mathlib. Good for deciding what to do next.",
                required: ["path"] },
         Tool { name: "fill_gaps", description: "List every `sorry` in a Lean file with its goal, and close those that Lean's automation can (simp, omega, grind, nlinarith, exact?, induction and more). Goals that are false are reported with a counterexample. Open goals come with lemmas that may help. Nothing is written unless `write` is true, and then only after Lean has checked that the statements are unchanged.",
-               required: ["path"], optional: ["line", "declaration", "base_sha256", "write", "use_model",
-               "max_steps", "hint", "max_model_calls", "cost_budget_usd", "token_budget", "reserve_input", "seconds"] },
+               required: ["path"], optional: ["line", "declaration", "hint", "use_model", "max_steps", "base_sha256",
+               "write", "seconds", "max_model_calls", "token_budget", "cost_budget_usd", "reserve_input"] },
         Tool { name: "try_proofs", description: "Test each proposed proof at a gap and return errors and goals. With search enabled, start from supplied or automatic tactics and stop on success. Review returned source separately. Never writes.",
-               required: ["path", "line"], optional: ["base_sha256", "proofs", "search", "beam_width", "attempts", "seconds"] },
+               required: ["path", "line"], optional: ["search", "attempts", "beam_width", "seconds", "base_sha256", "proofs"] },
         Tool { name: "check_file", description: "Verify a finished Lean file: it compiles, has no `sorry`, audits axiom use and requests kernel replay. Use trusted projects, as Lean can execute code. With `against`, every theorem must mean exactly what it means in that file.",
                required: ["path"], optional: ["against"] },
         Tool { name: "disprove", description: "Look for a counterexample to a Lean statement before spending time on a proof. A counterexample is checked by Lean's kernel. Finding none proves nothing.", required: ["statement"] },
         Tool { name: "find_lemmas", description: "Search the lemmas that a Lean file can use, offline and in the project's own version. The query is a name that may be wrong (Nat.succ_le_of_lt_succ), a goal as Lean prints it (a b : ℤ ⊢ |a + b| ≤ |a| + |b|, one hypothesis per line), or a statement with its variables ((a b : ℤ) : |a + b| ≤ |a| + |b|). For goals and statements, lemmas built from the same constants come first. Returns full signatures.",
                required: ["query"], optional: ["path", "limit"] },
         Tool { name: "refactor", description: "Preview a checked change to simple top-level Lean declarations. Use rename_project with a fully qualified theorem and new_name to check built importers. Never writes. An exercise deliberately fails proof verification.", required: ["path", "action"],
-               optional: ["base_sha256", "width", "declaration", "new_name", "source", "proof", "kind"] },
+               optional: ["declaration", "new_name", "width", "kind", "source", "proof", "base_sha256"] },
         Tool { name: "proof_steps", description: "Show source, goals, errors and proof-term premises for each tactic row.",
                required: ["path"], optional: ["line", "declaration"] },
         Tool { name: "shorten_proofs", description: "Preview shorter Lean-checked proofs without editing the file.",
@@ -39,7 +39,7 @@ priv fn catalog() -> Vec<Tool> {
         Tool { name: "formalize", description: "Draft a Lean statement for human review. This does not prove it.",
                required: ["text"], optional: ["max_attempts"], effects: ["model", "lean"] },
         Tool { name: "inspect_position", description: "Query Lean LSP. Line and column start at 1. Positions in the result use LSP units.",
-               required: ["path", "action"], optional: ["line", "column", "end_line", "end_column", "encoding", "source", "new_name", "base_sha256"] },
+               required: ["path", "action"], optional: ["line", "column", "source", "new_name", "base_sha256", "end_line", "end_column", "encoding"] },
         Tool { name: "diagnostics", description: "Compile the file or an in-memory revision in project context. Returns messages, not a proof audit.",
                required: ["path"], optional: ["source", "base_sha256", "seconds"] },
         Tool { name: "review_patch", description: "Check proposed file text against the saved specification. Returns a diff and receipt, never writes.",
@@ -82,8 +82,6 @@ priv fn property(tool: str, key: str, models: bool = false, writes: bool = false
         _ => "string",
     }
     schema.push("type", string(kind))
-    let note = parameter_text(tool, key)
-    if !note.is_empty() { schema.push("description", string(note)) }
     match key {
         "hint" => { schema.push("maxLength", number(20000)) },
         "max_steps" => { schema.push("default", number(if tool == "fill_gaps" { 8 } else { 20 })) },
@@ -108,10 +106,10 @@ priv fn property(tool: str, key: str, models: bool = false, writes: bool = false
     }
     if kind == "number" { schema.push("minimum", number(0)) }
     if kind == "array" {
+        if key == "proofs" { schema.push("items", object([("type", string("string"))])) }
         schema.push("minItems", number(1))
         schema.push("maxItems", number(if key == "proofs" { 24 } else { 16 }))
-        if key == "proofs" { schema.push("items", object([("type", string("string"))])) }
-        else {
+        if key != "proofs" {
             let props = object([("name", object([("type", string("string"))])),
                                 ("arguments", object([("type", string("object"))]))])
             schema.push("items", object([("type", string("object")), ("properties", props),
@@ -125,23 +123,39 @@ priv fn property(tool: str, key: str, models: bool = false, writes: bool = false
     if key == "action" && tool == "inspect_position" {
         schema.push("enum", encode<Vec<str>>(["goals", "term", "hover", "definition", "references", "symbols", "completion", "actions", "rename"]))
     } else if key == "action" { schema.push("enum", encode<Vec<str>>(["extract", "factor", "rename", "normalize", "format", "merge", "exercise", "repair", "rename_project"])) }
+    let note = parameter_text(tool, key)
+    if !note.is_empty() { schema.push("description", string(note)) }
     if (key == "write" && !writes) || (key == "use_model" && !models) { schema.push("enum", array([boolean(false)])) }
     schema.finish()
 }
 
 priv fn schema(t: Tool, models: bool = false, writes: bool = false, default_model: bool = false) -> std.json.Value {
+    // The website compares the serialized registry byte for byte. Preserve
+    // its field order while deriving the properties from the same tool spec.
+    let order = t.required.clone()
+    order.append_cloned(t.optional)
+    if t.name == "inspect_position" {
+        let position: Vec<str> = ["path", "line", "column"]
+        let rest = [k.clone() for k in order if !position.contains(k)]
+        order = [k.clone() for k in position if order.contains(k)]
+        order.append_move(move rest)
+    }
     let props = std.json.object()
-    for key in t.required { props.push(key, property(t.name, key, models, writes, default_model)) }
-    for key in t.optional { props.push(key, property(t.name, key, models, writes, default_model)) }
-    let result = object([("type", string("object")), ("properties", props.finish()), ("additionalProperties", boolean(false))])
-    if t.required.is_empty() { return result }
-    merged(result, object([("required", encode(t.required))]))
+    for key in order { props.push(key, property(t.name, key, models, writes, default_model)) }
+    let result = std.json.object()
+    result.push("type", string("object"))
+    if t.name == "refactor" { result.push("required", encode(t.required)) }
+    result.push("properties", props.finish())
+    if !t.required.is_empty() && t.name != "refactor" { result.push("required", encode(t.required)) }
+    result.push("additionalProperties", boolean(false))
+    result.finish()
 }
 
 priv fn output_schema(name: str) -> std.json.Value {
     let fields = match name {
-        "prove_theorem" => "proved:boolean outcome:string proof:string steps:integer budget:object termination:string",
-        "benchmark_score" => "score:integer total:integer results:array",
+        "prove_theorem" => "proved:boolean verified:boolean outcome:string proof:string steps:integer budget:object termination:string",
+        "benchmark_score" => "score:integer total:integer results:array unjudged:integer complete:boolean refuted:integer model_calls:integer",
+        "validate_proof" => "ok:boolean verified:boolean",
         "problems" => "problems:array", "loogle_search" => "hits:array", "project_status" => "gaps:array",
         "fill_gaps" => "gaps:array written:boolean budget:object termination:string",
         "try_proofs" => "results:array base_sha256:string source:string termination:string attempts_used:integer",

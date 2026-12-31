@@ -1,5 +1,7 @@
 # Human review of a proof project
 
+For a proof-only change with two local Git commit IDs, see [self-hosted CI](SELF-HOSTED-CI.md). This workflow keeps the original checkout intact and requires separate approval for execution.
+
 ## Try the complete workflow
 
 Install the CLI, its TUI extra and the matching Lean toolchain. The demo uses Lean's standard library. It creates a new folder without contacting a model. Lake may install the pinned Lean version if elan cannot find it locally.
@@ -16,7 +18,7 @@ prover project Demo --fill --workers 2 --offline --no-model \
 
 The initial build warns about two missing proofs. The project runner writes a private checkpoint called `prover-project.json`. A folder scan infers dependencies from ordinary unambiguous local imports and ignores hidden folders. The example's second file imports the first. Independent files can run in parallel. Use an explicit [manifest](AGENT-INTEGRATION.md#project-checkpoints) for custom source layouts or logical dependencies that differ from Lean imports.
 
-Open `prover tui` in a second terminal at the project root. Enter `/project` or `/project path/to/checkpoint.json`. The queue refreshes automatically and prioritizes unfinished work with dependents. Enter opens a saved task, including goals, a candidate diff, evidence and the previous attempt when available. Treat saved records as unverified until rechecked. Press **r** to rebuild the selected batch or **d** to include its built dependents. The status line shows the current module. Close the verified diff and confirm or decline the proposed changes. Only confirmation writes the files.
+Open `prover` in a second terminal at the project root. Enter `/project` or `/project path/to/checkpoint.json`. The queue refreshes automatically and prioritizes unfinished work with dependents. Enter opens a saved task, including goals, a candidate diff, evidence and the previous attempt when available. Treat saved records as unverified until rechecked. Press **r** to rebuild the selected batch or **d** to include its built dependents. The status line shows the current module. Close the verified diff and confirm or decline the proposed changes. Only confirmation writes the files.
 
 For a shell-based review, run the following preview.
 
@@ -33,7 +35,7 @@ prover connect mcp --check-file Demo/First.lean --against Spec/First.lean --offl
 prover connect mcp --check-file Demo/Second.lean --against Spec/Second.lean --offline
 ```
 
-For each file, require `verified` and `check.replayed` for a replayed result. Command exit codes for `connect --check-file` are 0 for a passed check, 1 for a completed negative check and 2 for a client or tool error. Use the generated agent instructions in `AGENTS.md` to repeat the workflow from a coding client. Installing or enabling the server in each client remains under your control.
+For each named proof above, require `scope=against`, `verified`, `check.replayed` and the expected `check.theorem_targets`. A successful project task or an MCP snapshot alone covers only its selected file. In a dependent review, an import-only module can replay successfully with `check.scope=declarations` and `check.verified=false`. Count it as a checked module and leave it out of theorem totals. Command exit codes for `connect --check-file` are 0 for a passed check, 1 for a completed negative check and 2 for a client or tool error. Use the generated agent instructions in `AGENTS.md` to repeat the workflow from a coding client. Installing or enabling the server in each client remains under your control.
 
 ## Review boundaries
 
@@ -57,6 +59,12 @@ prover review repair.json --dependents --json
 ```
 
 The reviewer recomputes a temporary specification from the saved theorem, replacing its broken proof body in scratch space. The candidate must preserve the theorem statement, pass the proof audit and compile with the affected importers. After inspecting the report, explicitly run `prover review repair.json --dependents --apply` to repeat verification and write. Rebuild with Lake before the next project review.
+
+### What survives a resume
+
+Retain the full private checkpoint and the original trusted inputs. The saved verdict has no authority. Each cached success needs a new check of the exact candidate against the current reference. Python keeps the checked evidence alongside the resumed proof. A tool response containing only `ok=true` leaves the task unresolved unless fresh search succeeds. A changed parent or dependency invalidates the downstream revision. A combined proof must pass as a whole, even when every component succeeded.
+
+For a multi-file review, compare every base digest again before applying. A single-file atomic replacement cannot guarantee an all-files transaction after a crash. If a write is interrupted, preserve the working tree, compare the saved bases and current files, resolve each difference, rebuild the affected modules and run the checks again. Never restore a green status from the prior checkpoint alone.
 
 ## Pause, cancel and resume
 

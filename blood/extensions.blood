@@ -26,7 +26,8 @@ priv fn terminal_builtin(name: str) -> bool {
      "tool", "permissions", "update", "login", "version", "providers", "settings", "doctor", "bench",
      "leaderboard", "hotkeys", "review", "local", "skills", "prompts", "contexts", "stats", "name", "tree", "fork",
      "branch", "stop", "thinking", "new", "theme", "compact", "logout", "system", "q", "board", "cost", "think",
-     "fresh", "perm", "prefs", "llama"]
+     "fresh", "perm", "prefs", "llama", "trace", "evidence", "verify", "certificate",
+     "fork-chat", "undo", "redo", "parent", "child", "transcript", "open"]
     builtin.contains(name)
 }
 

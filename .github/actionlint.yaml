@@ -1,0 +1,15 @@
+# Self-hosted runner labels used by rehearse.yml / deploy.yml.
+# actionlint validates hosted-runner labels only; these are intentional.
+self-hosted-runner:
+  labels:
+    - self-hosted
+    - Linux
+    - X64
+    - ARM64
+    - macOS
+    - Windows
+    - nuc
+    - data2
+    - repo-lean-prover-lean-prover-web
+    - lean-desktop-release
+    - lean-cloud-review

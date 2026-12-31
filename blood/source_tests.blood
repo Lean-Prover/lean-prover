@@ -7,7 +7,15 @@ test "locate the last theorem and preserve binders and comments inside the signa
     assert signature("example : True -- := by")? == "theorem prover_example : True := by"
     assert signature("(a : Nat) : a = a", true)? == "theorem prover_example (a : Nat) : a = a := by"
     assert signature("1 = 2", true)? == "theorem prover_example : 1 = 2 := by"
+    for goal in ["∀ n : Nat, n + 0 = n", "∃ x : Nat, x = 0", "let a : Nat := 1; a = 1"] {
+        assert signature(goal,true)? == "theorem prover_example : $goal := by"
+    }
+    assert signature("{α : Type} [Inhabited α] : Nonempty α", true)? ==
+        "theorem prover_example {α : Type} [Inhabited α] : Nonempty α := by"
     assert (try signature("True")).is_err()
+    let local = "theorem t : letI : Fact True := by constructor; trivial\n  let n := 1; n = 1"
+    assert signature("$local := by rfl")? == "$local := by"
+    assert signature("$local := rfl")? == "$local := by"
 }
 
 test "executable tactics are filtered even in quoted identifiers" {

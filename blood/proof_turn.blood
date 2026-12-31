@@ -10,8 +10,9 @@ priv struct ProofMemory {
 
 priv fn proof_memory(opts: Options, full_file: bool) -> ProofMemory needs { std.sys.Env, std.sys.Fs } fails { Problem } {
     let file_prompt = "Complete the Lean 4 file below. Return only the complete Lean file in a lean code block. Keep all original declarations unchanged. You may add imports and helper theorems. Do not use sorry, admit, native_decide, axioms or executable commands."
-    let sketches = !full_file && env("PROVER_AUTOMATION") != "0"
-    let system = if full_file { file_prompt } else if sketches { sketch_instructions() } else { proof_instructions() }
+    let sketches = !opts.setup_probe && !full_file && env("PROVER_AUTOMATION") != "0"
+    let system = if opts.setup_probe { "Repair this Lean 4 exercise. Return only one of rfl, decide, simp or omega. No explanation." }
+                 else if full_file { file_prompt } else if sketches { sketch_instructions() } else { proof_instructions() }
     let window = model_window(opts.route)?
     let tried = Set.new<str>()
     let _ = tried.insert("sorry")
@@ -77,11 +78,13 @@ priv fn proof_turn(mut m: ProofMemory, p: Project, r: Route, opts: Options, prom
     if !(allowed.stop is .None) { budget.stop = allowed.stop; return .None }
     let before = budget
     let step = before.calls+1
+    signals.phase.store(4,.Release)
     report_progress(opts, signals, writer, "requesting model step $step")
     events.push(object([("event", string("llm_request")), ("step", number(step)), ("pass", number(pass))]))
-    publish_events(mut events, opts)
+    publish_events(mut events, opts, signals)
     let raw = try {
-        complete_at(p.dir, p.timeout, r, question, mut budget, m.system, allowed.ceiling, m.turns, retryable_completion(opts), signals)?
+        let cap: Option<u64> = if opts.setup_probe { .Some(512) } else { allowed.ceiling }
+        complete_at(p.dir, p.timeout, r, question, mut budget, m.system, cap, m.turns, retryable_completion(opts), signals)?
     } catch {
         Problem { message } => {
             count_progress(signals, usage_since(before, budget))
@@ -94,13 +97,16 @@ priv fn proof_turn(mut m: ProofMemory, p: Project, r: Route, opts: Options, prom
         },
     }
     count_progress(signals, usage_since(before, budget))
+    signals.phase.store(5,.Release)
     let response = if m.full_file { try file_reply(raw) } else { try extract_tactics(raw, m.sketches) }
     let body = ""
     m.note = ""
     let duplicate = false
     match response {
         .Ok(code) => {
-            if !m.tried.insert(code.clone()) {
+            if opts.setup_probe && !probe_tactic(code) {
+                m.note = "That answer was outside the allowed set. Reply with just rfl, decide, simp or omega."
+            } else if !m.tried.insert(code.clone()) {
                 duplicate = true
                 m.note = "This exact attempt has already been tried. Change the strategy or use smaller steps."
             } else { body = code.clone() }
@@ -113,7 +119,7 @@ priv fn proof_turn(mut m: ProofMemory, p: Project, r: Route, opts: Options, prom
     let result = object([("event", string("llm_response")), ("step", number(step)), ("pass", number(pass)),
                          ("body", string(body)), ("accepted", boolean(!body.is_empty()))])
     events.push(merged(result, usage_fields(opts, usage_since(before, budget))))
-    publish_events(mut events, opts)
+    publish_events(mut events, opts, signals)
     if body.is_empty() {
         events.push(object([("event", string("rejected")), ("step", number(step)), ("pass", number(pass)),
                             ("duplicate", boolean(duplicate)), ("error", string(m.note))]))

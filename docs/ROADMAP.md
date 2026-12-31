@@ -1,7 +1,9 @@
 # Roadmap
 
-`lean-prover` is the prover; `lean-prover-web` is its site, which reads
-`leaderboard.json` and `benchmark-results.json` when it is built.
+`lean-prover-cli` provides the free command line and interactive terminal.
+`lean-prover-studio` provides the free desktop app for Linux and macOS.
+`lean-prover-org-web` reads `leaderboard.json` and `benchmark-results.json`
+when it is built. `lean-prover-studio-web` builds the Studio site.
 
 ## Done
 

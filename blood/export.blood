@@ -5,9 +5,16 @@ priv fn event_body(event: std.json.Value) -> str {
     let parts: Vec<str> = []
     if kind == "start" { return text(event, "statement") }
     if kind == "result" {
-        let status = if flag(event, "proved") { "verified" }
-                     else if field(event, "refutation").is_object() { "refuted" }
-                     else { field(event, "outcome").as_str() ?? "unresolved" }
+        let status = if flag(event, "proved") || text(event, "outcome") == "verified" {
+            if certified_theorem(field(event, "check"), text(event, "proof")) { "recorded verified proof" }
+            else { "unverified record" }
+        } else if field(event, "refutation").is_object() || text(event, "outcome") == "refuted" {
+            let negative = field(event, "refutation")
+            let original = text(negative, "original")
+            if !original.is_empty() && certified_refutation(negative, text(event, "statement"), digest(original)) {
+                "recorded refutation"
+            } else { "unverified record" }
+        } else if text(event, "outcome") == "error" { "error" } else { "unresolved" }
         parts.push("$status    ${count(event, "steps")} steps    ${count(event, "tokens")} tokens")
         for key in ["proof", "error", "best_attempt", "open_goals"] {
             if !text(event, key).is_empty() { parts.push(text(event, key).trim_end()) }

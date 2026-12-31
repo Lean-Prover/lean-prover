@@ -19,7 +19,7 @@ priv fn cached_helper(mut p: Project) needs { Runtime } fails { Problem } {
     let folder = parent(p.dir)
     if absolute(folder)? != folder { return }
     let .Ok(stat) = (try std.sys.Fs.stat(p.lean)) else { return }
-    let compiler = "${p.lean}\n${stat.modified.ns}\n${stat.len}\n${stat.inode}\n${env("ELAN_TOOLCHAIN")}"
+    let compiler = "${p.lean}\n${stat.modified.ns}\n${stat.len}\n${stat.inode}\n${stat.changed.ns}\n${p.managed}\n${env("ELAN_TOOLCHAIN")}"
     let stamp = input_stamp(p.root, "$compiler\n${digest(read(p.helper)?)}", ["lean-toolchain"])
     let home = "$folder/blood-helper-${stamp[0..24]}"
     mkdir(home)?

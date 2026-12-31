@@ -103,13 +103,18 @@ priv fn follow(modules: Vec<BuiltModule>, files: Map<str, str>, mut status: Stat
     status.ok = status.gaps.is_empty() && status.changed.is_empty()
 }
 
-priv fn sources(root: str, suffix: str = ".lean", project_order: bool = false) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+priv fn sources(root: str, suffix: str = ".lean", project_order: bool = false,
+                picker_limit: u64 = 0) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let todo: Vec<str> = [""]
     let found: Vec<str> = []
+    let visited = 0u64
     while !todo.is_empty() {
+        if picker_limit > 0 && (found.len() >= picker_limit || visited >= 2048) { break }
         let dir = todo.pop() ?? ""
-        let entries = try { std.sys.Fs.list("$root/$dir")? } catch {
-            std.sys.IoError { .. } => fail problem("cannot list $root/$dir"),
+        visited += 1
+        let .Ok(entries) = (try std.sys.Fs.list("$root/$dir")) else {
+            if picker_limit > 0 && !dir.is_empty() { continue }
+            fail problem("cannot list $root/$dir")
         }
         let folders: Vec<str> = []
         let files: Vec<str> = []
@@ -117,6 +122,8 @@ priv fn sources(root: str, suffix: str = ".lean", project_order: bool = false) -
             let name = entry.name.clone()
             if name.starts_with(".") { continue }
             if entry.kind is .Dir {
+                if picker_limit > 0 && (name == "node_modules" || name == "target" || name == "dist" ||
+                   name == "__pycache__" || name == "venv") { continue }
                 if suffix != ".lean" || (name != "lake-packages" && name != "build" && (project_order || name != "tmp")) {
                     folders.push(name.clone())
                 }
@@ -124,8 +131,10 @@ priv fn sources(root: str, suffix: str = ".lean", project_order: bool = false) -
                 files.push("$dir$name")
             }
         }
-        if project_order { files.sort(); folders.sort(); folders.reverse() }
-        found.append_move(move files)
+        if project_order || picker_limit > 0 { files.sort(); folders.sort(); folders.reverse() }
+        if picker_limit > 0 && found.len()+files.len() > picker_limit {
+            for i in 0..picker_limit-found.len() { found.push(files[i].clone()) }
+        } else { found.append_move(move files) }
         for folder in folders { todo.push("$dir$folder/") }
     }
     if !project_order { found.sort() }

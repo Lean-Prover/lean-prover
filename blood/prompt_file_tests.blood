@@ -1,0 +1,99 @@
+namespace prover
+
+test "file preview distinguishes separated edits and preserves context" {
+    let before = "namespace Demo\ntheorem one : True := by\n  sorry\n\ntheorem two : True := by\n  sorry\nend Demo\n"
+    let after = before.replace("  sorry","  trivial")
+    let file = FilePane { name:"Proof.lean",other:"Spec.lean",item:FileSnapshot { source:after,reference:before } }
+    let patch = file_difference(file)
+    assert patch.contains("\n theorem two : True") && !patch.contains("-theorem")
+    assert patch.starts_with("--- Spec.lean\n+++ Proof.lean")
+    let view = DiffView { change:ProofChange { label:"Review",patch } }
+    for width in [116u64,80,32,140] {
+        layout_diff(mut view,width)
+        assert view.added == 2 && view.removed == 2
+    }
+    file.item.source = file.item.reference.clone()
+    assert file_difference(file).is_empty()
+    let large = ["same" for _ in 0..1100u64]
+    let other = large.clone()
+    other[0] = "one"
+    other[1099] = "two"
+    assert common_lines(large,other,0,1100,1100).len() == 1098
+}
+
+test "file diff reconstructs both inputs with insertions deletions and repeated rows" {
+    let samples = ["","p\n","p\nq\n","r\np\nq\n","p\nr\nq\n","q\nq\nq\n","p\n\nq\np\n"]
+    for a in samples {
+        for b in samples {
+            if a == b { continue }
+            let file = FilePane { name:"Goal.lean",other:"Ref.lean",item:FileSnapshot { source:b.clone(),reference:a.clone() } }
+            let patch = file_difference(file)
+            let rows = patch.lines()
+            let left = ""
+            let right = ""
+            for i in 3..rows.len() {
+                let row = rows[i]
+                if !row.starts_with("+") { left.push("${row[1..row.len()]}\n") }
+                if !row.starts_with("-") { right.push("${row[1..row.len()]}\n") }
+            }
+            assert left == a && right == b
+        }
+    }
+}
+
+test "file preview scrolls changes width and never inserts contents into chat" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = prompt_test_terminal()
+        let source = "theorem goal (n : Nat) : n = n := by\n  rfl\n-- αβγ\n".repeat(40)
+        let ui = prompt_test_screen(24,80)
+        ui.prompt.mode = "Chat"
+        input_line(mut ui,"draft saved")
+        ui.prompt.file = FilePane { name:"Main.lean",other:"Spec.lean",
+            item:FileSnapshot { source:source.clone(),reference:"theorem goal : True := by sorry\n" } }
+        for (h,w) in [(24u64,80u64),(30,116),(9,32),(12,45),(14,60),(22,90)] {
+            ui.rows = h
+            ui.cols = w
+            let frame = screen_frame(mut ui,t)
+            assert frame.contains("Main.lean") && frame.contains("enter  check")
+            assert !frame.contains("draft saved")
+            for hit in ui.prompt.actions { assert hit.y <= h && hit.x+hit.width-1 <= w }
+            prompt_press(mut ui,mut t,"\x1b[F")?
+            assert ui.prompt.file.offset > 0
+            let _ = screen_frame(mut ui,t)
+            prompt_press(mut ui,mut t,"\x1b[H")?
+            assert ui.prompt.file.offset == 0
+        }
+        prompt_press(mut ui,mut t,"\t")?
+        assert ui.prompt.file.reference && screen_frame(mut ui,t).contains("by sorry")
+        prompt_press(mut ui,mut t,"d")?
+        assert screen_frame(mut ui,t).contains("Reference → Source")
+        prompt_press(mut ui,mut t,"qq")?
+        assert ui.prompt.file.name.is_empty() && ui.prompt.mode == "Chat" && ui.line == "draft saved"
+        assert ui.prompt.posts.is_empty() && ui.queued.is_empty() && ui.probe.is_none() && ui.history.is_empty()
+    }
+}
+
+test "setup instructions never turn a project pin into a shell fragment" {
+    assert release_pin("leanprover/lean4:v4.33.0") && release_pin("leanprover/lean4:v4.9.1")
+    for other in ["leanprover/lean4:v4.33.", "leanprover/lean4:v4.33.0;echo", "local", "-y",
+                  "leanprover/lean4:v4.$(command).0", "leanprover/lean4:v4.33.0\n"] {
+        assert !release_pin(other)
+    }
+    assert !window_caption(1,0,false,0,"\x1b]0;bad").contains("bad")
+    assert window_caption(1,0,false,0,"File").contains("File preview")
+}
+
+test "picker favors files at the root and leaves full project traversal alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        for f in ["Z.lean","A.lean","lib/Another.lean","target/Generated.lean","node_modules/Example.lean"] {
+            mkdir(parent("$root/$f"))?
+            save("$root/$f","theorem t : True := by trivial\n")?
+        }
+        assert sources(root,".lean",false,1)? == ["A.lean"]
+        assert sources(root,".lean",false,3)? == ["A.lean","Z.lean","lib/Another.lean"]
+        assert sources(root)?.len() == 5
+    }
+}

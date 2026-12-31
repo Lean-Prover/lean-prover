@@ -55,11 +55,32 @@ def compare(workspace):
 
     assert run(NATIVE, "version") == run(python, "version")
     commands = set(re.search(r"\{([a-z,-]+)\}", run(python, "--help"))[1].split(","))
-    native = set(re.findall(r"^  ([a-z-]+) ", run(NATIVE, "--help"), re.MULTILINE))
-    assert commands == native, commands ^ native
+    root_help = run(NATIVE, "--help")
+    native = set(re.findall(r"^  ([a-z][a-z-]*) ", root_help, re.MULTILINE))
+    # The native workspace is the default. Still check all legacy alias options below.
+    assert "tui" not in native and "prover --browse" in root_help
+    native.add("tui")
+    # The pinned installer and integrated proof check ship only in Blood.
+    # Keep the comparison exact for the reference CLI and for this addition.
+    assert native == commands | {"setup"}, (commands | {"setup"}) ^ native
+    setup_help = run(NATIVE, "setup", "--help")
+    assert setup_help.startswith("Usage: prover setup")
+    assert set(re.findall(r"^  --([a-z0-9-]+)", setup_help, re.MULTILINE)) == {
+        "install-lean",
+        "archive",
+        "offline",
+        "local",
+        "live",
+        "provider",
+        "model",
+        "max-steps",
+        "timeout",
+        "save-certificate",
+        "json",
+    }
     flags_checked = 0
     aliases = set()
-    for name in sorted(native):
+    for name in sorted(commands):
         native_help = run(NATIVE, name, "--help")
         assert native_help.startswith(f"Usage: prover {name}")
         expected = set()
@@ -100,7 +121,7 @@ def compare(workspace):
         assert expected <= present, (name, expected - present)
         flags_checked += len(expected)
     print(
-        f"{len(native)} command names, {flags_checked} long options and {len(aliases)} short aliases checked"
+        f"{len(commands)} command names, {flags_checked} long options and {len(aliases)} short aliases checked"
     )
 
     original_registry = ast.parse((BLOOD.parent / "agent/commands.py").read_text())
@@ -134,9 +155,7 @@ def compare(workspace):
         assert expected == actual[name], (name, expected, actual[name])
     print(f"{len(actual)} tool schemas, defaults, constraints and effects match")
     for dialect in ("openai-tools", "anthropic-tools", "responses-tools"):
-        py, blood = [
-            json_result(exe, "connect", dialect) for exe in (python, NATIVE)
-        ]
+        py, blood = [json_result(exe, "connect", dialect) for exe in (python, NATIVE)]
         assert py == blood, dialect
     assert run(python, "connect", "instructions") == run(
         NATIVE, "connect", "instructions"

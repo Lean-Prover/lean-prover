@@ -32,7 +32,7 @@ priv fn holdout_status(row: std.json.Value, report: std.json.Value, declarations
         if field(evaluation, key).as_bool() != .Some(false) { fail problem("holdout isolation check failed") }
     }
     let audit = field(row, "check")
-    if !flag(report, "complete") || !flag(audit, "ok") || !flag(audit, "replayed") { return "unresolved" }
+    if !flag(report, "complete") || !flag(audit, "verified") || !flag(audit, "replayed") { return "unresolved" }
     let expected = [text(d, "name") for d in declarations]
     let actual: Vec<str> = []
     for entry in elements(field(audit, "theorems"))? {
@@ -152,7 +152,7 @@ test "holdout copies only headers from the exact pinned revision" {
 
 test "holdout requires coverage, kernel replay and no model or corpus usage" {
     let report = parse(r#"{"complete":true,"model_calls":0,"evaluation":{"retrieval":false,"reuse_proofs":false,"corpus_growth":false}}"#)?
-    let row = parse(r#"{"check":{"ok":true,"replayed":true,"theorems":[{"name":"Test.first"}]},"candidate":{"gaps":[{"status":"filled"}]}}"#)?
+    let row = parse(r#"{"check":{"ok":true,"verified":true,"replayed":true,"theorems":[{"name":"Test.first"}]},"candidate":{"gaps":[{"status":"filled"}]}}"#)?
     let decls: Vec<std.json.Value> = [object([("name", string("first"))])]
     assert holdout_status(row, report, decls)? == "verified"
     assert holdout_status(row, merged(report, object([("complete", boolean(false))])), decls)? == "unresolved"

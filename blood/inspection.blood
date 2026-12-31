@@ -41,6 +41,13 @@ pub fn Inspection.invalidate(mut session: Inspection) needs { std.sys.Process, s
 
 priv fn inspection_key(root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
     let state = "$root\n${env("ELAN_TOOLCHAIN")}\n${env("LEAN_PATH")}\n${env("PROVER_SANDBOX")}\n"
+    state.push(managed_revision(managed_bin(root))?)
+    let (compiler, lake) = lean_tools(root)
+    for tool in [compiler, lake] {
+        if (try std.sys.Fs.stat(tool)) is .Ok(st) {
+            state.push("$tool ${st.dev} ${st.inode} ${st.len} ${st.modified.ns} ${st.changed.ns}\n")
+        }
+    }
     for item in config_files(root) { state.push(stamp(item)?) }
     let lib = "$root/.lake/build/lib/lean"
     if exists(lib) {
@@ -84,6 +91,10 @@ priv fn inspect_branch(mut session: Inspection, view: Snapshot, args: std.json.V
     }
     if std.mem.replace(mut session.child, .Some(move pipe)) is .Some(old) { old.abort() }
     if read(view.file)? != original { session.invalidate(); fail problem("source changed during inspection") }
+    if (inspection_key(root) ?? "") != key {
+        session.invalidate()
+        fail problem("environment changed during inspection, retry")
+    }
     merged(result?, object([("base_sha256", string(view.base))]))
 }
 

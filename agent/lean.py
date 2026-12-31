@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .proofkit.toolchain import TOOLS, prepend_private, read_pin
+
 DIAG_RE = re.compile(
     r"^(?P<file>.+?\.lean):(?P<line>\d+):(?P<col>\d+):\s*(?P<sev>\w+)(?:\([\w.]+\))?:\s*(?P<msg>.*)$"
 )
@@ -24,12 +26,13 @@ def has_sorry_warning(output: str) -> bool:
     return bool(SORRY_WARNING_RE.search(output))
 
 
-_CODE_TOKEN_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|--[^\n]*|/-''')
+_CODE_TOKEN_RE = re.compile(
+    r'''r(?P<raw>#+)"[\s\S]*?"(?P=raw)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|«[^»]*»|--[^\n]*|/-''')
 _BLOCK_COMMENT_RE = re.compile(r"/-|-/")
 
 
-def mask_comments(text: str) -> str:
-    """`text` with every comment blanked out: same length, same lines."""
+def mask_comments(text: str, *, literals: bool = False) -> str:
+    """Blank comments and optionally literals and quoted names, preserving offsets."""
     out, i, depth, opened = list(text), 0, 0, 0
 
     def blank(start: int, stop: int) -> None:
@@ -44,7 +47,7 @@ def mask_comments(text: str) -> str:
             depth -= 1
             if not depth:
                 blank(opened, i)
-        elif m[0].startswith("--"):
+        elif m[0].startswith("--") or literals:
             blank(m.start(), i)
     if depth:
         blank(opened, len(text))
@@ -53,24 +56,49 @@ def mask_comments(text: str) -> str:
 
 def has_gap(text: str) -> bool:
     """Is there a `sorry` in the code itself?"""
-    return re.search(r"(?<![\w.])sorry(?![\w'.])", mask_comments(text)) is not None
+    return re.search(r"(?<![\w.])sorry(?![\w'.])", mask_comments(text, literals=True)) is not None
+
+
+_THEOREM = re.compile(r"(?<![\w.'])(?:theorem|lemma|example)(?![\w'])")
+_ASSIGNMENT = re.compile(r"(?<![\w.'])(?:letI?|haveI?)(?![\w'])|:=|[(){}\[\]⦃⦄⟨⟩]")
+
+
+def declaration_assignment(text: str, start: int = 0) -> int | None:
+    """Find the target's assignment, leaving binder defaults and local bindings in its type.
+
+    This is only a source selection helper. Lean independently elaborates the
+    selected signature and the candidate before any proof can be accepted.
+    """
+    code = mask_comments(text, literals=True)
+    depth = bindings = 0
+    for token in _ASSIGNMENT.finditer(code, start):
+        word = token[0]
+        if word in "([{⦃⟨":
+            depth += 1
+        elif word in ")]}⦄⟩":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 0:
+            if word != ":=":
+                bindings += 1
+            elif bindings:
+                bindings -= 1
+            else:
+                return token.start()
+    return None
 
 
 def split_signature(statement: str) -> str:
-    """Return the theorem signature up to and including the LAST `:= by`.
-
-    Accepts statements with or without a trailing proof. Benchmarks with
-    scaffolding definitions ahead of the target theorem (Putnam `_solution`
-    scaffolds, FormalQualBench namespaces) carry multiple `:= by`s — the
-    target theorem is always the LAST declaration, so we cut at the last one.
-    """
-    s = statement.strip()
-    last_end = None
-    for m in re.finditer(r":=\s*by\b", s):
-        last_end = m.end()
-    if last_end is not None:
-        return s[:last_end]
-    return re.sub(r"\s*:=\s*sorry\s*$", "", s) + " := by"
+    """Keep the full scaffold and target type, dropping only the target proof."""
+    source = statement.strip()
+    start = 0
+    for declaration in _THEOREM.finditer(mask_comments(source, literals=True)):
+        start = declaration.end()
+    end = declaration_assignment(source, start)
+    # An appended proof must never become part of a trailing line comment.
+    end = len(mask_comments(source[:end]).rstrip())
+    return source[:end] + " := by"
 
 
 # ---- sandboxing (leanprover/comparator + lean-workbench pattern) ----
@@ -101,6 +129,19 @@ def child_env(env: dict[str, str] | None = None) -> dict[str, str]:
 
 def strict_sandbox() -> bool:
     return os.environ.get("PROVER_SANDBOX", "").strip().lower() == "strict"
+
+
+def project_env(root: Path, sandbox: str | None = None) -> dict[str, str]:
+    """Select the installed tools for this project in the child's filtered PATH.
+
+    The strict profile has its own visible toolchain. Keep its mounts and
+    selection unchanged. Never change the parent environment.
+    """
+    if strict_sandbox() or (sandbox or "").strip().lower() == "strict":
+        return child_env()
+    env = dict(os.environ)
+    prepend_private(env, read_pin(root))
+    return child_env(env)
 
 
 def _strict_command(cmd: list[str], cwd: Path) -> list[str]:
@@ -250,11 +291,12 @@ def run_group(cmd: list[str], cwd: Path, timeout: float, env: dict[str, str] | N
     started or ran out of time.
     """
     timeout *= busy()
+    child = project_env(cwd, sandbox) if env is None and cmd and cmd[0] in TOOLS else child_env(env)
     try:
         proc = subprocess.Popen(
             sandbox_cmd(cmd, cwd, sandbox),
             cwd=cwd,
-            env=child_env(env),
+            env=child,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

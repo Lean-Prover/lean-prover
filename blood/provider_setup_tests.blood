@@ -1,0 +1,104 @@
+namespace prover
+
+test "HTTP provider setup recognizes full URLs and rejects ambiguous or unsafe configuration" {
+    assert endpoint_kind("", "https://gateway.invalid/v1/responses/")? == "openai_responses"
+    assert endpoint_kind("", "http://localhost:4567/v1/messages")? == "anthropic"
+    assert (try endpoint_kind("openai", "https://gateway.invalid/v1/messages")).is_err()
+    assert normalized_base("http://localhost:3333/v1/messages/", "anthropic", true)? == "http://localhost:3333/v1"
+    assert normalized_base("http://localhost:3333/custom/messages", "anthropic", true)? == "http://localhost:3333/custom"
+    let base: Vec<str> = ["providers", "add", "lab", "--url", "http://localhost:3333/v1"]
+    let cases: Vec<Vec<str>> = [["--env-key", "1BAD"], ["--env-key", "BAD=VALUE"], ["--kind", "other"], ["--env-key", "LAB_KEY", "--key", "-"]]
+    for args in cases {
+        let cmd = base.clone()
+        cmd.append_cloned(args)
+        assert (try endpoint_entry(parse_cli(cmd)?, true)).is_err()
+    }
+    for url in ["http://server.invalid", "https://example.org/v1?key=bad", "https://a@b/v1", "http://localhost:99999/v1"] {
+        let cli = parse_cli(["providers", "add", "bad", "--url", url.clone()])?
+        assert (try endpoint_entry(cli, false)).is_err()
+    }
+    assert (try provider_identifier("new name")).is_err()
+    assert (try provider_identifier("-other")).is_err()
+    assert (try validate_key("one\ntwo")).is_err()
+    assert (try validate_key("")).is_err()
+}
+
+test "custom loopback providers use only their own credentials and the selected API format" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR", root.clone()), ("OPENAI_BASE_URL", "http://localhost:9901"),
+            ("OPENAI_API_KEY", "unrelated"), ("LAB_KEY", "fixture-lab"), ("PROVER_OFFLINE", "1")])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            save("$root/models.json", r#"{"profiles":[{"name":"legacy","base_url":"http://localhost:9000","api_key":"legacy-value"}]}"#)?
+            save("$root/settings.json", r#"{"provider":"openai"}"#)?
+            let t = Terminal { path: "", problems: [], opts: Options { offline: true }, tty: false }
+            terminal_providers(mut t, "add home --url http://localhost:9901/tenant/v1/chat/completions --model org/q:3b")?
+            let .Some(local) = t.opts.route.clone() else { fail problem("no route in the terminal") }
+            assert local.local && local.base == "http://localhost:9901/tenant/v1" && local.name == "home"
+            let config = curl_config(local, completion_endpoint(local))?
+            assert config.contains("/tenant/v1/chat/completions") && !config.contains("Authorization") && !config.contains("unrelated")
+            let .Some(saved) = route(parse_cli(["ask", "theorem t : True"])?)? else { fail problem("no selected profile") }
+            assert saved.name == "home" && saved.model == "org/q:3b"
+            assert provider_names()?.contains("legacy") && !read(provider_path())?.contains("legacy-value")
+            assert (try terminal_providers(mut t, "add home --url http://localhost:9876")).is_err()
+            assert (try terminal_providers(mut t, "add remote --url https://gateway.invalid")).is_err()
+            assert (try terminal_providers(mut t, "add bad --url http://localhost --key inline")).is_err()
+            assert !provider_names()?.contains("bad") && !provider_names()?.contains("remote")
+            store_key(local, "fixture-local")?
+            assert curl_config(local, "models")?.contains("Authorization: Bearer fixture-local")
+            assert key_for_endpoint(Route { base: "http://localhost:9901/other/v1", ..local.clone() })?.is_empty()
+            assert key_for_endpoint(Route { wire: "anthropic", ..local.clone() })?.is_empty()
+            terminal_providers(mut t, "add msgs --url http://[::1]:9902/v1/messages --env-key LAB_KEY")?
+            terminal_providers(mut t, "use msgs --model local-sonnet")?
+            let .Some(msg) = t.opts.route else { fail problem("messages endpoint missing") }
+            let headers = curl_config(msg, completion_endpoint(msg))?
+            assert headers.contains("http://[::1]:9902/v1/messages\"") && headers.contains("x-api-key: fixture-lab")
+            assert headers.contains("anthropic-version: 2023-06-01") && !headers.contains("Bearer")
+            let body = model_payload(msg, "prompt")
+            assert has_key(body, "system") && has_key(body, "messages") && has_key(body, "max_tokens")
+            terminal_providers(mut t, "add reply --kind responses --url http://127.0.0.1:9903 --env-key LAB_KEY")?
+            let reply = provider_route("reply", "model", true)?
+            assert curl_config(reply, completion_endpoint(reply))?.contains("/v1/responses\"")
+            assert has_key(model_payload(reply, "hello"), "input")
+            let _ = providers_command(parse_cli(["providers", "--json"])?)?
+            let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert !output.contains("fixture-") && !output.contains("legacy-value") && !output.contains("tenant")
+            assert !read(provider_path())?.contains("fixture-") && !read("$root/models.json")?.contains("fixture-")
+            assert std.sys.Fs.stat(key_file())?.mode.to_u32() & 511 == 384
+            t.disabled = true
+            assert (try terminal_providers(mut t, "use reply --model other")).is_err()
+            assert (try terminal_providers(mut t, "--models home")).is_err()
+        }
+    }
+}
+
+test "provider picker filters offline endpoints and manual selection works without discovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR", tmp.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let ui = Screen { rows: 25, cols: 100, color: false, outcomes: Map.new<str,str>(), results: Map.new<str,str>() }
+            let t = Terminal { path: "", problems: [], opts: Options { offline: true }, tty: true }
+            screen_providers(mut ui, t)?
+            assert ui.profiles.contains("ollama") && ui.profiles.contains("lmstudio") && ui.profiles.contains("llama.cpp")
+            assert ui.profiles.contains("vllm") && !ui.profiles.contains("openai") && !ui.profiles.contains("anthropic")
+            provider_key_event(mut ui, mut t, "i")?
+            assert ui.focus == .Prompt && ui.line.starts_with("/providers use ")
+            screen_providers(mut ui, t)?
+            ui.focus = .Discovered
+            ui.provider = "ollama"
+            ui.profiles = ["local:7b"]
+            ui.profile = 0
+            provider_key_event(mut ui, mut t, "Enter")?
+            assert ui.focus == .Browse && (t.opts.route is .Some(r) && r.name == "ollama" && r.model == "local:7b")
+            let cli = parse_cli(["providers", "add", "gateway", "--url", "https://example.org/v1"])?
+            let remote = endpoint_entry(cli, false)?
+            let route = provider_route("gateway", "m", false, remote)?
+            assert (try curl_config(route, "models")).is_err()
+            assert (try provider_route("gateway", "m", true, remote)).is_err()
+        }
+    }
+}

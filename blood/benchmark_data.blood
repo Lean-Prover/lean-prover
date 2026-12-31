@@ -13,6 +13,7 @@ priv fn distinct_paths(source: str, dest: str) needs { std.sys.Fs } fails { Prob
 
 priv fn data_usage(command: str) -> str {
     match command {
+        "bench compare" => "bench compare AUTOMATION.json AGENT.json [--json] [--validate [--output FILE]]\n\nCompare full supplied-answer PutnamBench runs. --validate reruns Lean on every credited proof from trusted reports. Writing an aggregate file requires --validate.",
         "bench make-report" => "bench make-report [PROBLEMS.json] [REPORT.json]\n\nRebuild a report from the latest proof sessions.",
         "bench merge-reports" => "bench merge-reports [RETRY.json] [REPORT.json]\n\nKeep new proofs for previously unsolved problems in the main report.",
         "bench export-toml" => "bench export-toml PROBLEMS.json DIRECTORY [--set NAME]\n\nWrite a TOML manifest for each problem and optionally freeze a named set.",
@@ -26,7 +27,7 @@ priv fn data_usage(command: str) -> str {
 
 priv fn data_help() -> str {
     let rows: Vec<str> = ["Benchmark utilities"]
-    for name in ["make-report", "merge-reports", "export-toml", "gen-problems", "import-standard", "mine-corpus", "holdout"] {
+    for name in ["compare", "make-report", "merge-reports", "export-toml", "gen-problems", "import-standard", "mine-corpus", "holdout"] {
         let parts = data_usage("bench $name").split("\n\n")
         rows.push("  $name  ${parts[1]}")
     }
@@ -36,6 +37,7 @@ priv fn data_help() -> str {
 
 priv fn data_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
     match cli.command {
+        "bench compare" => compare_putnam(cli)?,
         "bench make-report" => recover_report(cli)?,
         "bench merge-reports" => merge_reports(cli)?,
         "bench gen-problems" => generate_problems(cli)?,

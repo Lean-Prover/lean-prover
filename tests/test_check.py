@@ -144,6 +144,44 @@ def test_rejects(verdicts, name):
     assert "::error file=" in check.render_github(report)
 
 
+@pytest.mark.parametrize("moment", ["setup", "verification"])
+@pytest.mark.parametrize("selected", ["Main.lean", "lean-toolchain", "Shared.lean", ".lake/build/lib/lean/Shared.olean"])
+def test_review_changes_invalidate_an_identical_snapshot(tmp_path, monkeypatch, moment, selected):
+    from agent import operations
+
+    solution = tmp_path / "Main.lean"
+    solution.write_text("import Shared\ntheorem t : True := by trivial\n")
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.33.0\n")
+    (tmp_path / "Shared.lean").write_text("def x := 1\n")
+    binary = tmp_path / ".lake/build/lib/lean/Shared.olean"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"test fixture")
+    project = leantool.Project(tmp_path, {}, "/toolchains/lean/bin/lean")
+    monkeypatch.setattr(leantool, "open_project", lambda path: project)
+    monkeypatch.setattr(check, "compile_spec", lambda *a: check.Module({"t": {"line": 2}}, []))
+
+    def replace():
+        file = tmp_path / selected
+        other = tmp_path / "replacement"
+        other.write_bytes(file.read_bytes())
+        other.replace(file)
+
+    def setup(*args):
+        if moment == "setup":
+            replace()
+        return {}
+
+    def verify(project, source, *a, **k):
+        assert moment == "verification", "changed setup reached verification"
+        replace()
+        return check.Report(file=str(source), audit_ok=True)
+
+    monkeypatch.setattr(leantool, "file_setup", setup)
+    monkeypatch.setattr(check, "verify", verify)
+    with pytest.raises(ValueError, match="changed"):
+        operations.review(solution, solution.read_text())
+
+
 def test_the_receipt_says_what_was_checked(tmp_path, monkeypatch):
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.33.0\n")
     (tmp_path / "lake-manifest.json").write_text(json.dumps(
@@ -155,11 +193,15 @@ def test_the_receipt_says_what_was_checked(tmp_path, monkeypatch):
     monkeypatch.setattr(leantool, "open_project", lambda path: project)
     monkeypatch.setattr(leantool, "file_setup", lambda *a: {})
     monkeypatch.setattr(check, "compile_spec", lambda *a: check.Module({"t": {"line": 1}}, []))
-    monkeypatch.setattr(check, "verify", lambda project, source, *a, **k: check.Report(file=str(source)))
+    monkeypatch.setattr(check, "verify", lambda project, source, *a, **k: check.Report(file=str(source), audit_ok=True))
     report = check.check_path(solution, spec)
     assert report.receipt == {
         "sha256": {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in (solution, spec)},
-        "lean": "leanprover/lean4:v4.33.0", "packages": {"mathlib": "db584cd6d46c92f2", "mine": "../mine"}}
+        "lean": "leanprover/lean4:v4.33.0", "packages": {"mathlib": "db584cd6d46c92f2", "mine": "../mine"},
+        "project_sha256": hashlib.sha256(b"".join(
+            name.encode() + hashlib.sha256((tmp_path / name).read_bytes()).digest()
+            for name in ("lean-toolchain", "lake-manifest.json")
+        )).hexdigest()}
     assert json.loads(check.render_json(report))["receipt"] == report.receipt
     assert "with: leanprover/lean4:v4.33.0, mathlib db584cd6d46c" in check.render(report)
 

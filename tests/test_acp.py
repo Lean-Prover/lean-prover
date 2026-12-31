@@ -45,9 +45,12 @@ def test_initialize_negotiates_protocol(monkeypatch) -> None:
     assert r["result"]["agentCapabilities"]["sessionCapabilities"]["close"] is True
 
 
-def test_session_lifecycle_streams_update_and_ends_turn(monkeypatch) -> None:
-    def fake_prove(*a, **k):
-        return _result(True, "trivial")
+def test_session_lifecycle_streams_update_and_ends_turn(monkeypatch, scripted_audit) -> None:
+    def fake_prove(statement, **k):
+        result = _result(True, "theorem t : True := by trivial")
+        result.statement = statement
+        result.check = scripted_audit(statement, result.proof)
+        return result
 
     monkeypatch.setattr(acp.uuid, "uuid4", lambda: "fixed-sid")
     resp = _drive(monkeypatch, [
@@ -106,7 +109,7 @@ def test_connect_probes_a_real_stdio_acp_session(tmp_path, monkeypatch, capsys):
 
     args = ["-m", "agent.main", "acp", "--workspace", str(tmp_path), "--offline"]
     monkeypatch.delenv("PROVER_NO_MODEL", raising=False)
-    for flags, modes in (([], ["prove", "code"]), (["--no-model"], ["prove"])):
+    for flags, modes in (([], ["prove"]), (["--no-model"], ["prove"]), (["--use-model"], ["prove", "code"])):
         assert _probe_acp(sys.executable, [*args, *flags], tmp_path) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["closed"] and result["modes"] == modes

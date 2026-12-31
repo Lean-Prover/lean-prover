@@ -11,14 +11,34 @@ Both commands inspect local configuration. The model ID in this example must mat
 
 ## Choose a provider in the terminal
 
-Run `prover tui` and press **m** in the problem list, or enter `/models`. The header shows the active model, provider, API kind and destination origin. A gateway's private path and query string stay out of the header.
+### Blood terminal
+
+Run `blood/target/prover` from the repository root, then press
+**F4** or enter `/connect`.
+Use `--offline` at launch for local servers only.
+
+1. Press **d** for local detection without sending keys or prompts, or **a**
+   to add a server. For a custom server, review its name, URL and API format
+   before saving. Ctrl-B goes back one step. Esc cancels the form.
+2. If the server needs a key, highlight it and press **s** for hidden entry
+   or **S** for the desktop keyring. Keep keys out of chat and command history.
+3. Press Enter to list models, **/** to filter results, or **i** to enter an
+   ID manually without discovery. Select a model with Enter. Testing a completion with **t**
+   on a model requires confirmation and may incur charges.
+
+Ctrl-X then M opens saved models. The [Blood provider guide](../blood/README.md#models-and-settings)
+covers API formats, file storage, keyring support and per-task routes.
+
+### Python terminal
+
+Run `prover` and press **m** in the problem list, or enter `/models`. The header shows the active model, provider, API kind and destination origin. A gateway's private path and query string stay out of the header.
 
 1. Press **p**. Choose a named provider. Configure its endpoint and credentials in the environment or `providers.json` before launching. Changing the provider clears the old model ID and discovery results.
 2. Type an ID or choose **List IDs** to query the selected endpoint. Select a result with the arrow keys and Enter. Manual entry works with gateways that omit discovery.
 3. **Test** asks before sending sample requests, which may incur charges. It reports discovery, generation, streaming and tool support separately. It never runs the requested tool or sends a theorem. Esc leaves setup and stops subsequent probes. An in-flight request can finish.
 4. **Use model** saves the ID and provider reference. It works without running a test. Switching a saved ID to another provider requires confirmation. A profile with its own endpoint or key must be edited explicitly. Launch overrides can prevent activation.
 
-Press **l** in the profiles screen for Lean-only proof runs in this session. Select a profile to resume assisted proofs. Launch with `prover tui --no-model` to disable even explicit model probes for the process. Add `--offline` to block other remote requests. With `--offline` alone, loopback model servers remain available.
+Press **l** in the profiles screen for Lean-only proof runs in this session. Select a profile to resume assisted proofs. Launch with `PROVER_NO_MODEL=1 prover` to disable even explicit model probes for the process. Add `PROVER_OFFLINE=1` to block other remote requests. With `PROVER_OFFLINE=1` alone, loopback model servers remain available.
 
 ## Routes
 
@@ -65,11 +85,17 @@ prover doctor --provider responses --model "$PROVER_MODEL" --live --repair --jso
 prover doctor --provider ollama --model qwen3:8b --offline --live --repair --json
 ```
 
-`--repair` requires `--live` and a ready Lean workspace. Lean first rejects `exact True.intro` for the goal `(2 : Nat) + 1 = 3`. One additional model call receives this fixed mismatch. Only a recognized tactic from a small allowlist reaches Lean. Check `live.repair.seed_rejected` and `live.repair.verified`. The command fails for missing prerequisites, failed completion or a requested repair that did not verify. An unsupported tool call alone leaves the exit status unchanged.
+`--repair` requires `--live` and a trusted, writable Lake project pinned to Lean 4.33.0. In this checkout both clients ask Lean to reject `exact True.intro` on `probe_repair : (2 : Nat) + 1 = 3`. An unrelated error stops the repair before the extra model call. The provider receives a fixed example. Only a tactic from a short allowlist reaches the checker.
 
-The repair fields measure only that extra turn. Success establishes one checked repair on this server. It says little about model quality on difficult theorems.
+Read `live.repair` in the JSON. `seed_rejected` describes the initial type mismatch. A successful `verified` result requires an independent reference, the exact theorem name and statement, the axiom audit and successful kernel replay. Compare `target`, `source_sha256` and `spec_sha256` to identify the example. `replayed: null` means there is no replay verdict. `checker unavailable` calls for checking the installation. A wrong statement, an unapproved axiom or a failed replay fails the repair. Any failed requested repair makes the command fail.
+
+**Compatibility warning.** Earlier Python diagnostics could report `verified` after compilation alone. Rerun those probes with the reviewed checker. A current success concerns only the fixed example and says nothing about another file or natural-language intent. Token and cost fields cover the extra repair call only. A null price leaves the cost unknown.
 
 `--offline` allows loopback model endpoints. `PROVER_NO_MODEL=1` blocks even local model calls. `prover ask --no-model --offline 'theorem identity (n : Nat) : n = n'` uses Lean automation alone.
+
+### Availability on 30 December 2026
+
+A built-in adapter name establishes a wire format. Check the provider's current catalog and terms before selecting a model. Mistral's [Leanstral 1.5 catalog entry](https://docs.mistral.ai/models/leanstral-1-5) lists `labs-leanstral-1-5` as deprecated on 29 September 2026. Its [launch article](https://mistral.ai/news/leanstral-1-5/) cannot establish current availability, pricing or license terms for an endpoint. No hosted endpoint, account, local model generation or price was exercised for this review. Mock replies cover request formatting and error handling. Keep unknown cost as null.
 
 ## Read proof costs
 
@@ -87,14 +113,16 @@ Proof results, session records, project tasks and benchmark rows include the req
 
 ## Reproduce protocol checks without billing
 
-From a checkout with development dependencies, run the in-memory HTTP tests. To also run the actual Lean compiler for all four repair fixtures, point the test at a trusted project with its dependencies already built.
+From a checkout with development dependencies, run the in-memory HTTP tests. To exercise Lean and leanchecker for the seven simulated routes, first prepare the dependencies of a trusted pinned project and select it explicitly.
 
 ```bash
 python -m pytest -q tests/test_provider_routes.py tests/test_metering.py
 PROVER_TEST_REPAIR_LEAN_DIR="$PWD/lean" python -m pytest -q tests/test_provider_routes.py -k repair
 ```
 
-The second command passed with Lean 4.33.0 for simulated Chat Completions, Anthropic Messages, Responses and Ollama replies. No external account, running inference server or model weights were used.
+The earlier four-route compilation run is historical. This version needs a fresh run with the pin and checker present. Both commands simulate provider transports without an external account or model weights.
+
+The workspace test `quality/interface_parity.py` also checks the Python repair function and the native CLI against seven scripted conditions, including a different name, a changed proposition and an unapproved axiom. It issues no mathematical evidence.
 
 ## Compare configurations and set acceptance criteria
 

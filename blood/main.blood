@@ -18,6 +18,7 @@ priv fn dispatch(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Prob
         "rename" => return rename_command(cli)?,
         "export" => export_session(cli)?,
         "init" => init_project(cli)?,
+        "setup" => return proof_setup(cli)?,
         "formalize" => return formalize_command(cli)?,
         "local" => return local_command(cli)?,
         "providers" => return providers_command(cli)?,
@@ -36,7 +37,10 @@ priv fn dispatch(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Prob
         "acp" => acp(cli)?,
         "connect" => return connect(cli)?,
         "tactic-ranker" | "verify-function" => return pilot_command(cli)?,
-        "check" => return check_command(cli)?,
+        "check" => {
+            if has(cli, "isolated") { return isolated_check(cli)? }
+            return check_command(cli)?
+        },
         "disprove" => return disprove_command(cli)?,
         _ => fail problem("unsupported command ${cli.command}"),
     }
@@ -46,12 +50,28 @@ priv fn dispatch(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Prob
 pub fn main() -> u8 needs { Runtime, std.sys.Net } {
     std.sys.Process.ignore_sigpipe()
     let argv = std.os.args()
-    if argv.is_empty() && std.sys.Stdio.is_tty(0) { argv.push("tui") }
     try {
-        let cli = parse_cli(argv)?
+        let interactive = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        let cli = parse_cli(argv, interactive, launch_path(argv))?
+        if cli.command == "tui" {
+            let dir = workspace_root(mut cli)?
+            if !dir.is_empty() {
+                // Resolve once, before loading settings, creating workers or opening the TTY.
+                provide { LaunchDirectory, Arena } {
+                    let path = std.ffi.CStr.from_str(dir) ?? fail problem("invalid project directory")
+                    if LaunchDirectory.enter(path) != 0 || absolute(".")? != dir {
+                        fail problem("cannot open project directory $dir")
+                    }
+                }
+            }
+        }
         provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
-            if cli.command == "serve" { serve_command(cli)? }
-            else if cli.command == "tui" {
+            if cli.command == "check" && has(cli, "generate-signing-key") {
+                signing_keygen(cli)?
+            } else if cli.command == "serve" { serve_command(cli)? }
+            else if cli.command == "providers" && (cli.args.get(0) ?? "") == "key" {
+                provide { std.sys.Tty.Live } { provider_key_command(cli)? }
+            } else if cli.command == "tui" {
                 provide { std.sys.Tty.Live, std.sys.Signals.Live } { terminal(cli)? }
                 0
             } else { dispatch(cli)? }

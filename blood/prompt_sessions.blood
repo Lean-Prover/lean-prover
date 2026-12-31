@@ -1,0 +1,132 @@
+namespace prover
+
+priv fn first_record(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path,.ReadNonBlockNoFollow)) else { return .Null }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = (try std.sys.Fs.stat_fd(fd)) else { return .Null }
+    if !(stat.kind is .File) { return .Null }
+    let data = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd,0,16384,mut data)).is_err() { return .Null }
+    let bytes = data.view_of()
+    let end = for i in 0..bytes.len() { if bytes[i] == 10 { break i } } else { bytes.len() }
+    parse(data.to_str_range(0,end) ?? "") ?? .Null
+}
+
+priv fn session_choices() -> Vec<Choice> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let items = proof_choices()?
+    items.append_move(prompt_chats()?)
+    items.sort_by { a, b => b.updated.cmp(a.updated) }
+    items
+}
+
+priv fn reset_prompt_totals(mut ui: Screen, mut t: Terminal) {
+    t.calls = 0
+    t.tokens = 0
+    t.runs = 0
+    t.solved = 0
+    t.cost = 0.0
+    t.priced = true
+    t.completed = []
+    ui.outcomes = Map.new<str,str>()
+    ui.results = Map.new<str,str>()
+    ui.prompt.offset = 0
+    ui.prompt.jump = 0
+    ui.prompt.current = ""
+    ui.prompt.inspector = Inspector { setup:ui.prompt.inspector.setup.clone(), diagnostic:ui.prompt.inspector.diagnostic.clone() }
+    ui.prompt.edit = ChatEdit {}
+    ui.prompt.relative = .None
+}
+
+priv fn show_proof_record(mut ui: Screen, mut t: Terminal, id: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if !session_ids()?.contains(id) { fail problem("unknown proof session") }
+    let path = "${sessions_dir()}/$id.jsonl"
+    let events: Vec<std.json.Value> = []
+    for line in bounded_read(path,16777216)?.lines() {
+        if line.trim().is_empty() { continue }
+        let event = parse(line)?
+        if !event.is_object() { fail problem("invalid proof event") }
+        events.push(move event)
+    }
+    if events.is_empty() || text(events[0],"event") != "start" { fail problem("missing saved proof statement") }
+    let titles = session_titles(sessions_dir())
+    reset_prompt_totals(mut ui,mut t)
+    ui.prompt.chat = .None
+    clear_thread(mut ui)
+    ui.prompt.title = titles.lookup(id) ?? ""
+    ui.prompt.clipboard = ""
+    ui.prompt.mode = "Prove"
+    saved_trace(mut ui.prompt.inspector,id,events)
+    post(mut ui,"You",text(events[0],"statement"),"body",true)
+    for event in events {
+        let kind = text(event,"event")
+        if kind == "start" { continue }
+        if kind == "result" {
+            let body = event_body(event)
+            post(mut ui,"Saved result  ·  not rechecked",body,"warn",false,id)
+            ui.prompt.clipboard = screen_text(text(event,"proof"))
+        } else if ui.prompt.detail || kind == "llm_response" || kind == "goals" || kind == "automation" {
+            let body = event_body(event)
+            if !body.is_empty() { post(mut ui,kind,body,"muted") }
+        }
+    }
+    t.history = move events
+    t.session = path.clone()
+    ui.notice = "Opened saved proof  ·  /fork to recheck, /steps for details"
+}
+
+priv fn resume_prompt(mut ui: Screen, mut t: Terminal, selected: Choice) needs { Runtime } fails { Problem } {
+    if !ui.active.is_empty() || !ui.queued.is_empty() || ui.probing { fail problem("stop current work before switching sessions") }
+    if selected.category == "Chat" {
+        load_prompt_chat(mut ui,mut t,selected.value)?
+        reset_prompt_totals(mut ui,mut t)
+    } else { show_proof_record(mut ui,mut t,selected.value)? }
+}
+
+priv fn recent_prompt(mut ui: Screen, mut t: Terminal, index: u64, pins: bool = true) needs { Runtime } fails { Problem } {
+    let items = session_choices()?
+    if pins { items = pinned_choices("Sessions",move items) }
+    if index >= items.len() { fail problem("no session in this slot. Use Ctrl-X L to see saved sessions") }
+    resume_prompt(mut ui,mut t,items[index])?
+}
+
+priv fn named_prompt(mut ui: Screen, mut t: Terminal, id: str) needs { Runtime } fails { Problem } {
+    let value = id.strip_suffix(".jsonl") ?? id.clone()
+    if value.starts_with("tui-") && valid_chat_name(value) && exists("${configuration()}/chats/$value.jsonl") {
+        resume_prompt(mut ui,mut t,Choice { title:"",value,category:"Chat" })?
+    } else { resume_prompt(mut ui,mut t,Choice { title:"",value,category:"Proof" })? }
+}
+
+priv fn prompt_mode(value: str) -> str fails { Problem } {
+    match value.lower() {
+        "chat" => "Chat", "prove" => "Prove", "check" => "Check",
+        _ => fail problem("choose prove, chat or check"),
+    }
+}
+
+priv fn start_prompt(mut ui: Screen, mut t: Terminal, cli: Cli) needs { Runtime } fails { Problem } {
+    let chosen = has(cli,"mode") || has(cli,"prompt") || has(cli,"continue") || has(cli,"session-id")
+    if chosen && has(cli,"browse") { fail problem("use --browse separately from prompt options") }
+    if has(cli,"continue") && has(cli,"session-id") { fail problem("choose --continue or --session-id") }
+    ui.compose = chosen || (!has(cli,"browse") && !has(cli,"problems"))
+    ui.prompt.streaming = has(cli,"stream")
+    // A fresh managed installation can check the welcome example immediately.
+    // Preserve existing projects, historical sessions and explicit catalog runs.
+    let setup = ui.prompt.inspector.setup
+    if ui.compose && cli.args.is_empty() && !has(cli,"cwd") && !has(cli,"continue") && !has(cli,"session-id") &&
+       setup.managed && !setup.mathlib && env("PROVER_LEAN_DIR").is_empty() {
+        t.opts.standard = true
+        t.opts.preamble = std_header()
+    }
+    // Only the explicit flag overrides a file's own Lake project.
+    ui.prompt.inspector.standard = has(cli,"stdlib")
+    if !cli.args.is_empty() { open_source(mut ui,cli.args[0],opt(cli,"against"))? }
+    if has(cli,"continue") { recent_prompt(mut ui,mut t,0,false)? }
+    if has(cli,"session-id") { named_prompt(mut ui,mut t,opt(cli,"session-id"))? }
+    if has(cli,"mode") { set_prompt_mode(mut ui,t,prompt_mode(opt(cli,"mode"))?)? }
+    if has(cli,"prompt") {
+        let draft = clean_text(opt(cli,"prompt"))?.replace("\t","    ").replace("\r\n","\n")
+        if draft.len() > 262144 { fail problem("prompt too long") }
+        input_line(mut ui,draft)
+        ui.notice = "Review the draft and press Enter to submit"
+    }
+}

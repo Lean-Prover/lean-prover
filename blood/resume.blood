@@ -103,7 +103,7 @@ priv fn summarize_branch(p: Project, opts: Options, mut run: Run, signals: RunSi
     if !(allowed.stop is .None) { run.budget.stop = allowed.stop; return "" }
     let before = run.budget
     run.events.push(object([("event", string("branch_summary_start"))]))
-    publish_events(mut run.events, opts)
+    publish_events(mut run.events, opts, signals)
     let raw = complete_at(p.dir, p.timeout, r, prompt, mut run.budget, system, allowed.ceiling, [], false, signals) ?? ""
     let value = clean_text(raw) ?? ""
     let summary = if value.starts_with("[LLM error") { "" } else { excerpt(value, 4000) }
@@ -111,7 +111,7 @@ priv fn summarize_branch(p: Project, opts: Options, mut run: Run, signals: RunSi
     count_progress(signals, usage)
     let event = object([("event", string("branch_summary")), ("available", boolean(!summary.is_empty()))])
     run.events.push(merged(event, usage_fields(opts, usage)))
-    publish_events(mut run.events, opts)
+    publish_events(mut run.events, opts, signals)
     summary
 }
 

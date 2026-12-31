@@ -1,0 +1,116 @@
+// Discovery runs on the same cancellable worker as proofs. Results update
+// the picker only while it owns the request. No key material enters the UI.
+namespace prover
+
+priv struct ProbeTask {
+    action: str, route: Option<Route> = .None, file: Option<FileSnapshot> = .None,
+    timeout: u64 = 600, context: str = "",
+}
+priv struct ProbeReply {
+    action: str, provider: str = "", scope_id: str = "", status: str = "", models: Vec<str> = [],
+    local: Vec<Connection> = [], error: str = "", checker: CheckerTest = CheckerTest {},
+    checked: Option<Run> = .None,
+}
+
+priv fn begin_probe(mut ui: Screen, action: str, route: Option<Route> = .None,
+                    file: Option<FileSnapshot> = .None, timeout: u64 = 600) fails { Problem } {
+    if !ui.active.is_empty() || !ui.queued.is_empty() || ui.probing {
+        fail problem("wait for current work or stop it first")
+    }
+    let context = if action == "verify" { ui.prompt.inspector.setup.context.clone() } else { "" }
+    ui.probe = .Some(ProbeTask { action: action.clone(), route: route.clone(), file:file.clone(), timeout, context })
+    ui.probing = true
+    ui.stopping = false
+    ui.prompt.activity = match action {
+        "file" => "Checking file with Lean 4", "verify" => "Testing Lean 4", "detect" => "Detecting local servers",
+        "models" => "Listing models", _ => "Testing provider",
+    }
+    ui.notice = if action == "verify" { "Checker self-test running   ·   /status" }
+                else { "${ui.prompt.activity}…   Esc to cancel" }
+}
+
+priv fn run_probe(request: ProbeTask, signals: RunSignals) -> ProbeReply needs { Runtime } {
+    let out = ProbeReply { action: request.action.clone() }
+    if request.action == "verify" {
+        out.checker = test_checker(60,signals,request.context)
+        return out
+    }
+    try {
+        if request.action == "file" && request.file is .Some(item) {
+            if signals.stop.load(.Acquire) != 0 { return out }
+            out.checked = .Some(check_preview(item,request.timeout)?)
+        } else if request.action == "detect" {
+            out.local = detect_connections(signals)?
+            if out.local.is_empty() { fail problem("no local endpoints configured") }
+        } else if request.route is .Some(r) {
+            out.provider = r.name.clone()
+            out.scope_id = endpoint_scope(r)
+            if request.action == "models" {
+                out.models = list_models(r,10,false,signals)?
+                if out.models.is_empty() { fail problem("${r.name} listed no models. Press i to enter an ID") }
+            } else {
+                let result = probe_connection(r,false,request.action=="live",signals)?
+                out.status = connection_summary(result)
+            }
+        }
+    } catch {
+        Problem { message } => { out.error = message.clone() },
+    }
+    out
+}
+
+priv fn finish_probe(mut ui: Screen, result: ProbeReply) {
+    ui.active = []
+    ui.probing = false
+    if result.action == "file" { finish_preview(mut ui,result); return }
+    if result.action == "verify" {
+        let diagnosis = result.checker.clone()
+        if ui.stopping {
+            diagnosis.ok = false
+            diagnosis.status = "cancelled"
+            diagnosis.reason = "Checker test cancelled."
+        }
+        ui.stopping = false
+        ui.notice = "Checker self-test  ·  ${diagnosis.status}   /status"
+        ui.prompt.inspector.diagnostic = move diagnosis
+        ui.prompt.inspector.current_case = 0
+        if ui.prompt.inspector.tab == "Status" { ui.prompt.inspector.offset = 0 }
+        return
+    }
+    if ui.stopping || (ui.focus != .Providers && ui.focus != .Discovered) {
+        ui.stopping = false
+        ui.notice = "Provider request cancelled"
+        return
+    }
+    if !result.error.is_empty() {
+        let kind = connection_problem(result.error)
+        ui.notice = if ui.focus == .Providers && kind == "auth_required" {
+            "Error: ${result.provider} needs a valid API key. Press s to enter it privately or S for the keyring."
+        } else if result.action == "models" && kind == "unsupported" {
+            "Error: Model listing is unavailable. Press i to enter a model ID."
+        } else { "Error: ${result.error}" }
+        return
+    }
+    if result.action == "detect" || result.action == "models" { ui.prompt.filter = ""; ui.prompt.filtering = false }
+    if result.action == "detect" {
+        ui.profiles = [text(entry.provider, "name") for entry in result.local]
+        ui.provider_rows = [connection_summary(entry) for entry in result.local]
+        ui.profile = for i in 0..result.local.len() { if result.local[i].ok { break i } } else { 0u64 }
+        show_provider_rows(mut ui)
+        ui.notice = "Local servers   Enter lists models using your configured key."
+    } else if result.action == "models" {
+        ui.provider = result.provider.clone()
+        ui.model_scope = result.scope_id.clone()
+        ui.profile = 0
+        ui.profiles = result.models.clone()
+        ui.provider_rows = result.models.clone()
+        ui.focus = .Discovered
+        show_provider_rows(mut ui)
+    } else { ui.notice = result.status.clone() }
+}
+
+priv fn check_picker_endpoint(ui: Screen, route: Route) fails { Problem } {
+    if !ui.model_scope.is_empty() && endpoint_scope(route) != ui.model_scope {
+        fail problem("provider endpoint changed. Reopen the model list")
+    }
+}

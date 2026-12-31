@@ -1,0 +1,133 @@
+// A read-only view of a draft or a difference already computed by the
+// prover. Opening this view neither calls Lean nor changes any source file.
+namespace prover
+
+priv struct ProofChange { label: str = "", patch: str = "" }
+priv struct DiffLine { left: str, right: str = "", tone: str = "body", paired: bool = false }
+priv struct DiffView {
+    change: ProofChange = ProofChange {}, rows: Vec<DiffLine> = [], offset: u64 = 0,
+    split: bool = true, width: u64 = 0, added: u64 = 0, removed: u64 = 0,
+}
+
+priv fn proof_change(run: Run, opts: Options) -> ProofChange {
+    let code = if outcome(run) == "verified" { run.proof.clone() } else { run.best.clone() }
+    if code.is_empty() { return ProofChange {} }
+    let .Ok(reference) = (try proof_reference(run.statement,opts.preamble)) else { return ProofChange {} }
+    if digest(reference) != run.reference_sha256 { return ProofChange {} }
+    let label = if outcome(run) == "verified" { "Verified proof" } else { "Best attempt  ·  unverified" }
+    ProofChange { label, patch: diff("Proof.lean",reference,code) }
+}
+
+priv fn open_diff(mut ui: Screen) fails { Problem } {
+    let change = ui.prompt.change.clone()
+    if !ui.line.trim().is_empty() {
+        let (sig, body) = inline_check(ui.line)?
+        let after = "$sig\n  ${body.replace("\n","\n  ")}\n"
+        let patch = diff("Draft.lean","$sig\n  sorry\n",after)
+        change = ProofChange { label:"Draft  ·  unverified",patch }
+    }
+    if change.patch.is_empty() { fail problem("no changes to show. Use Ctrl-X D on a theorem with a proof") }
+    if change.patch.len() > 524288 { fail problem("diff exceeds 512 KiB") }
+    ui.prompt.review = DiffView { change }
+    ui.notice = ""
+}
+
+priv fn diff_pair(mut view: DiffView, left: str, right: str, changed: bool, width: u64) {
+    let a = screen_lines(left,width)
+    let b = screen_lines(right,width)
+    for i in 0..std.num.max(a.len(),b.len()) {
+        view.rows.push(DiffLine { left:a.get(i) ?? "",right:b.get(i) ?? "",paired:true,
+                                  tone:if changed { "changed" } else { "body" } })
+    }
+}
+
+priv fn layout_diff(mut view: DiffView, width: u64) {
+    if view.width == width { return }
+    view.width = width
+    view.rows = []
+    let split = view.split && width >= 86
+    let col = (width-7)/2
+    let rows = screen_text(view.change.patch).lines()
+    view.added = 0
+    view.removed = 0
+    let i = 0u64
+    while i < rows.len() {
+        let line = rows[i]
+        if i < 2 || line.starts_with("@@") {
+            view.rows.push(DiffLine { left:line.clone(),tone:if i < 2 { "muted" } else { "accent" } })
+            i += 1
+            continue
+        }
+        if split {
+            if line.starts_with("-") || line.starts_with("+") {
+                let first = i
+                while i < rows.len() && rows[i].starts_with("-") { i += 1 }
+                let plus = i
+                while i < rows.len() && rows[i].starts_with("+") { i += 1 }
+                view.removed += plus-first
+                view.added += i-plus
+                for j in 0..std.num.max(plus-first,i-plus) {
+                    let a = if first+j < plus { rows[first+j].clone() } else { "" }
+                    let b = if plus+j < i { rows[plus+j].clone() } else { "" }
+                    diff_pair(mut view,a,b,true,col)
+                }
+                continue
+            }
+            diff_pair(mut view,line,line,false,col)
+        } else {
+            let tone = "body"
+            if line.starts_with("-") { tone = "error"; view.removed += 1 }
+            if line.starts_with("+") { tone = "success"; view.added += 1 }
+            for s in screen_lines(line,width-4) { view.rows.push(DiffLine { left:s.clone(),tone:tone.clone() }) }
+        }
+        i += 1
+    }
+}
+
+priv fn diff_key(mut view: DiffView, key: Key, code: str, rows: u64) {
+    let step = rows-std.num.min(rows,6)
+    let last = view.rows.len()-std.num.min(step,view.rows.len())
+    let action = if code == "Mouse" && key.value.starts_with("[<64;") { "Up" }
+                 else if code == "Mouse" && key.value.starts_with("[<65;") { "Down" } else { code.clone() }
+    match action {
+        "q" | "Escape" | "Ctrl-C" => { view = DiffView {} },
+        "v" => { view.split = !view.split; view.width = 0 },
+        "j" | "Down" => { view.offset = std.num.min(last,view.offset+1) },
+        "k" | "Up" => { view.offset -= std.num.min(view.offset,1) },
+        "PageDown" => { view.offset = std.num.min(last,view.offset+step) },
+        "PageUp" => { view.offset -= std.num.min(view.offset,step) },
+        "Home" | "g" => { view.offset = 0 },
+        "End" | "G" => { view.offset = last },
+        _ => {},
+    }
+}
+
+priv fn draw_diff(mut frame: PromptCanvas, mut ui: Screen, t: Terminal) {
+    let width = ui.cols
+    layout_diff(mut ui.prompt.review,width)
+    let h = ui.rows-6
+    let size = ui.prompt.review.rows.len()
+    let first = std.num.min(ui.prompt.review.offset,size-std.num.min(h,size))
+    ui.prompt.review.offset = first
+    let view = ui.prompt.review
+    let col = (width-7)/2
+    let split = view.split && width >= 86
+    let mode = if split { "Split" } else { "Unified" }
+    let count = "+${view.added}  -${view.removed}"
+    draw(mut frame,ui,t,2,3,width-4,"accent","Diff  ·  ${view.change.label}   $count")
+    if split {
+        let files = !ui.prompt.file.name.is_empty()
+        draw(mut frame,ui,t,3,3,col,"section",if files { "Reference" } else { "Original" })
+        draw(mut frame,ui,t,3,col+6,col,"section",if files { "Source" } else { "Proposed" })
+    }
+    for i in 0..std.num.min(h,size-first) {
+        let row = view.rows[first+i]
+        if row.paired {
+            draw(mut frame,ui,t,i+4,3,col,if row.tone == "changed" { "error" } else { "body" },row.left)
+            draw(mut frame,ui,t,i+4,col+4,1,"border","│")
+            draw(mut frame,ui,t,i+4,col+6,col,if row.tone == "changed" { "success" } else { "body" },row.right)
+        } else { draw(mut frame,ui,t,i+4,3,width-4,row.tone,row.left) }
+    }
+    let hint = if width >= 86 { "$mode   v switch view   ↑↓ scroll   esc close   ·   read only" } else { "↑↓ scroll   esc close" }
+    draw(mut frame,ui,t,ui.rows-1,3,width-4,"muted","$hint   ${first+1}/$size")
+}

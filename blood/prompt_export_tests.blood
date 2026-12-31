@@ -1,0 +1,71 @@
+namespace prover
+
+test "conversation export ignores undo, drafts, route secrets, raw records and internal controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let t = branch_terminal_fixture()
+            let ui = prompt_test_screen()
+            assert (try transcript_choices(ui)).is_err()
+            branch_reply(mut ui,mut t,"Visible α","by trivial\n\x60\x60\x60\n<img src='remote'>")?
+            branch_reply(mut ui,mut t,"hidden question","hidden answer")?
+            change_chat(mut ui,t,"undo")?
+            input_line(mut ui,"draft-only")
+            ui.prompt.inspector.record = object([("private",string("record-only"))])
+            post(mut ui,"Unsafe terminal","\x1b]52;c;example\x07")
+            for json in [true,false] {
+                let data = visible_transcript(ui,json)?
+                assert data.contains("Visible α") && data.contains("by trivial")
+                assert !data.contains("hidden question") && !data.contains("hidden answer") && !data.contains("draft-only")
+                assert !data.contains("record-only") && !data.contains("localhost") && !data.contains("52;c;")
+                if json {
+                    let result = parse(data)?
+                    assert !flag(result,"authoritative") && elements(field(result,"messages"))?.len() == 3
+                } else { assert data.contains("\n    <img") && data.contains("\n    \x60\x60\x60") }
+            }
+            prompt_press(mut ui,mut t,"\x18x")?
+            assert ui.prompt.picker.name == "Export conversation" && ui.prompt.picker.items.len() == 4
+            prompt_press(mut ui,mut t,"Save JSON\r")?
+            assert ui.line == "/transcript lean-session.json" && ui.prompt.stash[0].line == "draft-only"
+            let dest = "${dir.path()}/conversation.json"
+            save_transcript(mut ui,dest)?
+            assert (try save_transcript(mut ui,dest)).is_err()
+            assert (try save_transcript(mut ui,"${dir.path()}/unsafe.exe")).is_err()
+            assert read(dest)? == visible_transcript(ui,true)?
+            transcript_action(mut ui,"copy-md")?
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\x1b]52;c;")
+        }
+    }
+}
+
+test "chat rename is a display preference and never rewrites a saved conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = branch_terminal_fixture()
+            ui.prompt.mode = "Chat"
+            branch_reply(mut ui,mut t,"Question","Answer")?
+            prompt_press(mut ui,mut t,"/name Short name\r")?
+            assert ui.prompt.title == "Short name" && !exists("${dir.path()}/tui.json")
+            prompt_press(mut ui,mut t,"\x18n")?
+            t.opts.record = true
+            branch_reply(mut ui,mut t,"Original question","Answer")?
+            let chat = ui.prompt.chat.clone() ?? fail problem("no saved chat")
+            let prior = read(chat.path)?
+            save_preference("hide_sidebar",boolean(true))?
+            rename_chat(mut ui,"A new title")?
+            assert read(chat.path)? == prior && flag(tui_preferences(),"hide_sidebar")
+            assert prompt_chats()?[0].title == "A new title"
+            named_prompt(mut ui,mut t,chat.name)?
+            assert ui.prompt.title == "A new title"
+            assert (try rename_chat(mut ui,"x\ny")).is_err()
+            assert (try rename_chat(mut ui,"a".repeat(257))).is_err()
+            assert read(chat.path)? == prior
+        }
+    }
+}

@@ -7,6 +7,12 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if not __package__:
+    sys.path.insert(0, str(HERE.parent))
+
+from agent.proofkit.modules import FileRevision
+from agent.proofkit.report import _same
+from agent.sdk import matches_theorem_reply
 
 
 def _target(name):
@@ -32,12 +38,12 @@ def _compare(mcp, rpc, sources):
     if tools != sorted(rpc["tools"]) or len(set(tools)) != len(tools) or "check_file" not in tools:
         raise ValueError("tool catalogs disagree or lack check_file")
     checks = [{k: v for k, v in reply["check"].items() if k != "seconds"} for reply in (mcp, rpc)]
-    if checks[0] != checks[1]:
+    if not _same(*checks):
         raise ValueError("MCP and RPC proof reports disagree")
     check = checks[0]
     if (check["file"], check["spec"]) != tuple(sources) or check["receipt"]["sha256"] != sources:
         raise ValueError("receipt does not match the input files")
-    verified = check["ok"] is True and check["replayed"] is True and check["findings"] == []
+    verified = matches_theorem_reply(check, sources[check["file"]], sources[check["spec"]])
     if any(reply["verified"] is not verified for reply in (mcp, rpc)):
         raise ValueError("reported verification does not match the evidence")
     return {"protocol": mcp["protocol"], "tools": tools, "verified": verified, "check": check}
@@ -45,17 +51,18 @@ def _compare(mcp, rpc, sources):
 
 def compare(path, against, node_client):
     path, against = _target(path), _target(against)
-    if path.samefile(against):
-        raise ValueError("use a separate trusted specification")
+    source, reference = FileRevision.capture(path), FileRevision.capture(against)
+    source.require_separate(reference)
+    before = {str(item.real): hashlib.sha256(item.data).hexdigest() for item in (source, reference)}
 
-    def digests():
-        return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (path, against)}
+    def checked(command):
+        result = _run(command, path, against)
+        if not source.current() or not reference.current():
+            raise ValueError("source changed during comparison")
+        return result
 
-    before = digests()
-    mcp = _run([sys.executable, str(HERE / "mcp" / "check.py")], path, against)
-    rpc = _run(["node", str(node_client)], path, against)
-    if digests() != before:
-        raise ValueError("source changed during comparison")
+    mcp = checked([sys.executable, str(HERE / "mcp" / "check.py")])
+    rpc = checked(["node", str(node_client)])
     return _compare(mcp, rpc, before)
 
 

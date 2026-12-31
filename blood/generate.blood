@@ -37,7 +37,7 @@ priv fn synth_data(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Pr
     let runs = prove_group(seeds, opts, numeric(cli, "parallel", 1, 16)?)
     let errors = 0u64
     for run in runs {
-        let ok = !run.proof.is_empty()
+        let ok = outcome(run) == "verified"
         let row = object([("statement", string(run.statement)), ("proof", optional_string(run.proof)),
                           ("proved", boolean(ok)), ("steps", number(run.budget.calls)),
                           ("tokens", number(run.budget.input+run.budget.output)),
@@ -122,9 +122,9 @@ priv fn model_search(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
     for item in problems {
         let id = text(item, "id")
         let run = prove(text(item, "statement"), opts, id)
-        let ok = !run.proof.is_empty()
+        let ok = outcome(run) == "verified"
         let diagnostics = 0u64
-        let goals = if ok || run.refutation.is_object() { 0u64 } else { run.goals.count("⊢") }
+        let goals = if ok || outcome(run) == "refuted" { 0u64 } else { run.goals.count("⊢") }
         if ok { solved += 1 }
         else if !run.error.is_empty() { errors += 1; diagnostics = 1; std.sys.Stdio.eprintln("$id: ${run.error}") }
         else {
@@ -142,7 +142,7 @@ priv fn model_search(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
         }
         let proof = if ok { training_statement(run.proof).tactic } else { "" }
         rows.push(object([("id", string(id)), ("proved", boolean(ok)), ("proof", string(proof)),
-                          ("false", boolean(run.refutation.is_object())), ("error", string(run.error)),
+                          ("false", boolean(outcome(run) == "refuted")), ("error", string(run.error)),
                           ("diag_count", number(diagnostics)), ("goal_count", number(goals))]))
     }
     write_mode(out, "${std.json.encode(rows)}\n", 384)?

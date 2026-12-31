@@ -1,0 +1,170 @@
+// Local discovery makes anonymous model-list requests to known loopback URLs.
+// It never chooses a model, executes tools or sends project text.
+namespace prover
+
+@derive(std.Json)
+priv struct Connection {
+    provider: std.json.Value, models: Vec<str> = [], status: str = "unavailable",
+    elapsed_ms: u64 = 0, model: str = "", completion: str = "skipped", ok: bool = false,
+}
+
+priv fn connection_problem(message: str) -> str {
+    if contains_any(message, ["HTTP 401", "HTTP 403", "API_KEY", "configure an API key"]) { return "auth_required" }
+    if message.contains("keyring") || message.contains("secret-tool") { return "keyring_unavailable" }
+    if message.contains("HTTP 404") { return "unsupported" }
+    if message.contains("HTTP 429") { return "rate_limited" }
+    if message.contains("timed out") { return "timeout" }
+    if contains_any(message, ["JSON", "array"]) { return "invalid_response" }
+    "unavailable"
+}
+
+priv fn connection_hint(status: str) -> str {
+    match status {
+        "auth_required" => "Check the API key with providers key NAME.",
+        "keyring_unavailable" => "Check secret-tool and unlock the desktop keyring.",
+        "unsupported" => "Model discovery is unavailable. Enter an ID manually.",
+        "empty" => "Load a model on the server or enter its ID manually.",
+        "not_listed" => "That model was not listed. Check its exact ID.",
+        "rate_limited" => "Wait for the provider's request limit to reset.",
+        "invalid_response" => "Check the API format and path.",
+        "timeout" => "The server did not respond in time.",
+        "ok" => "",
+        _ => "Check the server, port and API path.",
+    }
+}
+
+priv fn probe_connection(r: Route, anonymous: bool, live: bool, signals: RunSignals = RunSignals {})
+    -> Connection needs { Runtime } fails { Problem } {
+    if enabled("PROVER_NO_MODEL") { fail problem("model access is disabled") }
+    if client_provider(wire_name(r)) { fail problem("choose an HTTP provider") }
+    if live && anonymous { fail problem("local detection cannot send prompts") }
+    if live || !r.model.is_empty() { provider_model(r.model)? }
+    let start = std.sys.Clock.now()
+    let result = Connection { provider: public_route(r), model: r.model.clone() }
+    match try list_models(r, if anonymous { 2 } else { 8 }, anonymous, signals) {
+        .Ok(ids) => {
+            result.status = if ids.is_empty() { "empty" }
+                            else if !r.model.is_empty() && !ids.contains(r.model) { "not_listed" } else { "ok" }
+            result.models = ids.clone()
+        },
+        .Err(e) => { result.status = connection_problem(e.message) },
+    }
+    result.ok = result.status == "ok"
+    // Listing models is optional. A manually supplied ID may still accept a completion.
+    if live {
+        let budget = Budget {}
+        let prompt = "Reply with OK."
+        let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let probe = Route { thinking: "off", ..r.clone() }
+        match try complete_at(dir, 30, probe, prompt, mut budget, "Test the API.", .Some(64), [], false, signals) {
+            .Ok(answer) => { result.completion = if answer.trim().is_empty() { "empty" } else { "ok" } },
+            .Err(e) => { result.completion = connection_problem(e.message) },
+        }
+        result.ok = result.completion == "ok"
+    }
+    result.elapsed_ms = (std.sys.Clock.now()-start)/1000000
+    result
+}
+
+priv fn local_candidates() -> Vec<Route> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = ["ollama", "lmstudio", "llama.cpp", "vllm"]
+    names.append_move(provider_names()?)
+    let tried = Set.new<str>()
+    let routes: Vec<Route> = []
+    for name in names {
+        if (try provider_identifier(name)).is_err() { continue }
+        let .Ok(r) = (try provider_route(name, "", true)) else { continue }
+        if !r.local || !local_url(r.base) || !tried.insert(r.base.clone()) { continue }
+        routes.push(r.clone())
+        if routes.len() == 16 { break }
+    }
+    routes
+}
+
+priv fn detect_connections(signals: RunSignals = RunSignals {}) -> Vec<Connection> needs { Runtime } fails { Problem } {
+    let results: Vec<Connection> = []
+    for r in local_candidates()? {
+        if signals.stop.load(.Acquire) != 0 { break }
+        results.push(probe_connection(r, true, false, signals)?)
+    }
+    results
+}
+
+priv fn connection_summary(result: Connection) -> str {
+    let extra = if result.completion == "skipped" { "" } else { "  completion ${result.completion}" }
+    let hint = if result.ok { "" } else {
+        connection_hint(if result.completion == "skipped" { result.status.clone() } else { result.completion.clone() })
+    }
+    let title = "${text(result.provider, "name")}  ${text(result.provider, "origin")}  ${result.elapsed_ms} ms"
+    "$title  discovery ${result.status} (${result.models.len()} models)$extra  $hint".trim()
+}
+
+priv fn wizard_answer(mut input: Input, prompt: str) -> str needs { std.sys.Stdio } fails { Problem } {
+    put_line(prompt)?
+    let .Some(line) = next_line(mut input, 512)? else { return "" }
+    if line.len() > 512 { fail problem("input is too long") }
+    let .Ok(value) = try line.to_str() else { fail problem("expected UTF-8") }
+    value.trim()
+}
+
+priv fn setup_provider(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if has(cli, "json") { fail problem("setup is interactive. Use detect, test and use for JSON") }
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    let offline = has(cli, "offline") || enabled("PROVER_OFFLINE")
+    let name = cli.args.get(1) ?? ""
+    if name.is_empty() {
+        put_line("Looking for local servers. No keys or prompts are sent.")?
+        let results = detect_connections()?
+        for i in 0..results.len() { put_line("  ${i+1}  ${connection_summary(results[i])}")? }
+        if results.is_empty() { fail problem("no loopback endpoints configured") }
+        let number = wizard_answer(mut input, "Choose a local server number, or press Enter to cancel.")?
+        if number.is_empty() { return 0 }
+        name = text(results[natural(number, "server number", results.len())?-1].provider, "name")
+    }
+    let server = provider_route(name, "", offline)?
+    let result = probe_connection(server, false, false)?
+    put_line(connection_summary(result))?
+    for i in 0..result.models.len() { put_line("  ${i+1}  ${result.models[i]}")? }
+    let answer = wizard_answer(mut input, "Choose a model number or type its ID. Press Enter to cancel.")?
+    if answer.is_empty() { return 0 }
+    let index = std.num.parse_u64(answer) ?? 0
+    let id = if index > 0 && index <= result.models.len() { result.models[index-1].clone() } else { answer.clone() }
+    provider_model(id)?
+    let r = provider_route(name, id, offline)?
+    let reply = wizard_answer(mut input, "Send one short completion to $id at ${origin_of(r.base)}? Charges may apply. [y/N]")?.lower()
+    if reply == "y" || reply == "yes" {
+        let live = probe_connection(r, false, true)?
+        put_line(connection_summary(live))?
+        if !live.ok { return 1 }
+    }
+    let select = wizard_answer(mut input, "Save $name / $id as the active model? [y/N]")?.lower()
+    if select == "y" || select == "yes" {
+        activate_provider(name, id)?
+        put_line("Selected $name model $id")?
+    }
+    0
+}
+
+priv fn connection_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if enabled("PROVER_NO_MODEL") { fail problem("model access is disabled") }
+    if cli.args[0] == "setup" { return setup_provider(cli)? }
+    let detect = cli.args[0] == "detect"
+    let results: Vec<Connection> = if detect { detect_connections()? } else {
+        let r = provider_route(cli.args[1], opt(cli, "model"), has(cli, "offline") || enabled("PROVER_OFFLINE"))?
+        require_endpoint(cli, r)?
+        if has(cli, "live") && r.model.is_empty() { fail problem("use --model ID with --live") }
+        [probe_connection(r, false, has(cli, "live"))?]
+    }
+    let ok = results.any({ entry => entry.ok })
+    if has(cli, "json") {
+        let result = if detect { object([("ok", boolean(ok)), ("local", boolean(true)), ("results", encode(results))]) }
+                     else { encode(results[0]) }
+        put_line(result.encode())?
+    } else {
+        for result in results {
+            put_line(connection_summary(result))?
+            for id in result.models { put_line("  $id")? }
+        }
+    }
+    if ok { 0 } else { 1 }
+}

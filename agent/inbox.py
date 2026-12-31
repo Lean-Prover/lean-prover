@@ -96,6 +96,8 @@ def _inbox(directory: Path, turn: str | None, wait: int) -> dict:
 def _search(brief, mode, attempts, seeds, answered):
     """Only explicit CLI options can supply tactics. The brief identifies the saved gap."""
     from . import sdk
+    from .check import verified_reply
+    from .proofkit import digest
 
     path, base, line = (brief.get(k) for k in ("path", "base_sha256", "line"))
     if (not isinstance(path, str) or not path.endswith(".lean") or Path(path).is_absolute()
@@ -124,7 +126,9 @@ def _search(brief, mode, attempts, seeds, answered):
     patch = {"path": path, "base_sha256": base, "source": trial["source"]}
     review = call("review_patch", patch)
     check = review["check"]
-    if (review.get("ok") is not True or check.get("ok") is not True or check.get("replayed") is not True
+    proposal_hash = digest(patch["source"])
+    if (review.get("ok") is not True or not verified_reply(check, proposal_hash, base)
+            or review.get("sha256") != proposal_hash
             or review.get("written") is not False or review.get("base_sha256") != base
             or review.get("source") != patch["source"]):
         return None, {**outcome, "error": "file did not pass review with kernel replay", "check": check}

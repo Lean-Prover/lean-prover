@@ -1,0 +1,67 @@
+namespace prover
+
+test "chat streaming supports deltas, buffered JSON, usage and terminal failure events" {
+    let b = Budget {}
+    let data = r#"data: {"choices":[{"delta":{"role":"assistant"}}]}
+
+data: {"choices":[{"delta":{"content":"Lean "}}]}
+
+data: {"choices":[{"delta":{"content":"4"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}
+
+data: [DONE]
+"#
+    assert stream_text("openai",data,mut b)? == "Lean 4" && b.input == 12 && b.output == 4
+    assert (try stream_text("openai",data.replace("data: [DONE]",""),mut b)).is_err()
+    assert (try stream_text("openai",data.replace("stop","length"),mut b)).is_err()
+    assert (try stream_text("ollama","data: not-json\n\ndata: [DONE]",mut b)).is_err()
+    assert stream_text("ollama",r#"{"choices":[{"message":{"content":"no stream"}}]}"#,mut b)? == "no stream"
+    let responses = r#"event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"answer"}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":6}}}
+"#
+    assert stream_text("responses",responses,mut b)? == "answer"
+    assert (try stream_text("responses",responses.replace("completed","failed"),mut b)).is_err()
+    assert (try stream_text("responses",responses.replace("response.completed","response.output_text.done"),mut b)).is_err()
+    let claude = r#"data: {"type":"message_start","message":{"usage":{"input_tokens":7}}}
+
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"ignored"}}
+
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":8}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}
+
+data: {"type":"message_stop"}
+"#
+    let usage = Budget {}
+    assert stream_text("anthropic",claude,mut usage)? == "a"
+    assert usage.input == 7 && usage.output == 9
+    assert (try stream_text("anthropic",claude.replace("end_turn","max_tokens"),mut b)).is_err()
+    assert (try stream_text("anthropic",claude.replace("message_stop","error"),mut b)).is_err()
+}
+
+test "chat preview waits for complete event boundaries across writes and removes private files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ui = prompt_test_screen()
+        let path = scratch(tmp.path())?
+        ui.prompt.live = StreamView { dir: path.clone(), stream: TextStream { wire:"openai" } }
+        let a = "data: {\"choices\":[{\"delta\":{\"content\":\"α\"}}]}\r\n\r\n"
+        let later = "data: {\"choices\":[{\"delta\":{\"content\":\"β\"}}]}"
+        save("$path/stream","$a$later")?
+        live_text(mut ui.prompt.live)
+        assert ui.prompt.live.stream.body == "α"
+        save("$path/stream","$a$later\n\ndata: [DONE]\n\n")?
+        live_text(mut ui.prompt.live)
+        assert ui.prompt.live.stream.body == "αβ" && ui.prompt.live.stream.complete
+        assert ui.prompt.posts.is_empty()
+        close_stream(mut ui)
+        assert !exists(path) && ui.prompt.live.stream.body.is_empty()
+    }
+}

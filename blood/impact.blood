@@ -15,7 +15,7 @@ priv fn config_files(root: str) -> Vec<str> needs { std.sys.Fs } {
 priv fn stamp(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail problem("missing $path. Run lake build first") }
     if !(st.kind is .File) || absolute(path)? != path { fail problem("expected a regular file without symlinks: $path") }
-    "${path.len()}:$path ${st.inode} ${st.len} ${st.modified.ns} ${st.changed.ns}\n"
+    "${path.len()}:$path ${st.dev} ${st.inode} ${st.len} ${st.modified.ns} ${st.changed.ns}\n"
 }
 
 priv fn fingerprint(root: str) -> str needs { std.sys.Fs } fails { Problem } {
@@ -27,6 +27,7 @@ priv fn fingerprint(root: str) -> str needs { std.sys.Fs } fails { Problem } {
         let base = file.strip_suffix(".olean") ?? ""
         files.push("$root/.lake/build/ir/$base.setup.json")
         files.push("$lib/$file")
+        if exists("$lib/$base.ir") { files.push("$lib/$base.ir") }
         for ext in ["server", "private"] {
             if exists("$lib/$file.$ext") { files.push("$lib/$file.$ext") }
         }

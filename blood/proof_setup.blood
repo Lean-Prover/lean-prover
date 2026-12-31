@@ -1,0 +1,226 @@
+// A live check exercises the normal proof search path with a fixed public
+// statement and a bounded response vocabulary. No user project is loaded.
+namespace prover
+
+@derive(std.Json)
+priv struct SetupProof {
+    verified: bool = false, seed_rejected: bool = false, target_matched: bool = false,
+    audited: bool = false, replayed: bool = false, provider: std.json.Value = .Null,
+    model: str = "", model_calls: u64 = 0, tokens: u64 = 0, replies_rejected: u64 = 0,
+    proof: str = "", source_sha256: str = "", reference_sha256: str = "", usage_known: bool = true,
+}
+
+@derive(std.Json)
+priv struct ProofSetup {
+    ok: bool = false, status: str = "blocked", reason: str = "", installation: str = "unchanged",
+    checker: CheckerTest = CheckerTest {}, live: bool = false, local: bool = false, proof: SetupProof = SetupProof {},
+    certificate: str = "",
+}
+
+priv fn setup_route(cli: Cli) -> Route needs { Runtime } fails { Problem } {
+    if enabled("PROVER_NO_MODEL") { fail problem("PROVER_NO_MODEL disables the live proof test.") }
+    let selected = cli.clone()
+    selected.command = "prove"
+    if route(selected)? is .Some(r) {
+        if client_provider(wire_name(r)) { fail problem("Choose an HTTP model provider for the live proof test.") }
+        let _ = provider_model(r.model)?
+        return r.clone()
+    }
+    // Never contact a hosted provider or choose between models implicitly.
+    if !has(cli,"offline") && !enabled("PROVER_OFFLINE") {
+        fail problem("Select a provider and model with --provider NAME --model ID, or use --offline for local detection.")
+    }
+    let (candidate,reason) = local_setup_route()?
+    let .Some(r) = candidate else { fail problem(reason) }
+    r.clone()
+}
+
+// Anonymous detection ignores active profiles, task routes and hosted defaults.
+// The discovery result itself is never written to the user's configuration.
+priv fn local_setup_route() -> (Option<Route>,str) needs { Runtime } fails { Problem } {
+    if enabled("PROVER_NO_MODEL") { return (.None,"PROVER_NO_MODEL disables model requests.") }
+    let found: Option<Route> = .None
+    for candidate in local_candidates()? {
+        let models = list_models(candidate,3,true) ?? []
+        for id in models {
+            if found.is_some() {
+                return (.None,"Several local models found. Run prover providers detect, then prover setup --offline --live --provider NAME --model ID.")
+            }
+            found = .Some(Route { model:id.clone(), anonymous_local:true, ..candidate.clone() })
+        }
+    }
+    if found.is_none() {
+        return (.None,"No local model found. Start a local server with one model and run prover setup --local.")
+    }
+    (move found,"")
+}
+
+priv fn setup_live(mut result: SetupProof, r: Route, limit: u64, timeout: u64, certificate: str)
+    needs { Runtime } fails { Problem } {
+    result.provider = public_route(r)
+    result.model = r.model.clone()
+    let statement = "theorem probe_repair : 2 + 1 = 3 := by"
+    let opts = Options {
+        standard:true, setup_probe:true, preamble:std_header(), skip_hammers:true,
+        resume:ProofSeed { body:"exact True.intro" }, route:.Some(r.clone()), offline:r.local,
+        max_steps:limit, max_calls:.Some(limit), timeout, jobs:1,
+    }
+    let run = Run { statement:statement.clone(), refutation:.Null }
+    let attempt = try solve(mut run,opts,RunSignals {},McpWriter {})
+    result.model_calls = run.budget.calls
+    result.tokens = run.budget.input + run.budget.output
+    result.usage_known = run.budget.usage_known
+    for e in run.events {
+        if text(e,"event") == "attempt" && count(e,"step") == 0 && !flag(e,"ok") { result.seed_rejected = true }
+        if text(e,"event") == "rejected" { result.replies_rejected += 1 }
+    }
+    if attempt is .Err(e) {
+        if run.events.any({ row => text(row,"event") == "llm_error" }) {
+            let reason = connection_problem(e.message)
+            fail problem("Model request failed ($reason). ${connection_hint(reason)}")
+        }
+        fail problem(screen_text(excerpt(e.message,500)))
+    }
+    if !result.seed_rejected { fail problem("The checker did not reject the deliberately incorrect proof.") }
+    result.target_matched = flag(run.check,"target_matched")
+    result.audited = flag(run.check,"audit_ok")
+    result.replayed = flag(run.check,"replayed")
+    if result.model_calls == 0 || result.model_calls > limit || outcome(run) != "verified" ||
+       !result.target_matched || !result.audited || !result.replayed {
+        if verification_blocked(run.check) { fail problem("The proof could not be replayed. Inspect the local checker.") }
+        if text(run.check,"verdict") == "rejected" {
+            fail problem("Lean rejected the proposed proof during final verification. No certificate was issued.")
+        }
+        fail problem("No verified repair after ${result.model_calls} model requests.")
+    }
+    let reference = proof_reference(statement,opts.preamble)?
+    let record = proof_record(run.check,run.proof,reference)?
+    result.source_sha256 = digest(run.proof)
+    result.reference_sha256 = digest(reference)
+    result.proof = run.proof.clone()
+    result.verified = true
+    if !certificate.is_empty() { save_record(certificate,record,"")? }
+}
+
+priv fn run_setup(cli: Cli, timeout: u64, limit: u64) -> ProofSetup needs { Runtime } {
+    let result = ProofSetup { live:has(cli,"live"),local:has(cli,"local") }
+    try {
+        if has(cli,"install-lean") {
+            result.installation = install_toolchain(opt(cli,"archive"),has(cli,"offline") || enabled("PROVER_OFFLINE"))?
+        }
+        if !has(cli,"json") { put_line("Testing Lean locally before any model request…")? }
+        result.checker = test_checker(timeout,RunSignals {})
+        if !result.checker.ok {
+            result.reason = result.checker.reason.clone()
+            result.status = result.checker.status.clone()
+            return result
+        }
+        if result.live || result.local {
+            let path = opt(cli,"save-certificate")
+            if !path.is_empty() && (try std.sys.Fs.lstat(path)).is_ok() {
+                fail problem("Use a new certificate path. No model request was sent.")
+            }
+            let r = if result.local {
+                if !has(cli,"json") { put_line("Looking for a local model on loopback…")? }
+                let (found,why) = local_setup_route()?
+                let .Some(candidate) = found else {
+                    result.ok = true
+                    result.status = "skipped"
+                    result.reason = "Lean passed. Model test skipped. $why"
+                    return result
+                }
+                result.live = true
+                candidate.clone()
+            } else { setup_route(cli)? }
+            result.status = "failed"
+            if !has(cli,"json") { put_line("Testing the built-in proof repair with ${screen_text(r.name)}…")? }
+            setup_live(mut result.proof,r,limit,timeout,path)?
+            result.certificate = path.clone()
+        }
+        result.reason = if result.live { "Lean verified the model repair against the original theorem." }
+                        else { result.checker.reason.clone() }
+        result.ok = true
+        result.status = "passed"
+    } catch {
+        Problem { message } => { result.reason = screen_text(excerpt(message,900)) },
+    }
+    result
+}
+
+priv fn proof_setup(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if has(cli,"archive") && !has(cli,"install-lean") { fail problem("--archive needs --install-lean") }
+    if has(cli,"live") && has(cli,"local") { fail problem("Choose --local for optional detection or --offline --live for a required local proof.") }
+    if !has(cli,"live") {
+        for key in ["model","provider","max-steps","save-certificate"] {
+            if has(cli,key) { fail problem("--$key needs --live. Provider charges may apply.") }
+        }
+    }
+    if has(cli,"live") && enabled("PROVER_NO_MODEL") { fail problem("PROVER_NO_MODEL disables --live") }
+    let timeout = numeric(cli,"timeout",90)?
+    let limit = numeric(cli,"max-steps",3,10)?
+    let json = has(cli,"json")
+    if !json && has(cli,"install-lean") { put_line("Checking the pinned Lean 4 toolchain…")? }
+    let result = run_setup(cli,timeout,limit)
+    if json { put_line(encode(result).encode())? }
+    else {
+        if result.installation != "unchanged" { put_line("Lean 4.33.0  ·  ${result.installation}")? }
+        if !result.checker.version.is_empty() && result.status == "blocked" { put_line("Setup stopped before proof generation.")? }
+        if !result.checker.version.is_empty() { put_line(result.checker.version)? }
+        for item in result.checker.cases {
+            let tag = if item.ok { "pass" } else { "FAIL" }
+            put_line("  $tag  ${item.name}  ·  ${item.actual}")?
+        }
+        let probe = result.proof
+        if !probe.model.is_empty() { put_line("Provider  ${text(probe.provider,"name")}  ·  ${probe.model}")? }
+        let used = if probe.usage_known { "${probe.tokens}" } else { "unavailable" }
+        put_line("Model requests  ${probe.model_calls}  ·  tokens  $used")?
+        put_line("${result.status}  ·  ${result.reason}")?
+        if probe.verified { put_line(probe.proof.trim_end())? }
+        if !result.certificate.is_empty() { put_line("Saved ${result.certificate}")? }
+        if result.ok { put_line("Open the standard-library workspace with prover --stdlib.")? }
+    }
+    if result.ok { 0 } else { 1 }
+}
+
+test "setup only accepts a bounded single tactic for the fixed exercise" {
+    for good in ["rfl","decide","simp","omega"] { assert probe_tactic(good) }
+    for bad in ["","sorry","rfl\n  sorry","exact (by decide)","run_tac skip","by rfl"] { assert !probe_tactic(bad) }
+    assert lean_pin() == "leanprover/lean4:v4.33.0"
+    for (os,arch) in [("Linux","x86_64"),("Linux","aarch64"),("Darwin","arm64")] {
+        let release = lean_release(os,arch)
+        assert valid_hex(release.sha256,64) && release.archive.starts_with(release.folder)
+        assert release.zip == release.archive.ends_with(".zip")
+    }
+    assert lean_release("Darwin","x86_64").folder.is_empty()
+    assert lean_release("other","x86_64").folder.is_empty()
+}
+
+test "standalone proof options use one capped route and a matching standard library reference" {
+    provide { std.sys.Host } {
+        for cmd in ["prove","ask"] {
+            let args = parse_cli([cmd.clone(),"theorem ok : True","--no-model","--no-record","--stdlib",
+                "--max-steps","2","--max-model-calls","1","--token-budget","300","--cost-budget-usd","0.01","--reserve-input"])?
+            let opts = options(args)?
+            assert opts.standard && opts.route.is_none() && opts.max_steps == 2
+            assert opts.max_calls == .Some(1) && opts.token_limit == .Some(300)
+            assert opts.cost_limit == .Some(0.01) && opts.reserve_input
+            assert proof_reference(args.args[0],opts.preamble)? == "import Std\n\ntheorem ok : True := by\n  sorry\n"
+        }
+        let bad = parse_cli(["ask","theorem ok : True","--max-steps","1","--no-model","--reserve-input"])?
+        assert (try options(bad)).is_err()
+    }
+}
+
+test "anonymous local setup cannot send credentials or reach a hosted route" {
+    provide { std.sys.Host } {
+        let envs = std.sys.EnvMap.from([("OPENAI_API_KEY","example-only")])?
+        provide { std.sys.Env.Fixed(move envs) } {
+            let provider = Route { name:"openai",model:"test",base:"http://127.0.0.1:1234/v1",local:true,
+                prefix:"OPENAI",anonymous_local:true,custom:parse(r#"{"headers":{"X-Custom":"example-only"}}"#)? }
+            let config = curl_config(provider,"chat/completions")?
+            assert !config.contains("example-only") && !config.contains("Authorization")
+            provider.base = "https://example.org/v1"
+            assert (try curl_config(provider,"chat/completions")).is_err()
+        }
+    }
+}

@@ -1,0 +1,110 @@
+// The trace is a bounded, display-only projection of proof events. Keep
+// credentials, prompts, hidden reasoning and checker decisions off the feed.
+namespace prover
+
+priv struct ProofStep {
+    id: str, title: str, body: str = "", tone: str = "body", step: u64 = 0, pass: u64 = 0,
+    reusable: bool = false, transient: bool = false,
+}
+
+// Transient phases describe work in progress. They are never treated as
+// evidence or written to a transcript. The completed Report is authoritative.
+priv struct AuditProgress {
+    id: str = "", channel: Option<view std.sync.Channel<ProofStep>> = .None,
+}
+
+priv fn audit_progress(events: Vec<std.json.Value>, signals: RunSignals) -> AuditProgress {
+    if events.is_empty() || signals.trace.is_none() { return AuditProgress {} }
+    AuditProgress { id:text(events[0],"problem_id"), channel:signals.trace }
+}
+
+priv fn checking(progress: AuditProgress, title: str) {
+    if progress.channel is .Some(channel) {
+        let _ = channel.try_send(ProofStep { id:progress.id.clone(),title:title.clone(),tone:"accent",transient:true })
+    }
+}
+
+priv fn trace_goals(e: std.json.Value) -> str {
+    let goals = field(e,"goals")
+    if goals.as_str() is .Some(s) { return excerpt(s,1536) }
+    let out = ""
+    for g in elements(goals) ?? [] {
+        if g.as_str() is .Some(s) {
+            if !out.is_empty() { out.push("\n") }
+            out.push(excerpt(s,1536))
+            if out.len() >= 1536 { break }
+        }
+    }
+    excerpt(out,1536)
+}
+
+priv fn trace_step(id: str, e: std.json.Value) -> Option<ProofStep> {
+    let kind = text(e,"event")
+    let label = ""
+    let body = ""
+    let tone = "body"
+    match kind {
+        "start" => {
+            label = "Goal"
+            body = text(e,"statement")
+            tone = "accent"
+        },
+        "automation" => {
+            let tactic = text(e,"tactic")
+            label = if tactic.is_empty() { "Automation  ·  open goals" } else { "Automation  ·  candidate" }
+            body = if tactic.is_empty() { trace_goals(e) } else { tactic.clone() }
+        },
+        "hammer" => {
+            label = if flag(e,"ok") { "Automation completed" } else { "Automation tried" }
+            body = "${text(e,"tactic")}\n${text(e,"output")}"
+        },
+        "llm_start" => { label = "Preparing context" },
+        "llm_request" => { label = "Model request"; tone = "accent" },
+        "llm_response" => {
+            label = "Model reply  ·  ${count(e,"tokens")} tokens"
+            // Only the parsed Lean candidate may enter the trace.
+            if flag(e,"accepted") { body = text(e,"body") }
+            else { body = "No usable candidate" }
+        },
+        "llm_error" => { label = "Model request failed"; tone = "error" },
+        "attempt" => {
+            label = if flag(e,"ok") { "Tactic closed goals" } else { "Tactic tried" }
+            body = text(e,"tactic")
+        },
+        "build" => {
+            label = if flag(e,"ok") { "Lean elaborated" } else { "Lean feedback" }
+            body = text(e,"report")
+            if body.is_empty() { body = text(e,"summary") }
+            if !flag(e,"ok") { tone = "warn" }
+        },
+        "goals" => { label = "Open goals"; body = trace_goals(e) },
+        "rejected" => { label = "Candidate declined"; body = text(e,"error"); tone = "warn" },
+        "sketch" => { label = "Sketch  ·  ${count(e,"closed")}/${count(e,"total")}"; body = text(e,"body") },
+        "replan" => { label = "Changing strategy" },
+        "extend" => { label = "Extended to ${count(e,"to_steps")} steps" },
+        "plan_start" => { label = "Planning helper lemmas" },
+        "plan_helper" => { label = "Helper lemma"; body = text(e,"statement") },
+        "resume" => { label = "Resuming earlier steps" },
+        "refuted" => { label = "Counterexample"; body = text(e,"lean"); tone = "warn" },
+        _ => return .None,
+    }
+    let shown = screen_text(excerpt(body.trim(),1536))
+    // Never carry truncated or terminal-sanitized text back into a draft.
+    let tactic = kind == "attempt" || (kind == "automation" && !text(e,"tactic").is_empty()) ||
+                 (kind == "llm_response" && flag(e,"accepted"))
+    let reusable = tactic && !shown.is_empty() && shown == body.trim()
+    .Some(ProofStep { id:id.clone(),title:label,tone,body:shown,reusable,step:count(e,"step"),pass:count(e,"pass") })
+}
+
+priv fn send_trace(events: Vec<std.json.Value>, pos: u64, signals: RunSignals) {
+    let .Some(channel) = signals.trace else { return }
+    if events.is_empty() || text(events[0],"event") != "start" { return }
+    let id = text(events[0],"problem_id")
+    for i in pos..events.len() {
+        if trace_step(id,events[i]) is .Some(row) {
+            // Navigation and a slow terminal may never stall a proof worker.
+            // The full trace is rebuilt from the completed result.
+            if channel.try_send(row.clone()).is_err() { break }
+        }
+    }
+}

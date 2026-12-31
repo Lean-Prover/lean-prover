@@ -28,6 +28,27 @@ A JSON draft needs a string `statement` and can include `original`, `warning`, a
 
 For a new model-generated translation, run `prover formalize "$passage" --json > proposal.json`. This form sends the passage to the configured model and checks the draft with Lean. It can incur charges. Inspect the result with `--review` before saving.
 
+## Review definitions that the theorem uses
+
+Read the bodies of the definitions as well as the final proposition. For example,
+consider two possible specifications for `theorem alpha : reviewed_count = 0`.
+
+| Reviewed definition | What a proposed value of `0` means |
+|---|---|
+| `def reviewed_count : Nat := sorry` | The whole value is an explicit exercise. The candidate must still prove `alpha` against this specification. |
+| `def reviewed_count : Nat := Nat.succ (by sorry)` | The successor is part of the problem. Replacing the definition with `0` removes that constraint and must fail comparison. |
+
+The checker conservatively permits filling a whole value only when the Lean
+inspector recognizes the entire elaborated body as a non-synthetic placeholder
+in a written definition. A hole under a binder, inside a term or applied to
+another argument cannot authorize a new body. The type must still match.
+The inspector uses [Lean's placeholder recognizer](https://github.com/leanprover/lean4/blob/v4.33.0/src/Lean/Meta/Sorry.lean#L136-L143)
+and [its explicit versus synthetic classification](https://github.com/leanprover/lean4/blob/v4.33.0/src/Lean/Util/Sorry.lean).
+This check cannot infer a person's intended constraints. Finish or revise an
+ambiguous specification under human review, approve its new digest and verify
+again. Recheck older results involving unfinished definitions before relying on
+them. Neither example above is a proof receipt.
+
 ## Confirm a private project task
 
 Use the full **Review SHA-256** printed for the passage and theorem you accepted. Enter it manually after checking the review. The following commands use a shell variable holding your chosen review digest.

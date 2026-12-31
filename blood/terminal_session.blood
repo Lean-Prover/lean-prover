@@ -6,7 +6,7 @@ priv fn terminal_record(mut t: Terminal, id: str, result: Run) {
     t.calls += result.budget.calls
     t.cost += result.budget.cost
     if result.budget.calls > 0 && (!result.budget.price_known || !result.budget.usage_known) { t.priced = false }
-    if !result.proof.is_empty() { t.solved += 1 }
+    if outcome(result) == "verified" { t.solved += 1 }
     t.session = result.session.clone()
     t.history = result.events.clone()
     if result.error.is_empty() && !t.completed.contains(id) { t.completed.push(id.clone()) }

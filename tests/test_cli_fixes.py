@@ -13,7 +13,7 @@ import pytest
 
 from agent import datagen, fill, llm, prover_loop, synth_lean
 from agent import main as cli
-from agent.problems import active_problems, load_problems, statement_hash
+from agent.problems import active_problems, load_problems
 from agent.session_manager import SessionManager, SessionRecord
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,11 +25,6 @@ def problems(tmp_path: Path, *ids: str) -> Path:
     path = tmp_path / "problems.json"
     path.write_text(json.dumps([{"id": i, "difficulty": "easy", "statement": f"theorem {i} : True := by\n  sorry"} for i in ids]))
     return path
-
-
-def result(p: dict, **over) -> tuple[dict, int, float]:
-    return {"id": p["id"], "difficulty": p["difficulty"], "statement": p["statement"], "statement_hash": "h", "proved": True,
-            "steps": 1, "seconds": 0.1, "tokens": 5, "cost_usd": 0.0, "trace": [], **over}, 5, 0.0
 
 
 def bench(path: Path, **over) -> argparse.Namespace:
@@ -55,7 +50,7 @@ def test_make_report_finds_sessions_and_keeps_old_reports(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("parallel", [1, 2])
-def test_ctrl_c_keeps_what_was_finished(tmp_path, monkeypatch, capsys, parallel) -> None:
+def test_ctrl_c_keeps_what_was_finished(tmp_path, monkeypatch, capsys, parallel, scripted_benchmark) -> None:
     done = threading.Event()
 
     def one(p, *_):
@@ -63,7 +58,7 @@ def test_ctrl_c_keeps_what_was_finished(tmp_path, monkeypatch, capsys, parallel)
             done.wait(5)
             raise KeyboardInterrupt
         done.set()
-        return result(p)
+        return scripted_benchmark(p), 0, 0.0
 
     monkeypatch.setattr(cli, "_prove_one", one)
     report = tmp_path / "report.json"
@@ -74,11 +69,11 @@ def test_ctrl_c_keeps_what_was_finished(tmp_path, monkeypatch, capsys, parallel)
     assert report.read_text() == "complete"
 
 
-def test_one_crash_does_not_end_the_run(tmp_path, monkeypatch, capsys) -> None:
+def test_one_crash_does_not_end_the_run(tmp_path, monkeypatch, capsys, scripted_benchmark) -> None:
     def one(p, *_):
         if p["id"] == "a":
             raise RuntimeError("disk full")
-        return result(p)
+        return scripted_benchmark(p), 0, 0.0
 
     monkeypatch.setattr(cli, "_prove_one", one)
     report = tmp_path / "report.json"
@@ -87,11 +82,36 @@ def test_one_crash_does_not_end_the_run(tmp_path, monkeypatch, capsys) -> None:
     assert "Problems that could not be tried: 1" in capsys.readouterr().out
 
 
-def test_start_continues_the_same_report(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setattr(cli, "_prove_one", lambda p, *_: result(p))
+def test_start_continues_the_same_report(tmp_path, monkeypatch, capsys, scripted_benchmark) -> None:
+    from agent import validate
+
+    def solved(p, *_):
+        row = scripted_benchmark(p, tokens=5, prompt_tokens=3, completion_tokens=2, model_calls=1, pricing_status="estimated")
+        return row, 5, 0.0
+
+    monkeypatch.setenv("PROVER_LEAN_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "_prove_one", solved)
     path, report = problems(tmp_path, "a", "b", "c"), str(tmp_path / "report.json")
     assert cli.cmd_bench(bench(path, report=report)) == 0
-    monkeypatch.setattr(cli, "_prove_one", lambda p, *_: result(p, proved=False))
+    before = Path(report).read_bytes()
+    monkeypatch.setattr(cli, "_prove_one", lambda p, *_: (scripted_benchmark(p, proved=False), 0, 0.0))
+    for drift in ({"parallel": 2}, {"n_attempts": 2}, {"full_file": True}, {"no_hammers": True}):
+        assert cli.cmd_bench(bench(path, report=report, start=3, **drift)) == 2
+        assert Path(report).read_bytes() == before
+    for drift in ({"id": "b"}, {"statement": "theorem a : False"}, {"proof": "other"},
+                  {"check": None}, {"false": "unverified"}, {"statement_hash": "other"},
+                  {"tokens": -1}, {"model_calls": 0}, {"pricing_status": "not_used"},
+                  {"prompt_tokens": None}, {"cost_usd": -1}):
+        previous = json.loads(before)
+        previous["results"][0].update(drift)
+        Path(report).write_text(json.dumps(previous))
+        assert cli.cmd_bench(bench(path, report=report, start=3)) == 2
+        assert json.loads(Path(report).read_text()) == previous
+    Path(report).write_bytes(before)
+    with monkeypatch.context() as m:
+        m.setattr(validate, "validate_text", lambda *a, **k: validate.ValidationResult(False, "no checker", "", []))
+        assert cli.cmd_bench(bench(path, report=report, start=3)) == 2
+        assert Path(report).read_bytes() == before
     assert cli.cmd_bench(bench(path, report=report, start=3)) == 0
     assert [r["proved"] for r in json.loads(Path(report).read_text())["results"]] == [True, True, False]
     assert cli.cmd_bench(bench(path, report=report, start=3, max_steps=9)) == 2      # another budget: not the same run
@@ -101,14 +121,18 @@ def test_start_continues_the_same_report(tmp_path, monkeypatch, capsys) -> None:
 # ---- leaderboard ---------------------------------------------------------
 
 @pytest.fixture
-def board(tmp_path, monkeypatch):
+def board(tmp_path, monkeypatch, scripted_benchmark):
     """record(result fields) -> (exit code, board file)."""
     path = tmp_path / "board.json"
     monkeypatch.setattr(cli, "BOARD_FILE", str(path))
 
-    def record(name="m", **over):
-        monkeypatch.setattr(cli, "_prove_one", lambda p, *_: result(p, **over))
-        args = argparse.Namespace(problems=str(problems(tmp_path, "a")), max_steps=4, name=name, set=None, results=None)
+    def record(name="m", levels=None, **over):
+        monkeypatch.setattr(cli, "_prove_one", lambda p, *_: (scripted_benchmark(p, **over), 0, 0.0))
+        source = problems(tmp_path, "a")
+        if levels:
+            source.write_text(json.dumps([{"id": f"a{i}", "difficulty": level, "statement": f"theorem a{i} : True"}
+                                          for i, level in enumerate(levels)]))
+        args = argparse.Namespace(problems=str(source), max_steps=4, name=name, set=None, results=None)
         return cli._leaderboard_run(args), path
 
     return record
@@ -134,17 +158,16 @@ def test_the_board_ranks_runs_under_the_same_conditions(board, tmp_path, capsys)
         return code, *capsys.readouterr()
 
     assert show() == (0, "Leaderboard is empty. Run `prover leaderboard --run` after a benchmark.\n", "")
-    same = statement_hash("theorem a : True := by\n  sorry")
-    board(name="none", proved=False, trace=[{"event": "llm_response"}], statement_hash=same)
-    _, path = board(name="all", statement_hash=same)
+    levels = ["hard", "easy", "trivial", "medium", "extra"]
+    board(name="none", levels=levels, proved=False, trace=[{"event": "llm_response"}])
+    _, path = board(name="all", levels=levels)
     entries = json.loads(path.read_text())
-    tiers = {t: {"proved": 1, "total": 2} for t in ("hard", "easy", "trivial", "medium", "extra")}
-    path.write_text(json.dumps([{**entries[0], "tiers": tiers}, entries[1], {**entries[0], "name": "longer", "max_steps": 50}]))
+    path.write_text(json.dumps([*entries, {**entries[0], "name": "longer", "max_steps": 50}]))
     capsys.readouterr()
     code, out, _ = show()
     assert code == 0 and out.splitlines()[1:] == [
-        " 1 all                            1/1  trivial:1/2 easy:1/2 medium:1/2 hard:1/2 extra:1/2",
-        " 2 none                           0/1  easy:0/1",
+        " 1 all                            5/5  trivial:1/1 easy:1/1 medium:1/1 hard:1/1 extra:1/1",
+        " 2 none                           0/5  trivial:0/1 easy:0/1 medium:0/1 hard:0/1 extra:0/1",
         "",
         "Not ranked, because they ran under other conditions: 1",
         "  - longer: max_steps=50 (need 4)",
@@ -159,8 +182,17 @@ import argparse, sys
 sys.path.insert(0, {str(ROOT)!r})
 from agent import main as cli
 cli.BOARD_FILE = {str(tmp_path / "board.json")!r}
-cli._run_problems = lambda *a, **k: ([{{"id": "a", "proved": True, "difficulty": "easy", "statement_hash": "h"}}], 0, 0.0)
-sys.exit(cli._leaderboard_run(argparse.Namespace(problems={str(problems(tmp_path, "a"))!r}, max_steps=4, name=sys.argv[1], set=None)))
+from agent.problems import statement_hash
+from agent.proofkit import digest
+def unproved(tasks, *args, **kwargs):
+    task, = tasks
+    statement = task["statement"]
+    return [dict(task, proved=False, verified=False, outcome="unresolved",
+                 statement_hash=statement_hash(statement), statement_sha256=digest(statement.strip()),
+                 steps=0, tokens=0, model_calls=0, prompt_tokens=0, completion_tokens=0,
+                 pricing_status="not_used", cost_usd=0.0)], 0, 0.0
+cli._run_problems = unproved
+sys.exit(cli._leaderboard_run(argparse.Namespace(problems={str(problems(tmp_path, "a"))!r}, max_steps=0, name=sys.argv[1], set=None)))
 """
     runs = [subprocess.Popen([sys.executable, "-c", code, f"m{i}"], stdout=subprocess.DEVNULL) for i in range(4)]
     assert [r.wait(60) for r in runs] == [0] * 4
@@ -227,19 +259,18 @@ def test_two_runs_do_not_share_a_file(tmp_path) -> None:
     assert prover_loop._claim_lean_file(path)[0] == path
 
 
-def test_the_last_reply_is_checked(tmp_path, monkeypatch) -> None:
+def test_the_last_reply_is_checked(tmp_path, monkeypatch, scripted_audit) -> None:
     monkeypatch.setenv("PROVER_LEAN_DIR", str(tmp_path))
     monkeypatch.setenv("PROVER_AUTOMATION", "0")
     checked: list[str] = []
 
-    from agent import ports, validate
+    from agent import ports
 
     class Lean(ports.DefaultLeanRunner):
         def check_file(self, path, *_, **__):
             checked.append(path.read_text())
             return "good_tactic" in checked[-1], "error: no"
 
-    monkeypatch.setattr(validate, "audit_file", lambda *a, **k: validate.ValidationResult(True, "", "", []))
     monkeypatch.setattr(llm, "chat", lambda *a, **k: llm.LLMResponse(content="```lean\ngood_tactic\n```"))
     r = prover_loop.prove("theorem t : True := by", max_steps=1, verbose=False, record_session=False, goal_feedback=False,
                           skip_hammers=True, lean_runner=Lean())
@@ -357,37 +388,91 @@ def test_a_session_ends_with_what_was_found(tmp_path, monkeypatch, capsys) -> No
     assert next(line for line in listed if "-broken" in line).endswith(" could not run")
 
 
-def test_a_score_says_what_it_is_made_of(tmp_path, monkeypatch, capsys) -> None:
-    path = problems(tmp_path, "auto", "model", "untrue", "broken")
-    kinds = {"auto": {"tokens": 0}, "model": {}, "untrue": {"proved": False, "false": "n = 5"},
-             "broken": {"proved": False, "error": "no lake\nlong output"}}
-    monkeypatch.setattr(cli, "_prove_one", lambda p, *_a, **_k: result(p, **kinds[p["id"]]))
-    assert cli.cmd_bench(bench(path)) == 0
+def test_incomplete_runs_show_counts_without_a_score(tmp_path, monkeypatch, capsys, scripted_benchmark) -> None:
+    path = problems(tmp_path, "auto", "model", "open", "broken")
+    kinds = {"auto": {}, "model": {"model_calls": 1, "pricing_status": "estimated"}, "open": {"proved": False},
+             "broken": {"proved": False, "outcome": "error", "error": "no lake\nlong output"}}
+    monkeypatch.setattr(cli, "_prove_one", lambda p, *_: (scripted_benchmark(p, **kinds[p["id"]]), 0, 0.0))
+    report = tmp_path / "report.json"
+    assert cli.cmd_bench(bench(path, report=str(report))) == 0  # preserve the mixed-run exit
     out = capsys.readouterr().out
-    assert "Score: 2/4" in out and "Proved without a model: 1" in out
-    assert "Statements that are false: 1\n  untrue: n = 5\n" in out
+    assert "No score. 1 unjudged, 2 verified, 0 refuted." in out and "Score:" not in out
+    assert "Proved without a model: 1" in out
     assert "Problems that could not be tried: 1\n  broken: no lake\n" in out and "long output" not in out
+    data = json.loads(report.read_text())
+    assert data["status"] == "incomplete" and not data["complete"]
+    assert (data["unjudged"], data["unresolved"], data["remaining"], data["score"]) == (1, 1, 0, 2)
 
 
-def test_validated_scores_count_only_proofs_that_pass(tmp_path, monkeypatch, capsys) -> None:
+def test_interrupted_report_cannot_replace_problem_file(tmp_path, monkeypatch):
+    source = problems(tmp_path, "a").rename(tmp_path / "report.partial.json")
+    original = source.read_bytes()
+    monkeypatch.setattr(cli, "_prove_one", lambda *a: pytest.fail("solver ran before the output check"))
+    assert cli.cmd_bench(bench(source, report=str(tmp_path / "report.json"))) == 2
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("update", [
+    {"verified": False}, {"statement": "theorem t : False"}, {"proved": 1}, {"statement_sha256": "wrong"},
+    {"check": {}}, {"proof": "changed"}, {"outcome": "unresolved"}, {"id": "other"}, {"difficulty": "medium"},
+    {"verification": "skipped"}, {"tokens": 20}, {"model_calls": 1, "pricing_status": "estimated"},
+    {"attempt_usage": [{"model": "m", "model_calls": 1}]},
+])
+def test_bad_proposals_cannot_enter_a_raw_score(tmp_path, monkeypatch, capsys, scripted_benchmark, update):
+    path = problems(tmp_path, "t")
+    report, compact = tmp_path / "report.json", tmp_path / "compact.json"
+    report.write_text("keep the last run")
+    monkeypatch.setattr(cli, "_prove_one", lambda p, *_: (scripted_benchmark(p, **update), 0, 0.0))
+    assert cli.cmd_bench(bench(path, max_steps=0, report=str(report), results=str(compact))) == 2
+    assert "score:" not in capsys.readouterr().out.lower()
+    assert report.read_text() == "keep the last run" and not compact.exists()
+
+
+def test_subset_without_a_prefix_is_not_a_full_score(tmp_path, monkeypatch, capsys, scripted_benchmark):
+    path = problems(tmp_path, "a", "b")
+    report = tmp_path / "report.json"
+    monkeypatch.setattr(cli, "_prove_one", lambda p, *_: (scripted_benchmark(p), 0, 0.0))
+    assert cli.cmd_bench(bench(path, start=2, report=str(report), validate=False)) == 0
+    out = capsys.readouterr().out
+    assert "No score. 1 unjudged" in out and "Score:" not in out
+    doc = json.loads(report.read_text())
+    assert not doc["complete"] and doc["remaining"] == doc["unjudged"] == 1
+
+
+def test_validated_scores_count_only_proofs_that_pass(tmp_path, monkeypatch, capsys, scripted_benchmark) -> None:
     from agent import validate
 
     path = problems(tmp_path, "good", "bad", "gone")
-    for name in ("good", "bad"):
-        (tmp_path / f"{name}.lean").write_text(name)
-    monkeypatch.setattr(cli, "_prove_one", lambda p, *_a, **_k: result(p, lean_file=str(tmp_path / f"{p['id']}.lean")))
-    monkeypatch.setattr(validate, "validate_file", lambda file, *_a, **_k: validate.ValidationResult(
-        ok=file.stem == "good", reason="" if file.stem == "good" else "uses sorryAx", output="", axioms_found=[]))
+    def attempt(p, *_a, **_k):
+        file = tmp_path / f"{p['id']}.lean"
+        row = scripted_benchmark(p, lean_file=str(file))
+        if p["id"] != "gone":
+            file.write_text(row["proof"])
+        return row, 0, 0.0
+
+    original = validate.validate_file
+
+    def verify(file, *args, **kwargs):
+        if file.stem == "bad":
+            return validate.ValidationResult(False, "uses sorryAx", "", [])
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_prove_one", attempt)
+    monkeypatch.setattr(validate, "validate_file", verify)
     report = tmp_path / "report.json"
     assert cli.cmd_bench(bench(path, validate=True, report=str(report))) == 0
     out, err = capsys.readouterr()
-    assert "Validated score: 1/3" in out and "validate fail bad: uses sorryAx" in out and "validate fail gone: proof file missing" in err
+    assert "No score. 2 unjudged, 1 verified, 0 refuted." in out and "score:" not in out.lower()
+    assert "validate fail bad: uses sorryAx" in out and "validate fail gone: proof file missing" in err
+    assert "Proved without a model: 1" in out
     assert json.loads(report.read_text())["score"] == 1
 
 
-def test_a_run_that_could_try_nothing_is_an_error(tmp_path, monkeypatch, capsys) -> None:
+def test_a_run_that_could_try_nothing_is_an_error(tmp_path, monkeypatch, capsys, scripted_benchmark) -> None:
     path = problems(tmp_path, "a", "b")
-    monkeypatch.setattr(cli, "_prove_one", lambda p, *_a, **_k: result(p, proved=False, error="no lake"))
+    def unavailable(p, *_):
+        return scripted_benchmark(p, proved=False, outcome="unavailable", error="no lake"), 0, None
+    monkeypatch.setattr(cli, "_prove_one", unavailable)
     assert cli.cmd_bench(bench(path)) == 2
     assert cli.cmd_bench(bench(path, start=3)) == 2
     assert "past the last problem" in capsys.readouterr().err
@@ -410,7 +495,7 @@ def test_fill_prints_one_line_for_each_gap(tmp_path, monkeypatch, capsys) -> Non
     assert stop.value.code == 1
     assert capsys.readouterr().out == """\
   line 1    done         filled  intro h ...
-  line 2    a_long_name  false   counterexample: n = 5
+  line 2    a_long_name  counterexample  n = 5
   line 3    value        data    a value is missing here (⊢ Nat): only you can choose it
   line 104  -            open    still open after 2 attempts
 

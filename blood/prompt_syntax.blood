@@ -1,0 +1,73 @@
+// Only the local renderer chooses colors. Source text, transcript data and
+// the bytes passed to Lean are independent of highlighting and formatting.
+namespace prover
+
+priv fn source_color(word: str) -> str {
+    match word {
+        "theorem" | "lemma" | "def" | "example" | "by" | "let" | "in" | "if" | "then" | "else" |
+        "fun" | "match" | "with" | "import" | "variable" | "open" | "where" | "end" | "section" |
+        "have" | "show" | "from" | "calc" | "do" | "instance" | "structure" | "inductive" | "namespace" => "code",
+        "∀" | "∃" | "↔" | "∧" | "∨" | "¬" | "→" | "←" | "=>" | ":=" | "λ" | "⊢" |
+        "Nat" | "Int" | "String" | "Bool" | "Prop" | "Type" | "ℕ" | "ℝ" | "ℤ" |
+        "intro" | "intros" | "simp" | "simpa" | "rfl" | "rw" | "exact" | "induction" |
+        "refine" | "cases" | "apply" | "constructor" | "linarith" | "omega" | "ring" | "trivial" => "symbol",
+        "admit" | "sorry" | "axiom" => "unsafe-text",
+        _ => {
+            if !word.is_empty() && ((word.byte(0) >= 48 && word.byte(0) <= 57) || word.byte(0) == 34) { return "literal" }
+            ""
+        },
+    }
+}
+
+priv fn paint_source(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64, value: str) {
+    if !ui.color || value.is_empty() || value.len() > 4096 || value.contains("\n") || std.text.str_width(value) > width { return }
+    if value.trim().starts_with("--") {
+        draw(mut frame,ui,t,y,x,width,"dim",value)
+        return
+    }
+    let pos = 0u64
+    let col = 0u64
+    for tok in tokens(value) {
+        let tone = source_color(tok.word)
+        if tone.is_empty() { continue }
+        col += std.text.str_width_range(value,pos,tok.start)
+        let n = std.text.str_width(tok.word)
+        if col+n > width { break }
+        draw(mut frame,ui,t,y,x+col,n,tone,tok.word)
+        pos = tok.stop
+        col += n
+    }
+}
+
+// Inline code and emphasis in prose stay local to one wrapped line. Preserve
+// unmatched punctuation and never make links or commands from model text.
+priv fn draw_prose(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64, value: str) {
+    if !value.contains("`") && !value.contains("**") {
+        draw(mut frame,ui,t,y,x,width,"body",value)
+        return
+    }
+    let at = 0u64
+    let col = 0u64
+    while at < value.len() && col < width {
+        let a = value.find_from("`",at) ?? value.len()
+        let b = value.find_from("**",at) ?? value.len()
+        let start = std.num.min(a,b)
+        let prefix = value[at..start]
+        let n = std.num.min(width-col,std.text.str_width(prefix))
+        if n > 0 { draw(mut frame,ui,t,y,x+col,n,"body",prefix) }
+        col += n
+        if start == value.len() || col >= width { break }
+        let marker = if a < b { "`" } else { "**" }
+        let first = start+marker.len()
+        let end = value.find_from(marker,first) ?? value.len()
+        if first == end || end == value.len() {
+            draw(mut frame,ui,t,y,x+col,width-col,"body",value[start..value.len()])
+            break
+        }
+        let word = value[first..end]
+        let size = std.num.min(width-col,std.text.str_width(word))
+        draw(mut frame,ui,t,y,x+col,size,if a < b { "inline" } else { "strong" },word)
+        col += size
+        at = end+marker.len()
+    }
+}

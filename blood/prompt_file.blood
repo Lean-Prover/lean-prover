@@ -1,0 +1,147 @@
+// Whole files stay out of the composer, model history and extensions.
+// Preview and check refer to the same bytes, including tabs and line endings.
+namespace prover
+
+priv struct FileSnapshot {
+    standard: bool = false,
+    path: str = "", source: str = "", against: str = "", reference: str = "",
+}
+
+priv struct SourceRow { number: u64, body: str }
+
+priv struct FilePane {
+    item: FileSnapshot = FileSnapshot {}, name: str = "", other: str = "",
+    reference: bool = false, width: u64 = 0, offset: u64 = 0, rows: Vec<SourceRow> = [],
+    running: bool = false, checked: bool = false,
+}
+
+priv fn preview_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let source = bounded_read(path,262144)?
+    if clean_text(source)?.is_empty() { fail problem("empty Lean file") }
+    source
+}
+
+priv fn open_source(mut ui: Screen, path: str, against: str = "") needs { Runtime } fails { Problem } {
+    if ui.probing || ui.prompt.file.running { fail problem("wait for the current check to finish") }
+    let root = absolute(".")?
+    let file = project_file(root,path)?
+    let item = FileSnapshot { path:file.clone(), source:preview_text(file)?, standard:ui.prompt.inspector.standard }
+    let name = std.path.relative(root,file)
+    let other = ""
+    if !against.is_empty() {
+        item.against = project_file(root,against)?
+        if file == item.against { fail problem("choose a separate reference file") }
+        item.reference = preview_text(item.against)?
+        other = std.path.relative(root,item.against)
+    }
+    ui.prompt.file = FilePane { item, name, other }
+    refresh_setup(mut ui.prompt.inspector,file)
+    ui.notice = ""
+}
+
+priv fn check_preview(item: FileSnapshot, timeout: u64) -> Run needs { Runtime } fails { Problem } {
+    let root = absolute(".")?
+    if project_file(root,item.path)? != item.path { fail problem("source path changed. Reopen the file") }
+    if !item.against.is_empty() && project_file(root,item.against)? != item.against {
+        fail problem("reference path changed. Reopen the file")
+    }
+    let pin = env("PROVER_SPEC_SHA256")
+    let expected = if item.against.is_empty() { pin.clone() } else { digest(item.reference) }
+    let report = check_file(item.path,item.against,true,timeout,pin,digest(item.source),expected,item.standard)?
+    let name = std.path.relative(root,item.path)
+    let statement = if item.against.is_empty() { name } else { "$name\nReference   ${std.path.relative(root,item.against)}" }
+    Run { statement, proof:item.source.clone(), check:encode(report), seconds:report.seconds,
+          refutation:.Null, reference_sha256:expected }
+}
+
+priv fn check_open_source(mut ui: Screen, t: Terminal) needs { Runtime } fails { Problem } {
+    let path = ui.prompt.file.item.path.clone()
+    refresh_setup(mut ui.prompt.inspector,path)
+    if no_lean(ui) {
+        inspect_tab(mut ui.prompt.inspector,"Status")
+        ui.prompt.inspector.message = "File kept   ·   esc back to preview"
+        return
+    }
+    let snapshot = ui.prompt.file.item.clone()
+    begin_probe(mut ui,"file",.None,.Some(move snapshot),t.opts.timeout)?
+    new_trace(mut ui.prompt.inspector,"file","File",ui.prompt.file.name)
+    ui.prompt.file.running = true
+    ui.prompt.file.checked = false
+    ui.notice = ""
+}
+
+priv fn finish_preview(mut ui: Screen, result: ProbeReply) {
+    let stopped = ui.stopping
+    ui.stopping = false
+    ui.prompt.file.running = false
+    let run = if !stopped && result.checked is .Some(value) { value.clone() } else {
+        let error = if stopped { "File check cancelled" } else if result.error.is_empty() {
+            "File checker returned no report"
+        } else { result.error.clone() }
+        Run { statement:ui.prompt.file.name.clone(), refutation:.Null, error }
+    }
+    let state = outcome(run)
+    let input = ui.prompt.file.item
+    let reference = if input.against.is_empty() { input.source } else { input.reference }
+    finish_trace(mut ui.prompt.inspector,"file",run,state,reference)
+    ui.prompt.file.checked = true
+    let last = ui.prompt.inspector.history.len()-1
+    select_trace(mut ui.prompt.inspector,last)
+    ui.prompt.inspector.tab = "Evidence"
+    ui.prompt.inspector.message = "File check   ·   esc back to preview"
+    ui.notice = ""
+}
+
+priv fn file_event(mut ui: Screen, t: Terminal, code: str) needs { Runtime } fails { Problem } {
+    ui.notice = ""
+    let page = ui.rows-std.num.min(ui.rows,6)
+    let size = ui.prompt.file.rows.len()
+    let last = size-std.num.min(page,size)
+    let offset = ui.prompt.file.offset
+    let paired = !ui.prompt.file.other.is_empty()
+    let busy = ui.prompt.file.running
+    match code {
+        "Escape" | "Ctrl-C" | "q" => {
+            if busy || ui.probing { screen_stop(mut ui); return }
+            ui.prompt.file = FilePane {}
+            refresh_setup(mut ui.prompt.inspector,"")
+        },
+        "Enter" => { if !busy { check_open_source(mut ui,t)? } },
+        "r" => {
+            if busy { return }
+            let path = ui.prompt.file.item.path.clone()
+            let spec = ui.prompt.file.item.against.clone()
+            open_source(mut ui,path,spec)?
+            ui.notice = "Reloaded from disk   ·   review before checking"
+        },
+        "a" => { if !busy { open_picker(mut ui,t,"Reference file")? } },
+        "Tab" | "Shift-Tab" => {
+            if !paired { return }
+            ui.prompt.file.reference = !ui.prompt.file.reference
+            ui.prompt.file.width = 0
+            ui.prompt.file.offset = 0
+        },
+        "d" => {
+            if !paired { return }
+            let patch = file_difference(ui.prompt.file)
+            if patch.is_empty() {
+                ui.notice = if ui.prompt.file.item.source == ui.prompt.file.item.reference {
+                    "Source and reference are identical"
+                } else { "Only line endings differ" }
+                return
+            }
+            if patch.len() > 524288 { fail problem("diff exceeds 512 KiB") }
+            ui.prompt.review = DiffView { change:ProofChange { label:"Reference → Source", patch } }
+        },
+        "v" => {
+            if ui.prompt.file.checked { inspect_tab(mut ui.prompt.inspector,"Evidence") }
+        },
+        "j" | "Down" => { ui.prompt.file.offset = std.num.min(last,offset+1) },
+        "k" | "Up" => { ui.prompt.file.offset = offset-std.num.min(offset,1) },
+        "PageUp" => { ui.prompt.file.offset = offset-std.num.min(offset,page) },
+        "PageDown" => { ui.prompt.file.offset = std.num.min(last,offset+page) },
+        "Home" | "g" => { ui.prompt.file.offset = 0 },
+        "End" | "G" => { ui.prompt.file.offset = last },
+        _ => {},
+    }
+}

@@ -10,10 +10,15 @@ priv fn window_titles(prefs: std.json.Value) -> bool needs { std.sys.Env } {
     setting == "1" || (env("CI").is_empty() && env("TERM") != "dumb")
 }
 
-priv fn window_caption(total: u64, solved: u64, running: bool, tick: u64) -> str {
+priv fn window_caption(total: u64, solved: u64, running: bool, tick: u64, mode: str = "") -> str {
     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     let prefix = if running { "${frames[tick%frames.len()]} " } else { "" }
-    "\x1b]0;${prefix}Prover | $total problems · proved $solved\x07"
+    let title = match mode {
+        "Prove" => "Prove", "Check" => "Check", "Chat" => "Chat",
+        "File" => if running { "Checking file" } else { "File preview" },
+        _ => "$total problems · proved $solved",
+    }
+    "\x1b]0;${prefix}Prover | $title\x07"
 }
 
 priv fn completion_notice(prefs: std.json.Value) -> str needs { std.sys.Env } {

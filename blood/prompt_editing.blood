@@ -1,0 +1,93 @@
+namespace prover
+
+// Expand explicit Lean abbreviations only on Tab. Pasting a proof keeps the
+// original spelling, line breaks and cursor position until the user edits it.
+priv fn expand_symbol(mut ui: Screen) -> bool {
+    if ui.prompt.mode == "Chat" || ui.line.starts_with("/") || ui.cursor < 2 || ui.prompt.selection.is_some() { return false }
+    let i = ui.cursor
+    while i > 0 && ui.cursor-i < 16 {
+        let b = ui.line.byte(i-1)
+        if b == 92 || b <= 32 || b >= 127 { break }
+        i -= 1
+    }
+    if i == 0 || ui.line.byte(i-1) != 92 || (i > 1 && ui.line.byte(i-2) == 92) { return false }
+    let v = match ui.line[i..ui.cursor] {
+        "forall" | "all" => "∀", "exists" | "ex" => "∃", "fun" | "lambda" => "λ",
+        "N" | "nat" => "ℕ", "Z" | "int" => "ℤ", "R" | "real" => "ℝ", "Q" | "rat" => "ℚ",
+        "C" | "complex" => "ℂ", "to" | "->" | "r" => "→", "l" | "<-" => "←",
+        "iff" | "<->" => "↔", "mapsto" => "↦", "and" | "/\\" => "∧", "or" => "∨", "not" => "¬",
+        "le" | "<=" => "≤", "ge" | ">=" => "≥", "ne" | "!=" => "≠", "in" => "∈", "notin" => "∉",
+        "subset" => "⊆", "union" => "∪", "inter" => "∩", "empty" => "∅", "times" => "×",
+        "alpha" | "a" => "α", "beta" | "b" => "β", "gamma" | "g" => "γ", "delta" => "δ",
+        "sigma" => "σ", "pi" => "π", "sum" => "∑", "prod" => "∏", "cdot" | "." => "·",
+        "langle" | "<" => "⟨", "rangle" | ">" => "⟩", "vdash" | "|-" => "⊢",
+        "equiv" => "≡", "comp" => "∘", "sqrt" => "√", "infty" => "∞",
+        _ => return false,
+    }
+    let before = current_draft(ui)
+    let start = i-1
+    if ui.line.len()+v.len() > 262144+ui.cursor-start { return false }
+    ui.line = "${ui.line[0..start]}$v${ui.line[ui.cursor..ui.line.len()]}"
+    ui.cursor = start+v.len()
+    record_edit(mut ui,before,"")
+    ui.prompt.preferred = .None
+    ui.notice = ""
+    true
+}
+
+priv fn edit_span(ui: Screen) -> (u64,u64) {
+    let anchor = ui.prompt.selection ?? ui.cursor
+    (std.num.min(ui.cursor,anchor),std.num.max(ui.cursor,anchor))
+}
+
+priv fn draw_edit_text(mut frame: PromptCanvas, ui: Screen, t: Terminal, row: EditRow, y: u64, x: u64, width: u64) {
+    let value = ui.line[row.start..row.end]
+    draw(mut frame,ui,t,y,x,width,"prompt",value)
+    if ui.prompt.mode != "Chat" && !ui.line.starts_with("/") {
+        paint_source(mut frame,ui,t,y,x,width,value)
+    }
+    let (a,b) = edit_span(ui)
+    let left = std.num.max(a,row.start)
+    let right = std.num.min(b,row.end)
+    if right <= left { return }
+    let offset = std.text.str_width_range(ui.line,row.start,left)
+    let length = std.text.str_width_range(ui.line,left,right)
+    draw(mut frame,ui,t,y,x+offset,length,"highlight",ui.line[left..right])
+}
+
+priv fn selection_key(mut ui: Screen, key: str) -> bool {
+    if !key.starts_with("Select") { return false }
+    let name = key.strip_prefix("Select") ?? ""
+    let start = ui.prompt.selection ?? ui.cursor
+    if name == "Up" || name == "Down" {
+        vertical_move(mut ui,name=="Up",false)
+    } else { move_edit_cursor(mut ui,Key { name }) }
+    ui.prompt.selection = if ui.cursor != start { .Some(start) } else { .None }
+    true
+}
+
+priv fn apply_prompt_key(mut ui: Screen, key: Key) {
+    if key.name == "Ignore" { return }
+    ui.prompt.completion = 0
+    ui.prompt.dismissed = false
+    ui.notice = ""
+    let vertical: Vec<str> = ["Up","Down","SelectUp","SelectDown"]
+    if !vertical.contains(key.name) { ui.prompt.preferred = .None }
+    if selection_key(mut ui,key.name) { return }
+    let (left,right) = edit_span(ui)
+    if left != right {
+        let remove_keys: Vec<str> = ["Delete","Backspace","Ctrl-W","DeleteWord","Ctrl-K"]
+        let insert_keys: Vec<str> = ["Text","Paste","Ctrl-J"]
+        let deleting = remove_keys.contains(key.name)
+        if deleting || insert_keys.contains(key.name) {
+            if ui.line.len()-(right-left)+key.value.len() > 262144 { ui.notice = "Input too long"; return }
+            ui.line = "${ui.line[0..left]}${ui.line[right..ui.line.len()]}"
+            ui.cursor = left
+        }
+        ui.prompt.selection = .None
+        if deleting { return }
+        if key.name == "Left" { ui.cursor = left; return }
+        if key.name == "Right" { ui.cursor = right; return }
+    }
+    move_edit_cursor(mut ui,key)
+}

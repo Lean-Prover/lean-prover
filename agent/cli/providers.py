@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from .. import llm, models
+from ..proofkit.toolchain import PIN, read_pin
 from ..provider_config import (
     ProviderConfig,
     effective_provider_configs,
@@ -61,19 +62,17 @@ def _providers(args: argparse.Namespace) -> int:
 
 
 def _lean_checks() -> dict:
+    from ..lean import project_env
     from ..prover_loop import _resolve_lean_dir
 
     root = Path(_resolve_lean_dir()).resolve()
-    version = root / "lean-toolchain"
-    try:
-        toolchain = version.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        toolchain = None
+    path = project_env(root).get("PATH")
+    toolchain = read_pin(root) or None
     return {
         "project": str(root),
         "lakefile": any((root / name).is_file() for name in ("lakefile.lean", "lakefile.toml")),
-        "lean": shutil.which("lean"),
-        "lake": shutil.which("lake"),
+        "lean": shutil.which("lean", path=path),
+        "lake": shutil.which("lake", path=path),
         "toolchain": toolchain,
         "mathlib": (root / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean").is_file(),
         "writable": os.access(root, os.W_OK),
@@ -155,12 +154,14 @@ def live_probe(config: ProviderConfig, model: str, *, stop=lambda: False) -> dic
 
 def _repair_probe(model: str, project: Path) -> dict:
     """Check the diagnostic-to-repair path on one fixed input without running arbitrary output."""
-    from .. import lean
+    from .. import check, lean, leantool
+    from ..proofkit import digest
 
-    signature = "theorem prover_probe : (2 : Nat) + 1 = 3 := by"
+    target = "probe_repair"
+    signature = f"theorem {target} : (2 : Nat) + 1 = 3 := by"
     seed = "exact True.intro"
     tactics = ("rfl", "exact rfl", "decide", "simp", "trivial")
-    report = {"status": "not tested", "seed_rejected": False, "verified": False}
+    report = {"status": "not tested", "seed_rejected": False, "verified": False, "model_calls": 0}
     if lean.strict_sandbox():
         scratch = project / "tmp"
         if scratch.is_symlink():
@@ -169,16 +170,18 @@ def _repair_probe(model: str, project: Path) -> dict:
     with TemporaryDirectory(prefix="prover_probe_", dir=project / "tmp" if lean.strict_sandbox() else project) as tmp:
         path = Path(tmp) / "Probe.lean"
 
-        def check(tactic: str) -> tuple[bool, str]:
-            path.write_text(f"import Init\n{signature}\n  {tactic}\n", encoding="utf-8")
-            return lean.check_file(path, project, timeout=45)
-
-        accepted, output = check(seed)
+        spec = Path(tmp) / "Reference.lean"
+        header = f"import Init\n{signature}\n  "
+        reference = (header + "sorry\n").encode()
+        spec.write_bytes(reference)
+        path.write_bytes((header + seed + "\n").encode())
+        accepted, output = lean.check_file(path, project, timeout=45)
         # Distinguish a genuine compiler rejection from a missing toolchain,
         # setup failure or timeout. Never forward raw diagnostics or paths.
-        if accepted or not any(
-            d.severity == "error" and d.line == 3 and Path(d.file).name == path.name
-            and "type mismatch" in d.message.lower() for d in lean.parse_diagnostics(output)
+        errors = [d for d in lean.parse_diagnostics(output) if d.severity == "error"]
+        if accepted or not errors or not all(
+            d.line == 3 and Path(d.file).name == path.name and "type mismatch" in d.message.lower()
+            for d in errors
         ):
             return {**report, "status": "seed check failed"}
         report["seed_rejected"] = True
@@ -193,9 +196,24 @@ def _repair_probe(model: str, project: Path) -> dict:
         tactic = " ".join(llm.extract_lean_code(reply.content).split()).removeprefix("by ")
         if tactic not in tactics:
             return {**report, "status": "unexpected tactic"}
-        verified, _ = check(tactic)
-        return {**report, "status": "ok" if verified else "repair failed",
-                "tactic": tactic, "verified": verified}
+        candidate = (header + tactic + "\n").encode()
+        report.update(tactic=tactic, target=target, source_sha256=digest(candidate), spec_sha256=digest(reference))
+        try:
+            path.write_bytes(candidate)
+            result = check.check_path(path, against=spec, replay=True, timeout=45)
+        except (OSError, leantool.LeanToolError):
+            return {**report, "status": "checker unavailable"}
+        # The probe is a fixed theorem. Neither an exit status nor a proof of
+        # any other statement, even in the same folder, can certify a repair.
+        matched = (result.target_matched and result.targets == [target]
+                   and result.source_sha256 == report["source_sha256"] and result.spec_sha256 == report["spec_sha256"])
+        verified = matched and check.verified_reply(result.as_dict(), report["source_sha256"], report["spec_sha256"])
+        status = "ok" if verified else "repair failed"
+        if ((result.audit_ok and result.replayed is None) or
+                any(f.kind in ("unavailable", "timed_out", "disabled") for f in result.findings)):
+            status = "checker unavailable"
+        return {**report, "status": status, "verified": verified, "replayed": result.replayed,
+                "target_matched": matched, "audited": result.audit_ok}
 
 
 def _doctor(args: argparse.Namespace) -> int:
@@ -242,6 +260,8 @@ def _diagnose(args, provider, model, lean):
     with models.provider_scope(provider) if provider else nullcontext():
         config = llm.provider_for_run(model)
         fixes = []
+        if args.repair and lean.get("toolchain") != PIN:
+            fixes.append(f"A repair check requires {PIN}.")
         if not lean["lakefile"]:
             fixes.append("Run prover init or set PROVER_LEAN_DIR to the Lean project containing the Lake file.")
         if not lean["lean"] or not lean["lake"]:
@@ -251,11 +271,19 @@ def _diagnose(args, provider, model, lean):
         # A repair probe imports only Init and can run in a standard-library project.
         if not lean["mathlib"] and not args.repair:
             fixes.append("Install the project's Mathlib dependencies and obtain the build cache.")
+        live = None
+        if args.live:
+            if args.repair and fixes:
+                live = {"completion": "blocked", "discovery": "skipped", "streaming": "skipped", "tools": "skipped"}
+            else:
+                live = live_probe(config, model)
         report = {"lean": lean, "provider": config.public_info(), "model": model,
-                  "offline": offline(), "fixes": fixes, "live": live_probe(config, model) if args.live else None}
+                  "offline": offline(), "fixes": fixes, "live": live}
         if args.repair:
             repair = {"status": "not tested", "seed_rejected": False, "verified": False}
-            if report["live"]["completion"] == "ok" and not fixes:
+            if fixes:
+                repair["status"] = "blocked"
+            elif report["live"]["completion"] == "ok":
                 try:
                     repair = _repair_probe(model, Path(lean["project"]))
                 except OSError:

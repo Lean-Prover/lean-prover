@@ -1,0 +1,134 @@
+// Optional server-sent events for text chat. A delta may update the display
+// but cannot enter history until the provider has ended the response cleanly.
+namespace prover
+
+priv struct TextStream {
+    wire: str, body: str = "", usage: std.json.Value = .Null,
+    complete: bool = false, stopped: bool = false, failed: bool = false,
+}
+
+priv fn text_delta(mut s: TextStream, data: str) {
+    if s.failed || data.is_empty() { return }
+    let openai = s.wire != "anthropic" && s.wire != "responses"
+    if data == "[DONE]" {
+        if openai { s.complete = true }
+        return
+    }
+    let .Ok(event) = (try parse(data)) else { s.failed = true; return }
+    let kind = text(event,"type")
+    if !event.is_object() || !field(event,"error").is_null() || kind == "error" ||
+       kind == "response.failed" || kind == "response.incomplete" {
+        s.failed = true
+        return
+    }
+    if s.complete { return }
+    if s.wire == "responses" {
+        if kind == "response.output_text.delta" { s.body.push(text(event,"delta")) }
+        if kind == "response.completed" {
+            let result = field(event,"response")
+            s.usage = field(result,"usage")
+            s.complete = text(result,"status") == "completed" && field(result,"error").is_null()
+            if !s.complete { s.failed = true }
+        }
+    } else if s.wire == "anthropic" {
+        let delta = field(event,"delta")
+        if kind == "message_start" { s.usage = field(field(event,"message"),"usage") }
+        if kind == "content_block_start" && text(field(event,"content_block"),"type") == "text" {
+            s.body.push(text(field(event,"content_block"),"text"))
+        }
+        if kind == "content_block_delta" && text(delta,"type") == "text_delta" { s.body.push(text(delta,"text")) }
+        if kind == "message_delta" {
+            if field(event,"usage").is_object() { s.usage = merged(s.usage,field(event,"usage")) }
+            let reason = text(delta,"stop_reason")
+            if !reason.is_empty() && reason != "end_turn" && reason != "stop_sequence" { s.failed = true }
+        }
+        if kind == "message_stop" { s.complete = true }
+    } else {
+        if field(event,"usage").is_object() { s.usage = field(event,"usage") }
+        let first = field(event,"choices").at(0) ?? .Null
+        if count(first,"index") != 0 { return }
+        let reason = text(first,"finish_reason")
+        if !reason.is_empty() && reason != "stop" { s.failed = true; return }
+        let content = text(field(first,"delta"),"content")
+        if s.stopped && !content.is_empty() { s.failed = true; return }
+        s.body.push(content)
+        if reason == "stop" { s.stopped = true }
+    }
+    if s.body.len() > 1048576 { s.failed = true }
+}
+
+priv fn stream_events(mut stream: TextStream, raw: str) {
+    let payload = ""
+    for line in raw.split("\n") {
+        let value = line.trim_end()
+        if value.is_empty() {
+            if !payload.is_empty() { text_delta(mut stream,payload); payload = "" }
+        } else if value.starts_with("data:") {
+            if !payload.is_empty() { payload.push("\n") }
+            payload.push(value[5..value.len()].trim())
+        }
+        if stream.failed { return }
+    }
+    if !payload.is_empty() { text_delta(mut stream,payload) }
+}
+
+priv fn stream_text(wire: str, raw: str, mut budget: Budget) -> str fails { Problem } {
+    // Some compatible endpoints always return one JSON body. Never retry a
+    // request just because a provider used its non-streaming format.
+    if raw.trim_start().starts_with("{") { return reply_text(wire,parse(raw)?,mut budget)? }
+    let state = TextStream { wire: wire.clone() }
+    stream_events(mut state,raw)
+    add_tokens(wire,state.usage,mut budget)?
+    if state.failed { fail problem("provider stream failed or was truncated") }
+    if !state.complete { fail problem("incomplete provider stream") }
+    if state.body.trim().is_empty() { fail problem("provider returned no text") }
+    state.body.trim()
+}
+
+priv fn streaming_chat(path: str, r: Route, timeout: u64, question: str, earlier: Vec<std.json.Value>, instructions: str,
+                       mut budget: Budget, signals: RunSignals) -> str needs { Runtime } fails { Problem } {
+    let wire = wire_name(r)
+    let config = curl_config(r,completion_endpoint(r))?
+    let request = model_payload(r,question,instructions,earlier)
+    let options = request_options(r,r.thinking,setting("max_tokens",4096)?,.None)
+    let fields = object([("stream",boolean(true))])
+    if wire != "anthropic" && wire != "responses" && origin_of(r.base).lower() == "https://api.openai.com" {
+        fields = merged(fields,object([("stream_options",object([("include_usage",boolean(true))]))]))
+    }
+    let data = merged(merged(request,options),fields)
+    config.push("no-buffer\ndata-binary = ${std.json.encode(data.encode())}\n")
+    let before = budget
+    let limit = std.num.min(timeout,configured_timeout("PROVER_LLM_TIMEOUT",600)?)
+    budget.calls += 1
+    errdefer { budget.usage_known = false }
+    curl_request(config,path,limit,false,signals)?
+    let answer = try stream_text(wire,bounded_read(path,4194304)?,mut budget)
+    charge(r,before,mut budget)
+    match answer { .Ok(value) => value.clone(), .Err(e) => fail problem(e.message) }
+}
+
+priv struct StreamView {
+    dir: str = "", seen: u64 = 0, cursor: u64 = 0, stream: TextStream = TextStream { wire:"" },
+}
+
+priv fn live_text(mut view: StreamView) needs { std.sys.Fs } {
+    if view.dir.is_empty() || view.stream.failed || view.stream.complete { return }
+    let file = "${view.dir}/stream"
+    let .Ok(stat) = (try std.sys.Fs.lstat(file)) else { return }
+    if !(stat.kind is .File) || stat.len > 4194304 || stat.len <= view.seen { return }
+    let .Ok(raw) = (try bounded_read(file,4194304)) else { return }
+    view.seen = raw.len()
+    if raw.len() <= view.cursor { return }
+    let tail = raw[view.cursor..raw.len()].clone()
+    let unix = if (try tail.rfind("\n\n")) is .Ok(pos) { pos+2 } else { 0u64 }
+    let windows = if (try tail.rfind("\r\n\r\n")) is .Ok(pos) { pos+4 } else { 0u64 }
+    let end = std.num.max(unix,windows)
+    if end == 0 { return }
+    stream_events(mut view.stream,tail[0..end])
+    view.cursor += end
+}
+
+priv fn close_stream(mut ui: Screen) needs { std.sys.Fs, std.sys.Stdio } {
+    if !ui.prompt.live.dir.is_empty() { discard_dir(ui.prompt.live.dir) }
+    ui.prompt.live = StreamView {}
+}

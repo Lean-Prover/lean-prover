@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -17,9 +19,20 @@ from contextvars import copy_context
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .. import lean, llm
+from .. import check, disprove, lean, leantool, llm, validate
 from ..events import counterexample, result_summary
-from ..prover_loop import run_metadata
+from ..problems import outcome_counts, statement_hash
+from ..proofkit import digest
+from ..proofkit.engine import strict_json
+from ..proofkit.toolchain import read_pin
+from ..prover_loop import (
+    HEADER,
+    _resolve_lean_dir,
+    hammer_settings,
+    proof_outcome,
+    run_metadata,
+)
+from ..provider_config import models_disabled
 from .common import _lazy_main, _warn_model_mismatch
 from .leaderboard import (
     LEADERBOARD_SOLVER,
@@ -31,13 +44,15 @@ from .leaderboard import (
 )
 
 _m = _lazy_main()
+_FAILED = frozenset({"error", "unavailable", "timed_out"})
+_JUDGED = frozenset({"verified", "refuted", "unresolved"})
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fd = -1
             fh.write(text)
             fh.flush()
@@ -68,15 +83,19 @@ def _prove_one(p: dict, max_steps: int, idx: int, total: int, goal_feedback: boo
                          goal_feedback=goal_feedback, record_session=record_session,
                          skip_hammers=skip_hammers, difficulty=p.get("difficulty"),
                          full_file=full_file, adaptive_steps=adaptive_steps)
-    from ..problems import statement_hash
-
+    outcome = proof_outcome(r, p["statement"])
+    verified = outcome == "verified"
+    refutation = getattr(r, "refutation", None)
     result = {
         "id": p["id"],
         "difficulty": p.get("difficulty"),
         "statement": p["statement"],
         "statement_hash": statement_hash(p["statement"]),
-        "proved": r.proved,
-        "verification": "skipped" if os.getenv("PROVER_SKIP_AXIOM_AUDIT") == "1" else "lean",
+        "proved": verified,
+        "verified": verified,
+        "outcome": outcome,
+        "verification": "lean" if verified or outcome == "refuted" else None,
+        "statement_sha256": digest(p["statement"].strip()),
         "steps": r.steps,
         "seconds": round(r.seconds, 1),
         "tokens": r.total_tokens,
@@ -87,14 +106,16 @@ def _prove_one(p: dict, max_steps: int, idx: int, total: int, goal_feedback: boo
         "lean_file": getattr(r, "lean_file", None),
         "trace": r.trace,
         "attempts": len(r.attempts),
-        **({"proof": proof} if r.proved and (proof := getattr(r, "proof", "")) else {}),
-        **({"false": counterexample(refutation)} if (refutation := getattr(r, "refutation", None)) else {}),
+        **({"proof": r.proof, "check": r.check} if verified else {}),
+        **({"false": counterexample(refutation), "refutation_check": refutation}
+           if outcome == "refuted" else {}),
         **({"error": error} if (error := getattr(r, "error", "")) else {}),
     }
     cost_str = (f" cost={llm.cost_text(result['cost_usd'])} ({result['pricing_status']})"
                 if result["model_calls"] else "")
     if not quiet:
-        said = next((e for e in reversed(r.trace) if e.get("event") == "result"), {"proved": r.proved, "steps": r.steps})
+        said = {"proved": verified, "steps": r.steps, "seconds": r.seconds, "error": result.get("error"),
+                "refutation": result.get("refutation_check"), "stopped": outcome == "cancelled"}
         print(f"    -> {result_summary(said)} ({r.total_tokens} tokens{cost_str})")
     return result, r.total_tokens, r.estimated_cost_usd
 
@@ -116,11 +137,10 @@ class RunInterrupted(KeyboardInterrupt):
 
 
 def _error_result(p: dict, exc: Exception) -> dict:
-    from ..problems import statement_hash
-
     print(f"    -> ERROR {p['id']}: {exc}", file=sys.stderr)
     return {"id": p["id"], "difficulty": p.get("difficulty"), "statement": p["statement"],
             "statement_hash": statement_hash(p["statement"]), "proved": False, "steps": 0, "seconds": 0.0,
+            "verified": False, "outcome": "error", "statement_sha256": digest(p["statement"].strip()),
             "tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None,
             "model_calls": 0, "provider": None, "model": None, "pricing_status": "unknown_usage",
             "session": None, "trace": [], "attempts": 0, "error": str(exc)}
@@ -194,10 +214,188 @@ def _run_problems(
     return results, total_tokens, total_cost
 
 
+def _engine_sources() -> str:
+    """Fingerprint installed solver sources even in a locally modified checkout."""
+    root = Path(__file__).resolve().parents[1]
+    total = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.suffix in {".py", ".lean"} and path.is_file():
+            total.update(path.relative_to(root).as_posix().encode() + b"\0")
+            total.update(hashlib.sha256(path.read_bytes()).digest())
+    return total.hexdigest()
+
+
+def _bench_settings(args, tasks: list[dict]) -> dict:
+    """Record the approved mode and effective per-tier budgets without credentials."""
+    from .. import router
+    from ..provider_config import offline
+
+    root = _resolve_lean_dir()
+    routes = {}
+    for tier in sorted({p.get("difficulty") or "" for p in tasks}):
+        if models_disabled() or args.max_steps <= 0:
+            routes[tier] = {"max_steps": 0, "model": "", "provider": None}
+        else:
+            cfg = router.select(tier, max_steps=args.max_steps)
+            routes[tier] = {"max_steps": args.max_steps, **cfg, "provider": llm.provider_for_run(cfg["model"]).public_info()}
+    return {
+        "profile": "kernel", "engine_source_sha256": _engine_sources(),
+        "lean": read_pin(root), "project_sha256": check.project_digest(root),
+        "allowed_axioms": sorted(check.STANDARD_AXIOMS), "routes": routes, "offline": offline(),
+        "parallel": args.parallel, "max_steps": args.max_steps, "attempts": args.n_attempts,
+        "adaptive": args.adaptive, "hammers": not args.no_hammers, "goal_feedback": not args.no_goal_feedback,
+        "full_file": args.full_file, "search": None if args.no_hammers else hammer_settings(),
+    }
+
+
+def _same_audit(old: dict, fresh: dict) -> bool:
+    return all(old.get(k) == fresh.get(k) for k in (
+        "toolchain", "source_sha256", "spec_sha256", "targets", "theorems", "allowed_axioms", "axioms"
+    )) and old.get("receipt", {}).get("project_sha256") == fresh.get("receipt", {}).get("project_sha256")
+
+
+def _replay_negative(row: dict, root: Path) -> dict:
+    statement, saved = row["statement"], row.get("refutation_check")
+    if not disprove.is_refuted(statement, saved) or not saved.get("proposition"):
+        raise ValueError("the original negation receipt is missing")
+    proposal = {"statement": saved["proposition"]}
+    fresh = disprove.replay(root, statement, proposal, HEADER, candidate=saved["lean"])
+    if (not disprove.is_refuted(statement, fresh)
+            or fresh["original"] != saved["original"]
+            or fresh["negation_spec"] != saved["negation_spec"]
+            or not _same_audit(saved["check"], fresh["check"])):
+        raise ValueError("the original negation did not replay in this environment")
+    # A fresh proof of the negation does not authenticate saved witness text.
+    return {**row, "false": "verified negation", "refutation_check": fresh, "verification": "validated"}
+
+
+def _check_task_result(row: dict, task: dict) -> None:
+    """Check task and verdict consistency. This does not replay any proof."""
+    statement = task["statement"]
+    if (not isinstance(row, dict) or row.get("id") != task["id"] or row.get("statement") != statement
+            or row.get("difficulty") != task.get("difficulty")
+            or row.get("statement_hash") != statement_hash(statement)
+            or row.get("statement_sha256") != digest(statement.strip())
+            or type(row.get("tokens")) is not int or row["tokens"] < 0):
+        raise ValueError("the saved task order, statement or usage changed")
+    positive = row.get("proved") is True
+    negative = row.get("outcome") == "refuted"
+    if (row.get("proved") is not positive or row.get("verified") is not positive
+            or (row.get("outcome") == "verified") != positive
+            or bool(row.get("proof")) != positive or bool(row.get("check")) != positive
+            or bool(row.get("false")) != negative or bool(row.get("refutation_check")) != negative
+            or row.get("outcome") not in _JUDGED | _FAILED | {"cancelled"}
+            or bool(row.get("error")) != (row.get("outcome") in _FAILED)):
+        raise ValueError("inconsistent saved verdict")
+
+
+def _resume_row(row: dict, task: dict, root: Path) -> dict:
+    """Treat saved rows as proposals. Never open a path supplied by a report."""
+    _check_task_result(row, task)
+    statement = task["statement"]
+    positive = row["proved"]
+    negative = row["outcome"] == "refuted"
+    row = {**row, "lean_file": None, "session": None}
+    if negative:
+        return _replay_negative(row, root)
+    if not positive:
+        return row
+    source = row["proof"]
+    if not validate.matches_proof(statement, source, row["check"]):
+        raise ValueError("the saved proof does not match its statement and receipt")
+    result = validate.validate_text(source, root, expected_signature=statement)
+    if (not result.ok or not validate.matches_proof(statement, source, result.evidence)
+            or not _same_audit(row["check"], result.evidence)):
+        raise ValueError("the previous proof did not replay in this environment")
+    return {**row, "check": result.evidence, "verification": "validated"}
+
+
+def _check_usage(row: dict, *, model_allowed: bool) -> None:
+    """Check saved usage for contradictions. Saved estimates remain self-reported."""
+    if not isinstance(row, dict) or any(type(row.get(k)) is not int or row[k] < 0 for k in
+                                        ("steps", "tokens", "prompt_tokens", "completion_tokens", "model_calls")):
+        raise ValueError("missing or negative saved usage")
+    calls = row["model_calls"]
+    if "attempt_usage" in row:
+        attempts = row["attempt_usage"]
+        if (not isinstance(attempts, list) or len(attempts) < 2 or len(attempts) != row.get("attempts")
+                or any(not isinstance(item, dict) or type(item.get("model_calls")) is not int
+                       or item["model_calls"] < 0 or "attempt_usage" in item
+                       or not model_allowed and (item.get("model") or item.get("provider") or item.get("cost_usd"))
+                       for item in attempts)
+                or sum(item["model_calls"] for item in attempts) != calls):
+            raise ValueError("inconsistent per-attempt usage")
+    amount, pricing = row.get("cost_usd"), row.get("pricing_status")
+    if ((amount is not None and (type(amount) not in (float, int) or amount < 0
+                                or isinstance(amount, float) and not math.isfinite(amount)))
+            or pricing not in {"estimated", "not_used", "unknown_usage", "unknown_price", "partial"}
+            or pricing == "estimated" and amount is None
+            or pricing not in {"estimated", "not_used"} and amount is not None
+            or calls and (not model_allowed or pricing == "not_used")
+            or not calls and (row["tokens"] or row["prompt_tokens"] or row["completion_tokens"] or amount)
+            # A successful hammer records the tactic number in steps, even
+            # with no inference budget. Model calls and tokens are separate.
+            or not model_allowed and (row.get("model") or row.get("provider")
+                                      or row["steps"] and row.get("outcome") != "verified")):
+        raise ValueError("inconsistent saved usage or model route")
+
+
+def checked_rows(tasks: list[dict], rows: list[dict], settings: dict, *, interrupted: bool = False) -> list[dict]:
+    """Use one task, usage and receipt check before printing, recording or exporting a score."""
+    if interrupted:
+        # Parallel work can finish out of order. The collector sorts the
+        # surviving rows into task order, but the subset may have gaps.
+        finished = {row["id"] for row in rows}
+        tasks = [task for task in tasks if task["id"] in finished]
+    if len(tasks) != len(rows):
+        raise ValueError("incomplete problem set")
+    summaries = []
+    for task, row in zip(tasks, rows, strict=True):
+        _check_task_result(row, task)
+        route = settings["routes"][task.get("difficulty") or ""]
+        _check_usage(row, model_allowed=route["max_steps"] > 0)
+        summary = _public_row(row)
+        evidence = summary["outcome"] in {"verified", "refuted"}
+        if (summary["outcome"] != row["outcome"]
+                or row.get("verification") not in (("validated", "lean") if evidence else (None,))):
+            raise ValueError(f"missing or inconsistent verdict on {task['id']}")
+        summaries.append(summary)
+    return summaries
+
+
+def _resume(raw: bytes, tasks: list[dict], settings: dict, prov: dict) -> list[dict]:
+    prior = strict_json(raw.decode())
+    if (not isinstance(prior, dict) or not prov["problems_sha256"]
+            or any(prior.get(k) != v for k, v in prov.items())
+            or prior.get("max_steps") != settings["max_steps"] or prior.get("settings") != settings
+            or prior.get("solver") != LEADERBOARD_SOLVER or prior.get("schema_version") != SCHEMA_VERSION):
+        raise ValueError("different problem set, environment or solver settings")
+    rows = prior.get("results")
+    if not isinstance(rows, list) or len(rows) < len(tasks):
+        raise ValueError("the report lacks a consecutive prefix")
+    root = _resolve_lean_dir()
+    saved = []
+    for row, task in zip(rows[:len(tasks)], tasks, strict=True):
+        route = settings["routes"][task.get("difficulty") or ""]
+        _check_usage(row, model_allowed=route["max_steps"] > 0)
+        saved.append(_resume_row(row, task, root))
+    return saved
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
-    _warn_model_mismatch()
+    if args.max_steps < 0:
+        print("Expected a nonnegative model step budget.", file=sys.stderr)
+        return 2
+    if models_disabled():
+        args = argparse.Namespace(**(vars(args) | {"max_steps": 0}))
+    if args.max_steps == 0 and args.no_hammers:
+        print("Enable automation to benchmark without model steps.", file=sys.stderr)
+        return 2
+    if args.max_steps > 0:
+        _warn_model_mismatch()
     from ..problems import active_problems, load_problems
 
+    prov = provenance(args.problems)
     problems_all = load_problems(args.problems)
     set_name = _resolve_set_name(args.problems, getattr(args, "set", None))
     if set_name is not None:
@@ -209,7 +407,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
         print(f"--start must be >= 1 (got {args.start})", file=sys.stderr)
         return 2
     start = args.start - 1  # 1-indexed for humans
-    problems = [p.as_dict() for p in active_problems(problems_all)[start:]]
+    tasks = [p.as_dict() for p in active_problems(problems_all)]
+    problems = tasks[start:]
 
     goal_feedback = not args.no_goal_feedback
 
@@ -220,16 +419,27 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if not problems:
         print(f"--start {args.start}: past the last problem", file=sys.stderr)
         return 2
-    prov = provenance(args.problems)
+    if provenance(args.problems) != prov:
+        print("Problem set changed while loading.", file=sys.stderr)
+        return 2
     earlier: list[dict] = []
+    recorded = None
+    solver_settings = _bench_settings(args, tasks)
+    report = Path(args.report) if args.report else None
+    partial = report.with_name(f"{report.stem}.partial{report.suffix}") if report else None
+    source = Path(args.problems).resolve()
+    outputs = [Path(p).resolve() for p in (report, partial, getattr(args, "results", None)) if p]
+    if (source in outputs or len(set(outputs)) != len(outputs)
+            or source.is_dir() and any(p.is_relative_to(source) for p in outputs)):
+        print("Choose separate problem, report and result files.", file=sys.stderr)
+        return 2
     if start and args.report and Path(args.report).exists():
-        prior = json.loads(Path(args.report).read_text(encoding="utf-8"))
-        if (prior.get("problems_sha256"), prior.get("max_steps")) != (prov["problems_sha256"], args.max_steps):
-            print(f"{args.report} is from a different problem set or step budget; pass another --report",
-                  file=sys.stderr)
+        try:
+            recorded = Path(args.report).read_bytes()
+            earlier = _resume(recorded, tasks[:start], solver_settings, prov)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, leantool.LeanToolError) as exc:
+            print(f"Cannot resume {args.report}: {exc}. Use a new report.", file=sys.stderr)
             return 2
-        todo = {p["id"] for p in problems}
-        earlier = [r for r in prior["results"] if r["id"] not in todo]
     started = time.monotonic()
     interrupted = False
     try:
@@ -247,57 +457,96 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if earlier:
         results = earlier + results
         total_tokens = sum(r["tokens"] for r in results)
-    metadata = _bench_metadata(results)
 
-    solved = sum(1 for r in results if r["proved"])
-    print(f"\nScore: {solved}/{len(results)}")
-    print(f"Total tokens: {total_tokens}, estimated cost: {llm.cost_text(metadata['total_cost_usd'])} "
-          f"({metadata['pricing_status']})")
-    _print_breakdown(results)
+    def changed() -> bool:
+        try:
+            return (provenance(args.problems) != prov or solver_settings != _bench_settings(args, tasks)
+                    or recorded is not None and Path(args.report).read_bytes() != recorded)
+        except OSError:
+            return True
+
+    if changed():
+        print("Benchmark inputs, report or environment changed. Discarded this run.", file=sys.stderr)
+        return 2
+    try:
+        summaries = checked_rows(tasks if earlier else problems, results, solver_settings, interrupted=interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"Benchmark results rejected. {exc}", file=sys.stderr)
+        return 2
+    metadata = _bench_metadata(results)
+    solved = sum(r["proved"] for r in summaries)
     if getattr(args, "validate", False):
-        from ..prover_loop import _get_lean_file, _resolve_lean_dir
+        from ..prover_loop import _get_lean_file
         from ..validate import validate_file
 
         lean_dir = _resolve_lean_dir()
-        validated = 0
-        for r in results:
+        validated = sum(r["proved"] for r in earlier)
+        for r in results[len(earlier):]:
+            if r.get("outcome") == "refuted":
+                try:
+                    r.update(_replay_negative(r, lean_dir))
+                except (ValueError, OSError, leantool.LeanToolError) as exc:
+                    r.pop("false", None)
+                    r.pop("refutation_check", None)
+                    r.update(outcome="error", verification=None, error=str(exc))
+                continue
             if r["proved"]:
                 lf = Path(r.get("lean_file") or _get_lean_file(r["id"], lean_dir))
                 if not lf.exists():
                     print(f"  validate fail {r['id']}: proof file missing ({lf})", file=sys.stderr)
-                    r["proved"] = False
+                    r.update(proved=False, verified=False, verification=None, outcome="error", error="proof file missing")
+                    r.pop("check", None)
+                    r.pop("proof", None)
                     continue
                 vr = validate_file(lf, lean_dir, expected_signature=r.get("statement", ""))
-                if vr.ok:
+                if vr.ok and validate.matches_proof(r["statement"], r.get("proof", ""), vr.evidence):
                     validated += 1
+                    r.update(check=vr.evidence, verification="validated")
                 else:
-                    print(f"  validate fail {r['id']}: {vr.reason}")
-                    r["proved"] = False
-        print(f"Validated: {validated}/{solved} (comparator)")
-        solved = sum(1 for r in results if r["proved"])
-        print(f"Validated score: {solved}/{len(results)}")
-    report = Path(args.report) if args.report else None
-    if report and interrupted:
-        report = report.with_name(f"{report.stem}.partial{report.suffix}")
+                    reason = vr.reason if not vr.ok else "proof inputs changed"
+                    print(f"  validate fail {r['id']}: {reason}")
+                    r.update(proved=False, verified=False, verification=None, outcome="error", error=reason)
+                    r.pop("check", None)
+                    r.pop("proof", None)
+        if changed():
+            print("Inputs changed during validation. Discarded this run.", file=sys.stderr)
+            return 2
+        print(f"Validated: {validated}/{solved} (kernel replay)")
+        # Rows that did not replay have been downgraded to errors.
+        summaries = [_public_row(row) for row in results]
+
+    counts = outcome_counts(summaries, len(tasks), not interrupted)
+    solved, refuted = counts["score"], counts["refuted"]
+    complete, unjudged = counts["complete"], counts["unjudged"]
+    if complete:
+        label = "Validated score" if getattr(args, "validate", False) else "Score"
+        print(f"\n{label}: {solved}/{len(tasks)}")
+    else:
+        print(f"\nNo score. {unjudged} unjudged, {solved} verified, {refuted} refuted.")
+    print(f"Total tokens: {total_tokens}, estimated cost: {llm.cost_text(metadata['total_cost_usd'])} "
+          f"({metadata['pricing_status']})")
+    _print_breakdown(results)
+    if interrupted:
+        report = partial
     if report:
         _atomic_write_text(
             report,
             json.dumps({
-                "score": solved, "total": len(results),
-                "total_tokens": total_tokens, **metadata,
+                **counts, "total_tokens": total_tokens, **metadata,
                 "max_steps": args.max_steps, "solver": LEADERBOARD_SOLVER,
-                "schema_version": SCHEMA_VERSION, "complete": not interrupted,
+                "schema_version": SCHEMA_VERSION, "settings": solver_settings,
                 "results": results, **prov,
             }, indent=2),
         )
         print(f"Report written to {report}")
     results_path = getattr(args, "results", None)
     if results_path and not interrupted:
-        write_results(results_path, results, args, prov, wall_seconds=time.monotonic() - started if not start else None)
+        write_results(results_path, results, args, prov, complete=complete, settings=solver_settings, problems=len(tasks),
+                      wall_seconds=time.monotonic() - started if not start else None)
     if interrupted:
         return 130
-    # Nothing could be tried: that is a broken setup, not a score.
-    return 2 if all(r.get("error") for r in results) else 0
+    # Keep the compatibility CLI's mixed-run exit. Consumers must check complete.
+    return 2 if unjudged == len(tasks) else 0
 
 
 def _bench_metadata(results: list[dict]) -> dict:
@@ -313,9 +562,53 @@ def _bench_metadata(results: list[dict]) -> dict:
             "models": names, "providers": routes}
 
 
+def _public_check(report: dict) -> dict:
+    """Only the audit summary and input identities, never local paths or logs."""
+    fields = ("verified", "ok", "verdict", "scope", "targets", "target_matched", "audit_ok", "replayed",
+              "partial", "allowed_axioms", "axioms", "input_sha256", "source_sha256", "spec_sha256",
+              "statement_sha256", "olean_sha256", "toolchain")
+    return {key: report[key] for key in fields if key in report}
+
+
+def _public_row(row: dict) -> dict:
+    """Summarize a just-checked row without upgrading a proposal to a verdict."""
+    statement = row["statement"]
+    outcome = row.get("outcome", "unresolved")
+    claimed = row.get("proved") is True
+    negative = row.get("refutation_check")
+    accepted = (not row.get("error") and row.get("verification") != "skipped"
+                and row.get("verified") is claimed and row.get("proved") is claimed)
+    positive = (accepted and claimed and not row.get("false") and not negative and outcome == "verified"
+                and validate.matches_proof(statement, row.get("proof"), row.get("check")))
+    refuted = (accepted and not claimed and not row.get("check") and not row.get("proof")
+               and outcome == "refuted" and disprove.is_refuted(statement, negative))
+    result = {k: row[k] for k in ("id", "difficulty", "statement", "steps", "seconds", "tokens",
+                                   "cost_usd", "statement_hash", "model", "provider", "model_calls",
+                                   "pricing_status", "attempt_usage") if k in row}
+    if type(row.get("attempts")) is int:
+        result["attempts"] = row["attempts"]
+    if positive:
+        result.update(proof=row["proof"], check=_public_check(row["check"]))
+    elif refuted:
+        result["refutation"] = {k: negative[k] for k in (
+            "original", "original_sha256", "statement_sha256", "proposition", "negation_spec", "lean") if k in negative}
+        result["refutation"]["check"] = _public_check(negative["check"])
+    elif row.get("error"):
+        outcome = outcome if outcome in _FAILED else "error"
+    elif claimed or row.get("false") or negative or row.get("verified") or outcome in {"verified", "refuted"}:
+        outcome = "unaudited"
+    elif outcome not in {"error", "cancelled", "unresolved", "rejected", "timed_out", "unavailable"}:
+        outcome = "unresolved"
+    return {**result, "proved": positive, "verified": positive, "outcome": outcome,
+            "statement_sha256": digest(statement),
+            "verification": ("validated" if row.get("verification") == "validated" else "lean")
+            if positive or refuted else "skipped" if row.get("verification") == "skipped" else None}
+
+
 def write_results(path: str, results: list[dict], args: argparse.Namespace,
                   prov: dict | None = None, solver: str = LEADERBOARD_SOLVER,
-                  *, wall_seconds: float | None = None) -> None:
+                  *, wall_seconds: float | None = None, complete: bool = True,
+                  settings: dict | None = None, problems: int | None = None) -> None:
     """Write a compact, web-friendly per-problem results document.
 
     Leaner than ``--report``: per-problem entries carry only the fields the
@@ -324,28 +617,10 @@ def write_results(path: str, results: list[dict], args: argparse.Namespace,
     commit.
     """
     metadata = _bench_metadata(results)
-    model = getattr(args, "name", None) or metadata["model"] or llm.model()
-    compact = [
-        {
-            "id": r["id"],
-            "difficulty": r.get("difficulty"),
-            "statement": r["statement"],
-            "proved": r["proved"],
-            "steps": r["steps"],
-            "seconds": r["seconds"],
-            "tokens": r["tokens"],
-            "outcome": ("unaudited" if r["proved"] and r.get("verification") == "skipped" else
-                        "verified" if r["proved"] else "refuted" if r.get("false") else
-                        "error" if r.get("error") else "unresolved"),
-            "verification": ("skipped" if r.get("verification") == "skipped" else "validated"
-                             if getattr(args, "validate", False) else "lean") if r["proved"] else None,
-            **{k: r[k] for k in ("cost_usd", "statement_hash", "model", "provider",
-                                   "model_calls", "pricing_status", "attempt_usage") if k in r},
-            **({"attempts": r["attempts"]} if type(r.get("attempts")) is int else {}),
-            **({"proof": r["proof"]} if r["proved"] and r.get("proof") else {}),
-        }
-        for r in results
-    ]
+    model = getattr(args, "name", None) or metadata["model"] or (
+        "unknown" if metadata["model_calls"] else "no model")
+    compact = [_public_row(row) for row in results]
+    counts = outcome_counts(compact, len(compact) if problems is None else problems, complete)
     _atomic_write_text(
         Path(path),
         json.dumps({
@@ -356,7 +631,9 @@ def write_results(path: str, results: list[dict], args: argparse.Namespace,
             "max_steps": args.max_steps,
             "date": datetime.now(UTC).date().isoformat(),
             "provenance": prov or {},
-            "complete": True,
+            **counts,
+            "total_tokens": sum(r.get("tokens", 0) for r in compact),
+            **({"settings": settings} if settings else {}),
             "n_attempts": getattr(args, "n_attempts", 1),
             **({"wall_seconds": round(wall_seconds, 2)} if wall_seconds is not None else {}),
             "results": compact,

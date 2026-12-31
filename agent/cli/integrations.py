@@ -192,11 +192,12 @@ Never request the browser link.""")
     command = os.path.abspath(executable) if executable else sys.executable
     argv = [] if command != sys.executable else ["-m", "agent.main"]
     argv += ["acp" if args.client == "acp" else "mcp", "--workspace", str(root)]
-    if not args.use_model and args.client != "acp":
-        argv.append("--no-model")
+    if not args.use_model and (args.provider or args.model):
+        raise ValueError("specify --use-model to enable a model in this client")
+    argv.append("--use-model" if args.use_model else "--no-model")
     from ..provider_config import offline
 
-    if offline():
+    if not args.use_model or offline():
         argv.append("--offline")
     for option in ("provider", "model"):
         if value := getattr(args, option, None):
@@ -212,7 +213,7 @@ Never request the browser link.""")
                 if not target.is_relative_to(root) or not target.is_file() or target.suffix != ".lean":
                     raise ValueError("expected a Lean file under --workspace")
                 check[key] = str(target.relative_to(root))
-        return _probe(command, argv, check)
+        return _probe(command, argv, check, root)
     if args.client == "codex":
         print("[mcp_servers.lean-prover]")
         for key, value in item.items():
@@ -277,8 +278,13 @@ def _probe_acp(command: str, args: list[str], root: Path) -> int:
     return 0
 
 
-def _probe(command: str, args: list[str], check: dict | None = None) -> int:
+def _probe(command: str, args: list[str], check: dict | None = None, root: Path = Path(".")) -> int:
     """Test the generated stdio command. Checking local files requires explicit opt-in."""
+    from ..check import verified_reply
+    from ..proofkit import digest
+    from ..proofkit.modules import FileRevision
+    from ..proofkit.report import _same
+
     messages = [
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                     "clientInfo": {"name": "prover-connect", "version": "1"}}},
@@ -287,7 +293,17 @@ def _probe(command: str, args: list[str], check: dict | None = None) -> int:
         {"id": 3, "method": "ping"},
     ]
     if check:
-        messages.append({"id": 4, "method": "tools/call", "params": {"name": "check_file", "arguments": check}})
+        source = FileRevision.capture(root / check["path"])
+        snapshot = "against" not in check
+        reference = source if snapshot else FileRevision.capture(root / check["against"])
+        if not snapshot:
+            source.require_separate(reference)
+        data = source.data
+        source_hash = digest(data)
+        spec_hash = source_hash if snapshot else digest(reference.data)
+        tool = "review_patch" if snapshot else "check_file"
+        arguments = {**check, "source": data.decode(), "base_sha256": source_hash} if snapshot else check
+        messages.append({"id": 4, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
     request = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
     try:
         proc = subprocess.run([command, *args], input=request, text=True, capture_output=True, timeout=900 if check else 45, check=True)
@@ -301,12 +317,16 @@ def _probe(command: str, args: list[str], check: dict | None = None) -> int:
         if check:
             answer = responses[4]
             report = answer["structuredContent"]
-            if report != json.loads(answer["content"][0]["text"]):
+            if not _same(report, json.loads(answer["content"][0]["text"])):
                 raise ValueError("MCP structured and text results disagree")
             if answer["isError"]:
                 print(json.dumps({**result, "ok": False, "error": report["error"]}))
                 return 2
-            result.update(check=report, verified=report["ok"] is True)
+            audit = report.get("check", {}) if snapshot else report
+            verified = (verified_reply(audit, source_hash, spec_hash)
+                        and (not snapshot or (report.get("base_sha256") == source_hash and report.get("ok") is True))
+                        and source.current() and (snapshot or reference.current()))
+            result.update(check=audit, scope="file_snapshot" if snapshot else "against", verified=verified)
         print(json.dumps(result))
         return 0 if result.get("verified", True) else 1
     except (subprocess.SubprocessError, ValueError, TypeError, LookupError, OSError):

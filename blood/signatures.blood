@@ -1,0 +1,113 @@
+// Trusted public keys are distributed separately. Authenticate the entire record,
+// including run-specific evidence, before rechecking separately supplied sources.
+namespace prover
+
+priv fn signing_material(line: str, secret: bool) -> [u8; 32] fails { Problem } {
+    let label = if secret { "lean-prover-ed25519-secret/v1 " } else { "lean-prover-ed25519-public/v1 " }
+    let .Ok(raw) = (try line.trim_end().strip_prefix(label)) else { fail problem("unexpected proof key format") }
+    let key = [0u8; 32]
+    if raw.len() != 64 || (std.enc.hex_decode(raw, mut key[0..32]) ?? 0) != 32 {
+        fail problem("expected a 32-byte proof key")
+    }
+    key
+}
+
+priv fn read_proof_key(path: str, secret: bool) -> [u8; 32] needs { std.sys.Fs } fails { Problem } {
+    let .Ok(stat) = (try std.sys.Fs.lstat(path)) else { fail problem("proof key is unavailable") }
+    if !(stat.kind is .File) || (secret && stat.mode.to_u32() & 63 != 0) {
+        fail problem("use a regular file and keep the signing key private (chmod 600)")
+    }
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 256)) else { fail problem("cannot read proof key") }
+    signing_material(bytes.to_str() ?? "", secret)?
+}
+
+// CLI only. Use the Linux kernel random device, keeping the library's existing
+// capability list. A short read or unavailable device is a hard error.
+priv fn signing_keygen(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let file = opt(cli, "generate-signing-key")
+    for key in cli.options.keys_view() {
+        if key != "generate-signing-key" && key != "json" { fail problem("generate the signing key separately") }
+    }
+    if !cli.args.is_empty() { fail problem("generate the signing key separately") }
+    let public = "$file.pub"
+    prepare_outputs([], [file.clone(), public.clone()])?
+    if exists(file) || exists(public) { fail problem("choose new key paths") }
+    let random = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open("/dev/random", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .Other) || std.sys.Fs.read_at(fd, 0, 32, mut random)? != 32 {
+            fail problem("expected 32 bytes from the Linux random device")
+        }
+    } catch {
+        std.sys.IoError { .. } => fail problem("the Linux random device is unavailable"),
+        _ => ?
+    }
+    let body = "lean-prover-ed25519-secret/v1 ${std.enc.hex_str(random.view_of())}\n"
+    let key = std.crypto.ed25519_public(signing_material(body, true)?)
+    let encoded = std.enc.hex_32(key)
+    create_private(file, body)?
+    if (try create_private(public, "lean-prover-ed25519-public/v1 $encoded\n")) is .Err(e) {
+        std.sys.Fs.remove(file) ?? ()
+        fail problem(e.message)
+    }
+    if has(cli, "json") {
+        put_line(object([("algorithm", string("Ed25519")), ("public_key", string(public)), ("key_id", string(digest(encoded)))]).encode())?
+    } else { put_line("Created a private signing key. Share only $public\nKey ID  ${digest(encoded)}")? }
+    0
+}
+
+priv fn signature_message(record: std.json.Value) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("lean-prover-proof/ed25519/v1\n")
+    bytes.push_str(checkpoint_json(record))
+    bytes
+}
+
+priv fn signed_proof(record: std.json.Value, seed: [u8; 32]) -> std.json.Value {
+    let id = digest(std.enc.hex_32(std.crypto.ed25519_public(seed)))
+    let message = signature_message(record)
+    let value = std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed, message.view_of()))
+    let sig = object([("algorithm", string("Ed25519")), ("key_id", string(id)), ("value", string(value))])
+    merged(record, object([("signature", sig)]))
+}
+
+priv fn check_authenticity(record: std.json.Value, key: [u8; 32]) fails { Problem } {
+    let sig = field(record, "signature")
+    let encoded = text(sig, "value")
+    if text(record, "format") != "lean-prover-proof/v1" || text(field(record, "certificate"), "schema") != "lean-prover/v1" ||
+       sig.len() != 3 || text(sig, "algorithm") != "Ed25519" || text(sig, "key_id") != digest(std.enc.hex_32(key)) || encoded.len() != 128 {
+        fail problem("missing or untrusted proof signature")
+    }
+    let .Ok(bytes) = (try std.enc.hex_decode_vec(encoded)) else { fail problem("malformed proof signature") }
+    let message = signature_message(merged(record, object([]), ["signature"]))
+    if !(std.crypto.ed25519_verify_bytes(key, message.view_of(), bytes) is .Valid) { fail problem("invalid proof signature") }
+}
+
+priv fn expected_proof(cli: Cli) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    if has(cli, "verify-key") && !has(cli, "expect-certificate") { fail problem("--verify-key needs --expect-certificate") }
+    if !has(cli, "expect-certificate") { return .Null }
+    let record = json_document(opt(cli, "expect-certificate"))?
+    if has(cli, "verify-key") {
+        check_authenticity(record, read_proof_key(opt(cli, "verify-key"), false)?)?
+    } else if has_key(record, "signature") { fail problem("provide the signer's trusted public key with --verify-key") }
+    record
+}
+
+priv fn signature_only(cli: Cli, record: std.json.Value) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    if !has(cli, "verify-key") || !cli.args.is_empty() || cli.options.len() != (if has(cli, "json") { 4 } else { 3 }) {
+        fail problem("use check --signature-only --expect-certificate FILE --verify-key PUBLIC [--json]")
+    }
+    let key = text(field(record, "signature"), "key_id")
+    if has(cli, "json") {
+        put_line(object([("authenticated", boolean(true)), ("key_id", string(key)), ("verified", boolean(false)),
+                         ("verdict", string("unverified")), ("replayed", std.json.Value.Null)]).encode())?
+    } else { put_line("Signature valid for $key. Proof unverified. This check did not run Lean.")? }
+    0
+}
+
+priv fn signing_options(cli: Cli) needs { std.sys.Fs } fails { Problem } {
+    if !has(cli, "sign-key") { return }
+    if !has(cli, "save-certificate") { fail problem("--sign-key needs --save-certificate") }
+    let _ = read_proof_key(opt(cli, "sign-key"), true)?
+}

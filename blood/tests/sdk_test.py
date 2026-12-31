@@ -72,8 +72,8 @@ def verify_lsp(path):
     for line in path.read_text().splitlines():
         record = json.loads(line)
         connections[record.pop("pid")].append(record)
-    # One-shot, persistent, explicit reset, rebuild and toolchain change.
-    assert len(connections) == 5, connections.keys()
+    # One-shot, persistent, reset, rebuild, in-flight replacement, toolchain change.
+    assert len(connections) == 6, connections.keys()
     for i, frames in enumerate(connections.values()):
         methods = [frame["method"] for frame in frames]
         assert methods[:3] == ["initialize", "initialized", "textDocument/didOpen"]
@@ -184,14 +184,21 @@ def verify_consumer(case):
     assert inspected(3)["result"] == {"before": "0", "after": "1"}
     reply("inspect_position", error="surrogate pair")
     reply("inspect_position", error="same snapshot")
-    for _ in range(3):
-        inspected(1)
+    inspected(1)
+    inspected(1)
+    reply("inspect_position", error="environment changed")
+    inspected(1)
+    inspected(1)
     assert next(answers) == next(answers) == original
     reply("inspect_position", error="source changed")
     assert next(answers) == "rejected changed file"
     assert next(answers) == "rejected non-lean"
     reply("check_file", error="outside workspace")
     reply("fill_gaps", error="permission required")
+    unavailable = reply("fill_gaps")
+    assert not unavailable["written"] and not unavailable["whole_file_verified"]
+    assert unavailable["check"]["verdict"] == "unverified"
+    assert unavailable["check"]["checkers"][0]["status"] == "unavailable"
     saved = reply("fill_gaps")
     assert saved["written"] and saved["whole_file_verified"]
     assert writable.read_text() == saved["source"] != original

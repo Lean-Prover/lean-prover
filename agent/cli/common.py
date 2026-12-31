@@ -31,8 +31,9 @@ def _warn_model_mismatch() -> None:
     """Fast endpoint sanity check: warn when no key is set or PROVER_MODEL isn't
     served, so that this shows in seconds. Lean's automation runs without a model."""
     from .. import llm
+    from ..provider_config import models_disabled
 
-    if os.getenv("PROVER_NO_MODEL") == "1":
+    if models_disabled():
         return
     if problem := llm.missing_key():
         print(f"[model warn] {problem}. Until then only Lean's own automation is used.", file=sys.stderr)

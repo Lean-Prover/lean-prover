@@ -4,10 +4,10 @@ namespace prover
 priv struct Terminal {
     problems: Vec<std.json.Value>, current: u64 = 0, opts: Options,
     path: str, disabled: bool = false, thinking: str = "off", theme: str = "prover-dark",
-    styles: std.json.Value = .Null,
+    styles: std.json.Value = .Null, force_screen: bool = false,
     session: str = "", tty: bool, runs: u64 = 0, solved: u64 = 0,
     tokens: u64 = 0, calls: u64 = 0, history: Vec<std.json.Value> = [], completed: Vec<str> = [], workers: u64 = 1,
-    cost: f64 = 0.0, priced: bool = true,
+    cost: f64 = 0.0, priced: bool = true, explicit_route: bool = false,
 }
 
 priv fn terminal_help() -> str {
@@ -16,8 +16,12 @@ Proofs     /prove [THEOREM], /run [COUNT] pending, /stop, /workers [N], /steps [
 Project    /project [DIR|CHECKPOINT], /check FILE, /fill FILE (preview), /review PATCH
 Sessions   /sessions [ID], /resume [ID], /branch ID [STEP], /tree, /fork [STEP]
            /name TITLE, /compact [HINT], /export FILE, /usage [ID|all], /new
-Dashboard  /status [DIR], /stats, /leaderboard, /doctor, /version, /update
+Dashboard  /status [DIR], /stats, /leaderboard, /doctor [--verify], /version, /update
 Models     /model [ID@PROVIDER|off], /models [add ID@PROVIDER|use ID|edit ID JSON|delete ID], /providers
+           /providers add NAME --url URL [--kind openai|responses|anthropic] [--model ID]
+           /providers key NAME, /providers --models NAME, /providers use NAME --model ID
+           /providers detect, /providers test NAME [--model ID --live], /providers routes
+           /providers route NAME --task TASK --model ID, /providers unroute TASK
            /thinking [LEVEL], /login [PROVIDER], /logout PROVIDER, /local [ACTION]
 Resources  /prompts [NAME|off], /skills, /contexts, /tools, /system, /extensions
 Settings   /settings, /theme [NAME], /permissions [list|mode|remember|revoke]
@@ -100,8 +104,9 @@ priv fn terminal_action(mut t: Terminal, command: str, arg: str) needs { Runtime
         "/model" | "/models" | "/theme" | "/thinking" | "/settings" => return terminal_settings(mut t, command, arg)?,
         "/skills" | "/prompts" | "/contexts" | "/tools" => return terminal_resources(mut t, command, arg)?,
         "/login" | "/update" | "/local" | "/doctor" => return terminal_service(t, command, arg)?,
+        "/providers" => return terminal_providers(mut t, arg)?,
         "/logout" => return forget_key(arg)?,
-        "/extensions" => return put_line("No extensions. Start with tui --extensions PATH to load one.")?,
+        "/extensions" => return put_line("No extensions. Start with prover --extensions PATH to load one.")?,
         "/workers" => {
             if !arg.is_empty() { t.workers = natural(arg, "workers", 16)? }
             return put_line("Proof workers  ${t.workers}")?
@@ -143,9 +148,10 @@ priv fn terminal_action(mut t: Terminal, command: str, arg: str) needs { Runtime
             if t.session.is_empty() || arg.is_empty() { fail problem("run a recorded proof and supply an output path") }
             return export_session(parse_cli(["export", t.session.clone(), "-o", arg.clone()])?)?
         },
-        "/usage" | "/sessions" | "/check" | "/providers" | "/review" | "/version" | "/leaderboard" => {
+        "/usage" | "/sessions" | "/check" | "/review" | "/version" | "/leaderboard" => {
             let name = command[1..command.len()].clone()
             let argv: Vec<str> = [name]
+            if command == "/check" && t.opts.standard { argv.push("--stdlib") }
             if !arg.is_empty() { argv.append_move(["--", arg.clone()]) }
             let _ = dispatch(parse_cli(argv)?)?
             return
@@ -168,28 +174,44 @@ priv fn terminal(cli: Cli) needs { ScreenServices } fails { Problem } {
     let problems = load_problems(read(path)?, false)?
     if problems.is_empty() { fail problem("no problems in catalog") }
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if has(cli,"screen") && has(cli,"line") { fail problem("choose --screen or --line") }
+    if has(cli,"screen") && !tty { fail problem("--screen needs interactive input and output. Use --line for pipes.") }
     let preferences = tui_preferences()
     let saved = thinking_level(text(preferences, "thinking_level")) ?? "off"
     let thinking = thinking_level(display_setting("thinking", saved))?
     let style = text(preferences, "theme")
-    let theme = clean_text(display_setting("theme", if style.is_empty() { "prover-dark" } else { style.clone() }))?
+    let initial = if has(cli, "browse") || has(cli, "problems") || has(cli, "line") || !tty { "prover-dark" } else { "graphite" }
+    let theme = clean_text(display_setting("theme", if style.is_empty() { initial.clone() } else { style.clone() }))?
     let t = Terminal { problems, path, opts: options(cli)?, tty, thinking, theme, workers: parallelism(cli)?,
-                       disabled: has(cli, "no-model") || enabled("PROVER_NO_MODEL") }
-    match try theme_styles(t.theme) {
+                       disabled: has(cli, "no-model") || enabled("PROVER_NO_MODEL"),
+                       explicit_route: has(cli, "model") || has(cli, "provider"), force_screen:has(cli,"screen") }
+    match try theme_styles(t.theme,t.force_screen) {
         .Ok(styles) => { t.styles = styles.clone() },
-        .Err(_) => { t.theme = "prover-dark"; t.styles = theme_styles(t.theme)? },
+        .Err(_) => { t.theme = "prover-dark"; t.styles = theme_styles(t.theme,t.force_screen)? },
     }
     if t.opts.route is .Some(r) { t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() }) }
     let paths = repeated(cli, "extensions")
-    if tty && !has(cli, "line") && env("TERM") != "dumb" {
-        if dashboard(mut t, paths)? { return }
+    if tty && !has(cli,"line") {
+        if env("TERM") != "dumb" || has(cli,"screen") {
+            if dashboard(mut t, paths, cli)? { return }
+            if has(cli,"screen") { fail problem("Cannot start the screen. Check the terminal and enable at least two Blood worker threads.") }
+            put_line("Line mode. Full screen needs a terminal and at least two Blood worker threads.")?
+        } else {
+            put_line("Line mode for TERM=dumb. In an ANSI terminal run prover --screen to use the full interface.")?
+        }
+    }
+    if !cli.args.is_empty() { fail problem("file preview needs a full-screen terminal. Use prover check FILE for scripts.") }
+    if has(cli,"prompt") || has(cli,"mode") || has(cli,"continue") || has(cli,"session-id") || has(cli,"stream") {
+        fail problem("these options require a full-screen terminal")
     }
     put_line("Lean Prover    /help for commands    /quit to exit")?
     show_problem(t)?
     if !paths.is_empty() { return terminal_extensions(paths, mut t)? }
     let input = Input { chunk: std.bytes.Bytes.new() }
     while terminal_read(t, mut input)? is .Some(command) {
-        try { terminal_line(mut t, mut input, command)? } catch {
+        try {
+            if !terminal_key(t, command)? { terminal_line(mut t, mut input, command)? }
+        } catch {
             Problem { message } => put_line("Error: $message")?,
         }
     }

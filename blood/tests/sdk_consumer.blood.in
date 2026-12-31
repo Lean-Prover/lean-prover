@@ -34,6 +34,15 @@ priv fn exercise() needs { prover.Runtime, std.tasks.Tasks } fails { prover.Prob
         emit(client.prove("theorem waitForMcpTest : True", .Null, "in-flight", pending_call))
         emit(.Bool(std.tasks.Task.join_ok(move worker)))
     }
+    let proof = "theorem t : True := by trivial\n"
+    let matched = client.validate("theorem t : True", proof).get("result") ?? .Null
+    let changed = client.validate("theorem t : False", proof).get("result") ?? .Null
+    let diagnostic = client.check("Finished.lean").get("result") ?? .Null
+    if (matched.get("verified") ?? .Null).as_bool() != .Some(true) ||
+       (changed.get("verified") ?? .Null).as_bool() != .Some(false) ||
+       (diagnostic.get("verified") ?? .Null).as_bool() != .Some(false) {
+        fail prover.Problem { message: "unexpected SDK proof verdict" }
+    }
     emit(client.check("Finished.lean", "Test α.lean"))
     emit(client.fill("Test α.lean"))
     emit(client.fill("Test α.lean", std.json.Value.parse(r#"{"write":true}"#)?))
@@ -71,6 +80,11 @@ priv fn exercise() needs { prover.Runtime, std.tasks.Tasks } fails { prover.Prob
     std.sys.Fs.make_dir_all(".lake/build/lib/lean")?
     std.sys.Fs.write_atomic(".lake/build/lib/lean/Test.olean", "fixture")?
     emit(session.inspect(view, 1, 1))
+    std.sys.Fs.write_atomic("replace-lsp-input", "fixture")?
+    emit(session.inspect(view, 1, 1))
+    emit(session.inspect(view, 1, 1))
+    let original_pin = std.sys.Fs.read_text("lean-toolchain") ?? ""
+    assert original_pin.trim() == "leanprover/lean4:v4.33.0"
     std.sys.Fs.write_atomic("lean-toolchain", "changed")?
     emit(session.inspect(view, 1, 1))
     show_text(original.source())
@@ -88,6 +102,10 @@ priv fn exercise() needs { prover.Runtime, std.tasks.Tasks } fails { prover.Prob
     let args = request.finish()
     emit(writer.fill(pending.path(), args))
     std.sys.Fs.write_atomic(".prover/permissions.json", r#"{"mode":"auto"}"#)?
+    // The earlier invalidation test changed the Lake root's toolchain.
+    // Authorized writes must remain pending until the pin is restored.
+    emit(writer.fill(pending.path(), args))
+    std.sys.Fs.write_atomic("lean-toolchain", original_pin)?
     emit(writer.fill(pending.path(), args))
     emit(writer.fill(pending.path(), args))
 }

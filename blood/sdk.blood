@@ -27,7 +27,7 @@ pub fn CallProgress.usage(handle: CallProgress) -> std.json.Value {
 }
 
 /// Static metadata. Reading the full catalog never loads credentials.
-pub fn Client.capabilities() -> std.json.Value { capabilities(true, true, true, true) }
+pub fn Client.capabilities() -> std.json.Value { capabilities(true, true, true) }
 
 pub fn Client.definitions(dialect: str) -> std.json.Value fails { Problem } {
     match dialect {
@@ -94,6 +94,15 @@ pub fn Client.prove(client: Client, statement: str, settings: std.json.Value = .
     client.call("prove_theorem", data, request_id, progress)
 }
 
+/// Recheck complete Lean source against an independently supplied statement.
+pub fn Client.validate(client: Client, statement: str, source: str, request_id: str = "",
+                       progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
+    let args = object([("statement", string(statement)), ("lean_code", string(source))])
+    client.call("validate_proof", args, request_id, progress)
+}
+
+/// Without an external reference the response is a diagnostic file audit.
+/// Read result.verified for proof acceptance and result.certificate for evidence.
 pub fn Client.check(client: Client, path: str, against: str = "", request_id: str = "",
                     progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
     let args = object([("path", string(path))])

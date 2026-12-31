@@ -16,6 +16,21 @@ priv fn passed_challenge(row: std.json.Value) -> bool {
     explicit
 }
 
+// A separate user-selected Lake project check. It cannot certify a proposal
+// from another request. Only the verifier's own exports can do that.
+priv fn challenge_kernels(config: std.json.Value) -> bool fails { Problem } {
+    if !config.is_object() || truth(field(config, "enable_nanoda")) {
+        fail problem("unsupported Lake Comparator configuration")
+    }
+    let kernels = field(config, "external_kernels")
+    if kernels.is_null() || (kernels.is_object() && kernels.len() == 0) { return false }
+    if !kernels.is_object() || kernels.len() != 1 ||
+       field(kernels, "lean4lean").encode() != r#"["lean4lean","--import"]"# {
+        fail problem("the only supported external kernel is lean4lean --import")
+    }
+    true
+}
+
 priv fn compare_challenge(root: str, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
     if lake_root(root)? != root { fail problem("expected a Lake project directory") }
     let help = run_process(root, child_environment(), "lake", ["--help"], 15)?
@@ -23,16 +38,28 @@ priv fn compare_challenge(root: str, timeout: u64) -> std.json.Value needs { Run
         return object([("ok", boolean(false)), ("status", string("unavailable")),
                        ("reason", string("The selected Lake does not advertise comparator support."))])
     }
+    let path = "$root/comparator.json"
+    let raw = if exists(path) { read(path)? } else { "" }
+    let independent = if raw.is_empty() { false } else { challenge_kernels(parse(raw)?)? }
     let out = run_process(root, child_environment(), "lake", ["comparator", "--json"], timeout)?
+    if (if exists(path) { read(path)? } else { "" }) != raw { fail problem("comparator.json changed while checking") }
     let report = parse(out.stdout) ?? .Null
-    let ok = succeeded(out)
-    if report.is_array() {
-        ok = ok && report.len() != 0 && !elements(report)?.any({ row => !passed_challenge(row) })
-    } else { ok = ok && passed_challenge(report) }
-    let code = match out.status { .Code { code } => number(code.to_u64()), _ => std.json.Value.Null }
+    let code: Option<u64> = match out.status { .Code { code } => .Some(code.to_u64()), _ => .None }
+    let status = comparison_status(code, out.stdout)
+    if report.is_object() || report.is_array() {
+        let rows: Vec<std.json.Value> = if report.is_array() { elements(report)? } else { [report.clone()] }
+        if succeeded(out) {
+            status = if !rows.is_empty() && !rows.any({ row => !passed_challenge(row) }) { "passed" } else { "inconclusive" }
+        }
+    }
+    let external = out.stdout.lines().any({ s => s.trim() == "lean4lean kernel accepts the solution" })
+    if independent && !external && status == "passed" { status = "inconclusive" }
     let sandbox = if env("PROVER_SANDBOX") == "strict" { "strict" } else { "project" }
-    object([("ok", boolean(ok)), ("status", string(if ok { "passed" } else { "failed" })),
-            ("exit_code", code), ("sandbox", string(sandbox)), ("report", report), ("stderr", string(out.stderr))])
+    object([("ok", boolean(status == "passed")), ("status", string(status)), ("scope", string("project_challenge")),
+            ("config_sha256", if raw.is_empty() { .Null } else { string(digest(raw)) }),
+            ("independent", boolean(independent && external && status == "passed")),
+            ("exit_code", encode(code)), ("sandbox", string(sandbox)), ("report", report),
+            ("stdout", string(clipped(out.stdout, 4096))), ("stderr", string(clipped(out.stderr, 4096)))])
 }
 
 priv fn clipped(value: str, limit: u64) -> str {

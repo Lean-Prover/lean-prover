@@ -4,6 +4,7 @@ priv struct Project {
     root: str,
     helper: str,
     helper_dir: str = "",
+    managed: str = "",
     lean: str,
     vars: Map<str, str>,
     setup: LakeSetup,
@@ -44,6 +45,13 @@ priv fn resources() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fa
     if !root.is_empty() { return absolute(root)? }
     let exe = std.sys.Process.self_path() ?? ""
     let dir = parent(exe)
+    // macOS app bundles put executable helpers and read-only resources in
+    // separate directories. Only recognize the layout relative to this binary.
+    if dir.ends_with(".app/Contents/Helpers") {
+        let packaged = "${parent(dir)}/Resources/prover"
+        if exists("$packaged/agent/leantools/ProverTool.lean") { return packaged }
+        fail problem("the Studio application is missing its bundled Lean resources")
+    }
     for _ in 0..5 {
         if exists("$dir/agent/leantools/ProverTool.lean") { return dir }
         dir = parent(dir)
@@ -96,14 +104,22 @@ priv fn detail(out: std.sys.Output) -> str {
 }
 
 priv fn process_command(root: str, vars: Map<str, str>, program: str, args: Vec<str>, timeout: u64,
-                        extra: str = "") -> std.sys.Command needs { Runtime } fails { Problem } {
+                        extra: str = "", writable: str = "") -> std.sys.Command needs { Runtime } fails { Problem } {
     let sandbox = env("PROVER_SANDBOX").trim().lower()
-    let cmd = std.sys.command(program)
+    let managed = if program == "lake" || !sandbox.is_empty() { managed_bin(root) } else { "" }
+    let use_lake = program == "lake" && !managed.is_empty()
+    let executable = if use_lake { "$managed/lake" } else { program.clone() }
+    let cmd = std.sys.command(executable)
     cmd.cwd = root.clone()
     cmd.args = args.clone()
     cmd.timeout_ns = timeout * 1000000000
     let entries: Vec<str> = []
+    if use_lake {
+        let path = vars.lookup("PATH") ?? ""
+        entries.push(if path.is_empty() { "PATH=$managed" } else { "PATH=$managed:$path" })
+    }
     for key in vars.keys_view() {
+        if use_lake && key == "PATH" { continue }
         if key != "LEAN_PATH" || extra.is_empty() {
             entries.push("$key=${vars.lookup(key) ?? ""}")
         }
@@ -111,6 +127,14 @@ priv fn process_command(root: str, vars: Map<str, str>, program: str, args: Vec<
     if !extra.is_empty() {
         let original = vars.lookup("LEAN_PATH") ?? ""
         entries.push(if original.is_empty() { "LEAN_PATH=$extra" } else { "LEAN_PATH=$extra:$original" })
+    }
+    if sandbox == "isolated" {
+        let .Some(runner) = std.sys.which("bwrap", .BinaryOnly) else { fail problem("isolation unavailable. Install Bubblewrap") }
+        if !std.path.is_abs(runner) || runner.starts_with("$root/") { fail problem("isolation requires a trusted Bubblewrap installation") }
+        cmd.program = runner.clone()
+        cmd.args = isolated_flags(root, program, args, entries, writable, managed)?
+        cmd.env = .Some([])
+        return cmd
     }
     cmd.env = .Some(move entries)
     if !sandbox.is_empty() && sandbox != "off" && sandbox != "none" && sandbox != "0" {
@@ -125,10 +149,11 @@ priv fn process_command(root: str, vars: Map<str, str>, program: str, args: Vec<
                     "${resources()?}/agent/leantools", root.clone()] {
             if exists(dir) { flags.append_move(["--ro-bind", dir.clone(), dir.clone()]) }
         }
+        if !managed.is_empty() { flags.append_move(["--ro-bind",parent(managed),parent(managed)]) }
         let build = "$root/.lake"
         mkdir(build)?
         if absolute(build)? != build { fail problem("sandbox refuses symlink $build") }
-        flags.append_move(["--bind", build.clone(), build.clone(), "--chdir", root.clone(), "--", program.clone()])
+        flags.append_move(["--bind", build.clone(), build.clone(), "--chdir", root.clone(), "--", executable.clone()])
         flags.append_cloned(args)
         cmd.program = "bwrap"
         cmd.args = move flags
@@ -137,22 +162,35 @@ priv fn process_command(root: str, vars: Map<str, str>, program: str, args: Vec<
 }
 
 priv fn run_process(root: str, vars: Map<str, str>, program: str, args: Vec<str>, timeout: u64,
-                    extra: str = "") -> std.sys.Output needs { Runtime } fails { Problem } {
-    let cmd = process_command(root, vars, program, args, timeout, extra)?
+                    extra: str = "", stdout_file: str = "", writable: str = "") -> std.sys.Output needs { Runtime } fails { Problem } {
+    let cmd = process_command(root, vars, program, args, timeout, extra, writable)?
+    if !stdout_file.is_empty() { cmd.stdout = .File { path: stdout_file.clone() } }
     let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail problem("$program timed out after $timeout seconds"),
         std.sys.IoError { .. } => fail problem("cannot start ${cmd.program} in $root"),
     }
     if output.timed_out { fail problem("$program timed out after $timeout seconds") }
+    if isolation_enabled() && !succeeded(output) && output.stderr.contains("bwrap:") {
+        fail problem("isolation unavailable. Check Bubblewrap, user namespaces and the prebuilt project")
+    }
     output
 }
 
-priv fn open_project(file: str, timeout: u64 = 600) -> Project needs { Runtime } fails { Problem } {
+priv fn open_project(file: str, timeout: u64 = 600, probe_pin: str = "") -> Project needs { Runtime } fails { Problem } {
     let base = bundled()?
     let root = if file.is_empty() { base.clone() } else { lake_root(file)? }
     if root.is_empty() { root = base.clone() }
+    if isolation_enabled() {
+        for path in ["$root/.lake", "$root/.lake/prover"] {
+            if exists(path) && absolute(path)? != path { fail problem("isolation refuses a symlinked build directory") }
+        }
+    }
     let helper = absolute("${resources()?}/agent/leantools/ProverTool.lean")?
     let vars = child_environment()
-    let lake = run_process(root, vars, "lake", ["env"], timeout)?
+    let bin = managed_bin(root)
+    let managed = managed_revision(bin)?
+    let lake = if probe_pin.is_empty() { run_process(root, vars, "lake", ["env"], timeout)? }
+               else { probe_lake(root, vars, probe_pin, timeout)? }
     if !succeeded(lake) { fail problem("lake env failed in $root: ${lake.stderr.trim()}") }
     let allowed = child_keys()
     let found = false
@@ -166,11 +204,17 @@ priv fn open_project(file: str, timeout: u64 = 600) -> Project needs { Runtime }
     }
     let lean = vars.lookup("LEAN") ?? ""
     if !found || lean.is_empty() { fail problem("lake env did not report LEAN in $root") }
+    if !bin.is_empty() && lean != "$bin/lean" {
+        fail problem("Lake selected a different compiler from the managed installation")
+    }
     let setup = lake_setup(file, root, base, timeout, false)?
+    if managed != managed_revision(managed_bin(root))? {
+        fail problem("toolchain changed while opening the project, retry")
+    }
     let dir = scratch("$root/.lake/prover")?
-    let project = Project { root, helper, lean, vars, setup, dir, timeout }
+    let project = Project { root, helper, managed, lean, vars, setup, dir, timeout }
     errdefer discard_dir(project.dir)
-    cached_helper(mut project)?
+    if !isolation_enabled() { cached_helper(mut project)? }
     project
 }
 
@@ -206,7 +250,9 @@ priv fn tool_reply(output: str) -> std.json.Value needs { std.sys.Fs } fails { P
 
 priv fn tool(p: Project, request: std.json.Value, extra: str = "") -> std.json.Value needs { Runtime } fails { Problem } {
     let (input, output) = tool_paths(p, request)?
-    let result = run_process(p.root, p.vars, p.lean, ["--run", p.helper.clone(), input, output.clone()], p.timeout, helper_search(p, extra))?
+    let writable = if isolation_enabled() { create_private(output, "")?; output.clone() } else { "" }
+    let result = run_process(p.root, p.vars, p.lean, ["--run", p.helper.clone(), input, output.clone()], p.timeout,
+                             helper_search(p, extra), "", writable)?
     if !succeeded(result) || !exists(output) { fail problem("Lean did not answer: ${detail(result)}") }
     tool_reply(output)?
 }

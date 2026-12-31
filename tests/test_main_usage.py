@@ -109,12 +109,15 @@ def _fake_result(proved: bool = True):
     )
 
 
-def test_ask_writes_json_to_stdout(monkeypatch, capsys) -> None:
+def test_ask_writes_json_to_stdout(monkeypatch, capsys, scripted_audit) -> None:
     calls: list[object] = []
 
     def fake_prove(*a, **kw):
         calls.append((a, kw))
-        return _fake_result(proved=True)
+        result = _fake_result(proved=True)
+        result.statement = result.proof = a[0]
+        result.check = scripted_audit(result.statement, result.proof)
+        return result
 
     monkeypatch.setattr(main, "prove", fake_prove)
     rc = main.cmd_ask(_ns(statement="theorem t : 1+1=2 := by norm_num",
@@ -125,7 +128,8 @@ def test_ask_writes_json_to_stdout(monkeypatch, capsys) -> None:
     payload = json.loads(out)
     assert payload["proved"] is True
     assert payload["steps"] == 3
-    assert payload["proof"] == "by norm_num"
+    assert payload["proof"] == "theorem t : 1+1=2 := by norm_num"
+    assert payload["verified"] and payload["check"]["replayed"]
     assert '"proved": true' in out
 
 
@@ -168,7 +172,7 @@ def test_project_workers_becomes_bench_parallel_default(monkeypatch, tmp_path) -
     assert ns.max_steps == 20  # built-in floor when repo sets only workers
 
 
-def test_quiet_suppresses_bench_progress(monkeypatch, tmp_path, capsys) -> None:
+def test_quiet_suppresses_bench_progress(monkeypatch, tmp_path, capsys, scripted_audit) -> None:
     """quiet=true in .prover.json silences per-problem progress in bench."""
     import json as _json
 
@@ -180,6 +184,8 @@ def test_quiet_suppresses_bench_progress(monkeypatch, tmp_path, capsys) -> None:
     def fake_prove_best_of(*a, **kw):
         calls.append(kw)
         r = _fake_result(proved=True)
+        r.statement = r.proof = a[0]
+        r.check = scripted_audit(a[0], a[0])
         # prove_best_of returns an object with .attempts
         r2 = SimpleNamespace(**{**vars(r), "attempts": [], "trace": []})
         return r2

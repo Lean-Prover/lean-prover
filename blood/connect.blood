@@ -12,7 +12,7 @@ priv fn function_schema(client: str, t: Tool, params: std.json.Value) -> std.jso
 
 priv fn definitions(client: str) -> std.json.Value {
     let all: Vec<std.json.Value> = []
-    for t in catalog() { all.push(function_schema(client, t, schema(t, true, true, true))) }
+    for t in catalog() { all.push(function_schema(client, t, schema(t, true, true))) }
     array(move all)
 }
 
@@ -69,11 +69,31 @@ priv fn probe_mcp(program: str, args: Vec<str>, cli: Cli) -> std.json.Value need
 {"jsonrpc":"2.0","id":3,"method":"ping"}
 "#
     let check = has(cli, "check-file")
+    let snapshot = check && !has(cli, "against")
+    let pinned = ""
+    let reference = ""
+    let inputs: Vec<str> = []
+    let revision = ""
+    let root = absolute(opt(cli, "workspace", "."))?
     if check {
         let values = std.json.object()
         values.push("path", string(opt(cli, "check-file")))
-        if has(cli, "against") { values.push("against", string(opt(cli, "against"))) }
-        let params = object([("name", string("check_file")), ("arguments", values.finish())])
+        // Pin the operator's inputs before the process starts. A snapshot
+        // has no independent reference and keeps its own scope below.
+        inputs.push(project_file(root, opt(cli, "check-file"))?)
+        if !snapshot { inputs.push(project_file(root, opt(cli, "against"))?) }
+        revision = selected_revisions(inputs)?
+        pinned = read(inputs[0])?
+        if snapshot {
+            reference = pinned.clone()
+            values.push("source", string(pinned))
+            values.push("base_sha256", string(digest(pinned)))
+        } else {
+            reference = read(inputs[1])?
+            values.push("against", string(opt(cli, "against")))
+        }
+        let name = if snapshot { "review_patch" } else { "check_file" }
+        let params = object([("name", string(name)), ("arguments", values.finish())])
         let packet = object([("jsonrpc", string("2.0")), ("id", number(4)), ("method", string("tools/call")), ("params", params)])
         request.push("${packet.encode()}\n")
     }
@@ -96,8 +116,18 @@ priv fn probe_mcp(program: str, args: Vec<str>, cli: Cli) -> std.json.Value need
             reply.push("error", field(report, "error"))
             return reply.finish()
         }
-        reply.push("check", report)
-        reply.push("verified", boolean(flag(report, "ok")))
+        let audit = if snapshot { field(report, "check") } else { report.clone() }
+        if read(project_file(root, opt(cli, "check-file"))?)? != pinned ||
+           (!snapshot && read(project_file(root, opt(cli, "against"))?)? != reference) ||
+           selected_revisions(inputs)? != revision {
+            fail problem("MCP inputs changed during verification")
+        }
+        let verified = certified_theorem(audit, pinned) &&
+            text(field(audit, "certificate"), "spec_sha256") == digest(reference) &&
+            (!snapshot || text(report, "base_sha256") == digest(pinned))
+        reply.push("check", audit)
+        reply.push("scope", string(if snapshot { "file_snapshot" } else { "against" }))
+        reply.push("verified", boolean(verified))
     }
     reply.push("ok", boolean(true))
     reply.finish()
@@ -117,7 +147,7 @@ priv fn connect(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
     let models = has(cli, "use-model")
     if !models && (has(cli, "model") || has(cli, "provider")) { fail problem("specify --use-model to enable a model in this client") }
     if models {
-        if client != "acp" { args.push("--use-model") }
+        args.push("--use-model")
         for key in ["provider", "model"] {
             if has(cli, key) { args.push("--$key"); args.push(opt(cli, key)) }
         }

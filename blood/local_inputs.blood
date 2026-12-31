@@ -1,0 +1,75 @@
+// Bind the local artifacts resolved by Lake. A content digest travels with
+// the certificate. File replacement and time signals stay in this process.
+namespace prover
+
+priv struct VerificationInputs { evidence: std.json.Value, revision: str }
+
+priv fn selected_revisions(paths: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let state = ""
+    for path in paths { state.push(stamp(absolute(path)?)?) }
+    digest(state)
+}
+
+// Only materialize paths underneath the selected project's ordinary local
+// build or the private staged review. A metadata entry cannot choose a path
+// elsewhere. External dependencies remain covered by Lake's project pins.
+priv fn resolved_import_files(p: Project, mut files: Map<str, str>, mut modules: Set<str>)
+    needs { std.sys.Fs } fails { Problem } {
+    let lib = "${p.root}/.lake/build/lib/lean"
+    let overlay = "${p.dir}/lib"
+    // Prefixes are encoded once so roots with quotes match the raw Lake JSON.
+    let stage_prefix = string("$overlay/").encode().strip_suffix("\"") ?? ""
+    let build_prefix = string("$lib/").encode().strip_suffix("\"") ?? ""
+    for name in p.setup.imports.keys_view() {
+        let .Some(arts) = p.setup.imports.get_view(name) else { continue }
+        let staged = arts.contains(stage_prefix)
+        let relative = arts.contains("\".lake/build/lib/lean/")
+        let dotted = arts.contains("\"./.lake/build/lib/lean/")
+        if !staged && !relative && !dotted && !arts.contains(build_prefix) { continue }
+        let base = module_path(name)?
+        let stem = if staged { "$overlay/$base" } else { "$lib/$base" }
+        let expected = if relative { ".lake/build/lib/lean/$base.olean" }
+                       else if dotted { "./.lake/build/lib/lean/$base.olean" } else { "$stem.olean" }
+        if !arts.contains(string(expected).encode()) { fail problem("unexpected local artifacts for $name") }
+        let group = if staged { "staged" } else { "built" }
+        for suffix in [".olean", ".olean.private", ".olean.server", ".ir"] {
+            let path = "$stem$suffix"
+            if suffix == ".olean" || exists(path) { files.insert("$group/$base$suffix", move path) }
+        }
+        modules.insert(name.clone())
+    }
+}
+
+priv fn local_imports(p: Project, reference: Project, mut revision: str)
+    -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let files = Map.new<str,str>()
+    let modules = Set.new<str>()
+    resolved_import_files(p, mut files, mut modules)?
+    resolved_import_files(reference, mut files, mut modules)?
+    if files.is_empty() { return digest("{}") }
+    // Resolve non-default source roots with the same unambiguous aliases
+    // used by dependent review. A generated module may have no source file.
+    let paths = sources(p.root)?
+    let candidates = aliases(paths)
+    for name in candidates.keys_view() {
+        if !modules.contains(name) { continue }
+        let i = candidates.lookup(name) ?? paths.len()
+        if i >= paths.len() { fail problem("ambiguous source for local import $name") }
+        let path = project_file(p.root, paths[i])?
+        files.insert("source/${paths[i]}", move path)
+    }
+    let ids = [name.clone() for name in files.keys_view()]
+    ids.sort()
+    let observed = std.json.object()
+    for key in ids {
+        let path = files.lookup(key) ?? ""
+        let before = stamp(path)?
+        let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 134217728)) else {
+            fail problem("cannot fingerprint local import $key")
+        }
+        if stamp(path)? != before { fail problem("local import changed while reading $key") }
+        revision.push(before)
+        observed.push(key, string(std.enc.hex_32(std.crypto.sha256(data.view_of()))))
+    }
+    digest(checkpoint_json(observed.finish()))
+}

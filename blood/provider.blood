@@ -2,11 +2,13 @@
 namespace prover
 
 priv struct Route { name: str, model: str, base: str, prefix: str, local: bool, price: Option<Price> = .None,
-                    wire: str = "", custom: std.json.Value = .Null, thinking: str = "", temperature: Option<f64> = .None }
+                    wire: str = "", custom: std.json.Value = .Null, thinking: str = "", temperature: Option<f64> = .None,
+                    anonymous_local: bool = false }
 @derive(Copy)
 priv struct Budget { calls: u64 = 0, input: u64 = 0, output: u64 = 0,
                      cached: u64 = 0, stored: u64 = 0, cost: f64 = 0.0, price_known: bool = true, usage_known: bool = true, stop: Stop = .None }
 priv struct Options {
+    standard: bool = false, setup_probe: bool = false,
     offline: bool = false, skip_hammers: bool = false, feedback: bool = true, adaptive: bool = false, full_file: bool = false,
     attempts: u64 = 1, width: u64 = 1,
     max_calls: Option<u64> = .None, cost_limit: Option<f64> = .None, token_limit: Option<u64> = .None, reserve_input: bool = false,
@@ -48,6 +50,11 @@ priv fn options(cli: Cli) -> Options needs { std.sys.Fs, std.sys.Env } fails { P
                   else if has(cli, "max-steps") || cli.command == "fill" { 8u64 }
                   else { setting("max_steps", 20)? }
     let steps = if opt(cli, "max-steps") == "0" { 0u64 } else { numeric(cli, "max-steps", initial, 10000)? }
+    let single = cli.command == "prove" || cli.command == "ask"
+    let standard = has(cli,"stdlib")
+    if single && has(cli,"reserve-input") && !has(cli,"token-budget") && !has(cli,"cost-budget-usd") {
+        fail problem("--reserve-input requires --token-budget or --cost-budget-usd")
+    }
     let hints: Vec<str> = []
     if has(cli, "hint") { hints.push(opt(cli, "hint")) }
     for path in repeated(cli, "context") {
@@ -56,6 +63,11 @@ priv fn options(cli: Cli) -> Options needs { std.sys.Fs, std.sys.Env } fails { P
         hints.push("$path:\n${body[0..end]}")
     }
     Options {
+        standard, preamble:if standard { std_header() } else { "" },
+        max_calls:if single { optional_limit(cli,"max-model-calls")? } else { .None },
+        token_limit:if single { optional_limit(cli,"token-budget")? } else { .None },
+        cost_limit:if single { dollar_limit(cli)? } else { .None },
+        reserve_input:single && has(cli,"reserve-input"),
         tiered: cli.command == "bench" && !has(cli, "no-model") && !enabled("PROVER_NO_MODEL") && steps > 0,
         stream: cli.command == "prove" && opt(cli, "output") == "json" && !has(cli, "models"),
         offline: has(cli, "offline") || enabled("PROVER_OFFLINE"), skip_hammers: has(cli, "no-hammers"), feedback: !has(cli, "no-goal-feedback"),
@@ -178,10 +190,12 @@ priv fn model_request(dir: str, timeout: u64, r: Route, body: std.json.Value, mu
     data
 }
 
-priv fn curl_config(r: Route, endpoint: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn curl_config(r: Route, endpoint: str, anonymous: bool = false) -> str needs { Runtime } fails { Problem } {
     if client_provider(wire_name(r)) { fail problem("this provider uses its installed CLI and has no HTTP discovery endpoint") }
     if enabled("PROVER_NO_MODEL") { fail problem("model requests disabled by PROVER_NO_MODEL") }
-    let key = if r.name == "llama.cpp" && !r.custom.is_object() { llama_key(r)? } else { key_for_endpoint(r)? }
+    if anonymous && (!r.local || !local_url(r.base) || endpoint != "models") { fail problem("anonymous detection is local only") }
+    if r.anonymous_local && (!r.local || !local_url(r.base)) { fail problem("local model test requires loopback") }
+    let key = if anonymous || r.anonymous_local { "" } else if r.name == "llama.cpp" && !r.custom.is_object() { llama_key(r)? } else { key_for_endpoint(r)? }
     if key.is_empty() && !r.local {
         if r.prefix.is_empty() { fail problem("configure an API key for ${r.name}") }
         fail problem("set ${r.prefix}_API_KEY for ${r.name}")
@@ -193,7 +207,7 @@ priv fn curl_config(r: Route, endpoint: str) -> str needs { std.sys.Env, std.sys
         config.push("header = ${std.json.encode(auth)}\n")
     }
     if wire_name(r) == "anthropic" { config.push("header = \"anthropic-version: 2023-06-01\"\n") }
-    config.push(extra_headers(r.custom)?)
+    if !anonymous && !r.anonymous_local { config.push(extra_headers(r.custom)?) }
     config
 }
 

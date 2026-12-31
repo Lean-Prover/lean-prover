@@ -46,19 +46,27 @@ priv fn record_attempt(mut events: Vec<std.json.Value>, step: u64, pass: u64, a:
     }
 }
 
-priv fn verify_tactic(p: Project, source: str, gap: Gap, tactic: str) -> (str, str) needs { Runtime } fails { Problem } {
+priv fn proof_failure(report: Report) -> str {
+    if !report.verified { return report.reason.clone() }
+    if report.theorems.is_empty() { "no theorem in the verified module" } else { "" }
+}
+
+priv fn verification_blocked(check: std.json.Value) -> bool { text(check, "verdict") == "unverified" }
+
+priv fn verify_tactic(p: Project, source: str, gap: Gap, tactic: str, progress: AuditProgress = AuditProgress {})
+    -> (str, str, std.json.Value) needs { Runtime } fails { Problem } {
     guard_source(tactic, true)?
     let candidate = splice(source, [replacement(source, gap.site.start, gap.site.stop, gap.site.tactic, tactic)?])?
     guard_source(candidate, true)?
-    let report = verify(p, "Proof.lean", candidate, .Some(source.clone()))?
-    if report.ok && !report.theorems.is_empty() { return (candidate, "") }
-    let error = if report.findings.is_empty() { "no theorem in the verified module" } else { report.findings[0].text.clone() }
-    ("", error)
+    let report = verify(p, "Proof.lean", candidate, .Some(source.clone()), true, false, progress)?
+    let error = proof_failure(report)
+    if error.is_empty() { return (candidate, "", encode(report)) }
+    ("", error, encode(report))
 }
 
 priv fn assess_tactic(mut session: LeanSession, p: Project, source: str, opts: Options, mut gap: Gap,
                       mut events: Vec<std.json.Value>, attempt: Attempt, expected: str, step: u64, pass: u64,
-                      sketches: bool, standalone: bool) -> (Attempt, str) needs { Runtime } fails { Problem } {
+                      sketches: bool, standalone: bool, signals: RunSignals) -> (Attempt, str) needs { Runtime } fails { Problem } {
     let a = attempt.clone()
     if a.tactic != expected { fail problem("Lean returned a different tactic") }
     if a.sketch && sketches && !holes(a.tactic).is_empty() {
@@ -75,14 +83,15 @@ priv fn assess_tactic(mut session: LeanSession, p: Project, source: str, opts: O
     let chosen = winner([a.clone()])
     let verified = ""
     if !chosen.is_empty() && standalone {
-        let (candidate, error) = verify_tactic(p, source, gap, chosen)?
+        let (candidate, error, check) = verify_tactic(p, source, gap, chosen, audit_progress(events,signals))?
+        gap.check = move check
         if candidate.is_empty() {
             a.ok = false
             a.error = error.clone()
         } else { verified = candidate.clone() }
     }
     record_attempt(mut events, step, pass, a, opts.feedback)
-    publish_events(mut events, opts)
+    publish_events(mut events, opts, signals)
     gap.site.attempts.push(a.clone())
     if a.ok && !chosen.is_empty() {
         gap.solution = chosen.clone()
@@ -134,8 +143,8 @@ priv fn repair(mut session: LeanSession, p: Project, source: str, opts: Options,
             let children: Vec<Progress> = []
             for i in 0..attempts.len() {
                 let (a, verified) = assess_tactic(mut session, p, source, opts, mut gap, mut events, attempts[i],
-                                                  scripts[i], steps[i], pass, m.sketches, standalone)?
-                if !gap.solution.is_empty() { return verified }
+                                                  scripts[i], steps[i], pass, m.sketches, standalone, signals)?
+                if !gap.solution.is_empty() || verification_blocked(gap.check) || (opts.setup_probe && gap.check.is_object()) { return verified }
                 let progress = feedback_for(a, opts.feedback)
                 if opts.feedback && !a.error.is_empty() {
                     progress.feedback.push(name_advice(mut session, p, source, a.error) ?? "")
@@ -167,13 +176,15 @@ priv fn repair_file(p: Project, original: str, opts: Options, mut run: Run, sign
                 record_progress(mut m, 1000000, round, opts, mut run.events)
                 continue
             }
-            let audit = verify(p, "Proof.lean", candidate, .Some(original.clone()))?
-            let ok = audit.ok && !audit.theorems.is_empty()
-            let error = if audit.findings.is_empty() { "" } else { audit.findings[0].text.clone() }
+            let audit = verify(p, "Proof.lean", candidate, .Some(original.clone()), true, false, audit_progress(run.events,signals))?
+            run.check = encode(audit)
+            let error = proof_failure(audit)
+            let ok = error.is_empty()
             let attempt = Attempt { tactic: candidate.clone(), ok, error: error.clone(), goals: [], sketch: false, suggestions: [] }
             record_attempt(mut run.events, run.budget.calls, pass, attempt, opts.feedback)
-            publish_events(mut run.events, opts)
+            publish_events(mut run.events, opts, signals)
             if ok { run.proof = candidate.clone(); return }
+            if verification_blocked(run.check) { run.goals = error.clone(); return }
             let rank = if error.starts_with("unsolved goals") { error.count("⊢") }
                        else { 1000000u64 + audit.findings.len() }
             if rank < best {

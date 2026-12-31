@@ -1,0 +1,122 @@
+// Lake 4.35+ accepts two leanexport streams. Use the exact ProverTarget
+// objects we inspected, each in its own search path. Never select a project
+// comparator.json or run an unrelated challenge for proof acceptance.
+namespace prover
+
+priv fn comparator_targets() -> Vec<str> {
+    // Lake.Check.builtinTargets and primitiveTargets for the standard axioms.
+    ["Quot", "Quot.mk", "Quot.lift", "Quot.ind", "Nat.add", "Nat.sub", "Nat.mul",
+     "Nat.pow", "Nat.gcd", "Nat.div", "Nat.mod", "Nat.beq", "Nat.ble", "Nat.land",
+     "Nat.lor", "Nat.xor", "Nat.shiftLeft", "Nat.shiftRight", "String.ofList",
+     "Char.ofNat", "List", "eagerReduce", "Nat", "String", "String.mk", "Char",
+     "optParam", "autoParam", "semiOutParam", "outParam"]
+}
+
+priv fn comparator_config(spec: Module, allowed: Vec<str>, independent: bool) -> std.json.Value fails { Problem } {
+    let theorems: Vec<str> = []
+    let definitions: Vec<str> = []
+    for c in spec.constants {
+        if c.line.is_none() { continue }
+        if c.kind == "theorem" { theorems.push(c.name.clone()) }
+        if c.kind == "def" && open_definition(c) { definitions.push(c.name.clone()) }
+    }
+    if theorems.is_empty() && definitions.is_empty() {
+        fail problem("Lake Comparator requires a named theorem or definition hole in the reference")
+    }
+    theorems.sort()
+    definitions.sort()
+    let cfg = object([("challenge_module", string("ProverTarget")), ("solution_module", string("ProverTarget")),
+                      ("theorem_names", encode(theorems)), ("definition_names", encode(definitions)),
+                      ("permitted_axioms", encode(allowed))])
+    if independent {
+        let kernels = object([("lean4lean", array([string("lean4lean"), string("--import")]))])
+        return merged(cfg, object([("external_kernels", kernels)]))
+    }
+    cfg
+}
+
+priv fn export_for_comparator(p: Project, folder: str, cfg: std.json.Value) -> str needs { Runtime } fails { Problem } {
+    let args: Vec<str> = ["ProverTarget", "--"]
+    args.append_move(comparator_targets())
+    for key in ["theorem_names", "definition_names", "permitted_axioms"] {
+        args.append_move(decode<Vec<str>>(field(cfg, key))?)
+    }
+    let exporter = "${parent(p.lean)}/leanexport"
+    if !exists(exporter) { fail problem("the selected Lean toolchain has no leanexport for Lake Comparator") }
+    // Large exports go directly to private files, never through a text capture buffer.
+    let file = "$folder/ProverTarget.export"
+    let out = run_process(p.root, p.vars, exporter, args, p.timeout, folder, file)?
+    if !succeeded(out) { fail problem("leanexport failed: ${detail(out)}") }
+    let .Ok(st) = (try std.sys.Fs.stat(file)) else { fail problem("leanexport wrote no output") }
+    if !(st.kind is .File) || st.len == 0 { fail problem("leanexport produced an empty export") }
+    file
+}
+
+priv fn comparison_status(code: Option<u64>, output: str) -> str {
+    if code == .Some(1) { return "rejected" }
+    if code != .Some(0) { return "unavailable" }
+    let lines = output.trim().lines()
+    if lines.is_empty() || lines[lines.len()-1].trim() != "Your solution is okay!" ||
+       !lines.any({ s => s.trim() == "Lean default kernel accepts the solution" }) ||
+       lines.any({ s => s.contains("kernel rejected the solution") }) { return "inconclusive" }
+    "passed"
+}
+
+priv fn compare_exports(p: Project, reference: Project, dir: str, spec: Option<Module>, profile: str, mut report: Report)
+    needs { Runtime } {
+    let independent = profile == "lean4lean"
+    let lake = "${parent(p.lean)}/lake"
+    let exporter = "${parent(p.lean)}/leanexport"
+    let export_check = Checker { name: "leanexport", status: "skipped", sha256: artifact_hash(exporter) }
+    let result = Checker { name: "lake comparator", status: "unavailable", sha256: artifact_hash(lake) }
+    let second = Checker { name: "lean4lean", status: "skipped", independent: true }
+    try {
+        let .Some(original) = spec else { fail problem("Lake Comparator requires a separate reference") }
+        if report.partial { fail problem("Lake Comparator requires a complete solution") }
+        let cfg = comparator_config(original, report.allowed_axioms, independent)?
+        result.config_sha256 = digest(cfg.encode())
+        let config = "$dir/comparator.json"
+        save(config, cfg.encode())?
+        let vars = p.vars.clone()
+        if independent {
+            let bin = parent(p.lean)
+            second.sha256 = artifact_hash("$bin/lean4lean")
+            if second.sha256.is_empty() { fail problem("install lean4lean beside the selected Lean executable") }
+            vars.insert("PATH", "$bin:${p.vars.lookup("PATH") ?? ""}")
+        }
+        if result.sha256.is_empty() { fail problem("the selected toolchain has no Lake executable beside Lean") }
+        if export_check.sha256.is_empty() { fail problem("the selected toolchain has no leanexport for Lake Comparator") }
+        let challenge = export_for_comparator(reference, "$dir/spec", cfg)?
+        let solution = export_for_comparator(p, "$dir/target", cfg)?
+        export_check.status = "passed"
+        let args: Vec<str> = ["comparator", "--config", config.clone(), "--challenge-from-export",
+                              challenge, "--solution-from-export", solution]
+        let out = run_process(p.root, vars, lake, args, p.timeout)?
+        if read(config)? != cfg.encode() || artifact_hash(lake) != result.sha256 ||
+           artifact_hash(exporter) != export_check.sha256 ||
+           (independent && artifact_hash("${parent(p.lean)}/lean4lean") != second.sha256) {
+            fail problem("comparator configuration or toolchain changed")
+        }
+        let code: Option<u64> = match out.status { .Code { code } => .Some(code.to_u64()), _ => .None }
+        result.status = comparison_status(code, out.stdout)
+        if result.status != "passed" { result.message = "Lake Comparator ${result.status}: ${detail(out)}" }
+        if independent {
+            if out.stdout.lines().any({ s => s.trim() == "lean4lean kernel rejected the solution" }) {
+                second.status = "rejected"
+                result.status = "rejected"
+                result.message = "lean4lean rejected the solution"
+            } else if out.stdout.lines().any({ s => s.trim() == "lean4lean kernel accepts the solution" }) {
+                second.status = "passed"
+            } else { second.status = "inconclusive" }
+        }
+    } catch {
+        Problem { message } => {
+            result.status = if message.contains("timed out") { "timeout" } else { "unavailable" }
+            result.message = message.clone()
+        }
+    }
+    if result.status == "rejected" { report.findings.push(Finding { kind: "comparator", text: result.message.clone() }) }
+    if export_check.status == "passed" { report.checkers.push(move export_check) }
+    report.checkers.push(move result)
+    if independent { report.checkers.push(move second) }
+}

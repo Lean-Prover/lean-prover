@@ -37,7 +37,7 @@ class TuiTheme:
     warn: str
 
 
-# Same blue and white as the website (lean-prover-web, src/styles/global.css).
+# Same blue and white as the website (lean-prover-org-web, src/styles/global.css).
 # Text colors keep at least 4.5:1 contrast on every background of their theme.
 _PROVER_DARK_JSON = """{
   "name": "prover-dark",

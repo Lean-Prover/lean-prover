@@ -83,7 +83,16 @@ priv fn acp(cli: Cli) needs { Runtime } fails { Problem } {
     let root = absolute(opt(cli, "workspace", "."))?
     let input = Input { chunk: std.bytes.Bytes.new() }
     let sessions = Map.new<str, str>()
-    let opts = options(cli)?
+    let requested = agent_model_requested(cli)?
+    let config = cli.clone()
+    if !requested {
+        config.options.insert("no-model", "1")
+        config.options.insert("offline", "1")
+    }
+    let opts = options(config)?
+    if requested && opts.route.is_none() && opts.max_steps > 0 {
+        fail problem("model access needs an enabled model route")
+    }
     while next_line(mut input)? is .Some(line) {
         if line.is_empty() { continue }
         if line.len() > 4194304 { put_line(mcp_error(.Null, -32700, "frame too large").encode())?; continue }

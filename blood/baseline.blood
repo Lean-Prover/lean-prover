@@ -2,7 +2,7 @@ namespace prover
 
 priv fn baseline_options(tactic: str, timeout: u64, budget: u64, depth: u64)
     -> Options fails { Problem } {
-    if tactic == "automation" { return Options { timeout } }
+    if tactic == "automation" { return Options { timeout, offline: true, max_steps: 0 } }
     if tactic != "prover_finish" && tactic != "prover_search" { fail problem("unknown baseline tactic $tactic") }
     let preamble = header().replace("import Mathlib\n", "import Mathlib\nimport ProverSupport\n")
     let script = tactic.clone()
@@ -11,7 +11,7 @@ priv fn baseline_options(tactic: str, timeout: u64, budget: u64, depth: u64)
         if budget != 1000 { preamble.push("set_option prover_search.budget $budget\n") }
         script.push(" $depth")
     }
-    Options { timeout, preamble, tactic: script }
+    Options { timeout, preamble, tactic: script, offline: true, max_steps: 0 }
 }
 
 priv fn baseline_items(data: std.json.Value) -> Vec<std.json.Value> fails { Problem } {
@@ -35,9 +35,15 @@ priv fn baseline_row(item: std.json.Value, run: Run) -> std.json.Value {
                   else if !run.proof.is_empty() { "" }
                   else if run.refutation.is_object() { "false: ${text(run.refutation, "lean")}" }
                   else { run.goals.clone() }
-    let info = object([("proved", boolean(!run.proof.is_empty())), ("seconds", std.json.Value.from_f64(run.seconds)),
-                       ("outcome", string(outcome(run))), ("output", string(summary))])
-    if !run.proof.is_empty() {
+    let state = benchmark_outcome(run)
+    let ok = state == "verified"
+    let info = object([("statement_sha256", string(digest(text(item, "statement").trim()))),
+                       ("steps", number(0)), ("tokens", number(0)), ("model_calls", number(0)), ("attempts", number(1)),
+                       ("proved", boolean(ok)), ("seconds", std.json.Value.from_f64(run.seconds)),
+                       ("check", run.check.clone()), ("verified", boolean(ok)),
+                       ("outcome", string(state)), ("output", string(summary))])
+    if state == "refuted" { info = merged(info, object([("false", run.refutation.clone())])) }
+    if ok {
         let sig = signature(run.statement) ?? ""
         let script = if (try run.proof.split_once(sig)) is .Ok(pair) { pair.after.trim() } else { "" }
         info = merged(info, object([("proof", string(run.proof)), ("tactic", string(script)), ("verification", string("lean"))]))
@@ -52,12 +58,17 @@ priv fn baseline_report(problems: Vec<std.json.Value>, entries: Map<str, std.jso
     let counts = Map.new<str, u64>()
     let success = Map.new<str, u64>()
     let tiers: Vec<str> = []
+    let unjudged = problems.len() - entries.len()
+    let refuted = 0u64
     for problem in problems {
         let key = text(problem, "difficulty")
         if !counts.contains(key) { tiers.push(key.clone()) }
         let total = counts.lookup(key) ?? 0
         counts.insert(key.clone(), total+1)
         let .Some(item) = entries.lookup(text(problem, "id")) else { continue }
+        if text(item, "outcome") == "refuted" { refuted += 1 }
+        else if (!flag(item, "proved") && text(item, "outcome") != "unresolved") ||
+                verification_blocked(field(item, "check")) { unjudged += 1 }
         if flag(item, "proved") {
             let n = success.lookup(key) ?? 0
             success.insert(key.clone(), n+1)
@@ -69,7 +80,12 @@ priv fn baseline_report(problems: Vec<std.json.Value>, entries: Map<str, std.jso
         stats.push(tier, object([("solved", number(success.lookup(tier) ?? 0)), ("total", number(counts.lookup(tier) ?? 0))]))
     }
     let search = tactic == "prover_search"
-    object([("tactic", string(tactic)), ("total", number(entries.len())), ("solved", number(solved.len())),
+    object([("status", string(if unjudged == 0 { "complete" } else { "incomplete" })),
+            ("attempted", number(entries.len())), ("remaining", number(problems.len() - entries.len())),
+            ("total_tokens", number(0)), ("score", number(solved.len())),
+            ("tactic", string(tactic)), ("total", number(entries.len())), ("solved", number(solved.len())),
+            ("refuted", number(refuted)), ("unresolved", number(problems.len() - unjudged - refuted - solved.len())),
+            ("unjudged", number(unjudged)), ("complete", boolean(unjudged == 0)), ("problems", number(problems.len())),
             ("seconds", std.json.Value.from_f64(seconds)), ("search_budget", if search { number(budget) } else { .Null }),
             ("search_depth", if search { number(depth) } else { .Null }), ("tiers", stats.finish()),
             ("solved_ids", array(move solved)), ("unsolved_ids", array(move unsolved))])
@@ -77,6 +93,10 @@ priv fn baseline_report(problems: Vec<std.json.Value>, entries: Map<str, std.jso
 
 priv fn print_baseline(report: std.json.Value) needs { std.sys.Stdio } fails { Problem } {
     if !field(report, "tiers").is_object() || text(report, "tactic").is_empty() { fail problem("invalid baseline report") }
+    if has_key(report, "complete") && !flag(report, "complete") {
+        put_line("No score. ${count(report, "unjudged")} unjudged, ${count(report, "solved")} verified, ${count(report, "refuted")} refuted.")?
+        return
+    }
     put_line("${text(report, "tactic")}  solved ${count(report, "solved")}/${count(report, "total")}")?
     let tiers = field(report, "tiers")
     for tier in keys(tiers) {
@@ -89,37 +109,57 @@ priv fn print_baseline(report: std.json.Value) needs { std.sys.Stdio } fails { P
     }
 }
 
-priv fn prior_baseline(data: std.json.Value, items: Vec<std.json.Value>, tactic: str, budget: u64, depth: u64)
+priv fn prior_baseline(data: std.json.Value, items: Vec<std.json.Value>, meta: std.json.Value, opts: Options)
     -> Map<str, std.json.Value> needs { Runtime } fails { Problem } {
-    if text(data, "tactic") != tactic || (tactic == "prover_search" &&
-       (count(data, "search_budget") != budget || count(data, "search_depth") != depth)) {
-        fail problem("baseline settings differ. Choose a different output file")
+    for k in keys(meta) {
+        if checkpoint_json(field(data, k)) != checkpoint_json(field(meta, k)) {
+            fail problem("baseline $k differs or is missing. Choose a different output file")
+        }
     }
-    let statements = Map.new<str, str>()
-    for p in items { statements.insert(text(p, "id"), text(p, "statement")) }
+    let profile = text(meta, "verification_profile")
+    let tasks = Map.new<str, std.json.Value>()
+    for p in items { tasks.insert(text(p, "id"), p.clone()) }
     let entries = Map.new<str, std.json.Value>()
+    let seen = Set.new<str>()
     for key in ["solved_ids", "unsolved_ids"] {
         for item in elements(field(data, key))? {
             let id = text(item, "id")
-            let .Some(statement) = statements.lookup(id) else { fail problem("other problems in baseline report: $id") }
-            if entries.contains(id) || flag(item, "proved") != (key == "solved_ids") {
+            let .Some(task) = tasks.lookup(id) else { fail problem("other problems in baseline report: $id") }
+            let statement = text(task, "statement")
+            let positive = key == "solved_ids"
+            if !seen.insert(id.clone()) || (field(item, "proved").as_bool() ?? !positive) != positive ||
+               (field(item, "verified").as_bool() ?? !positive) != positive ||
+               text(item, "statement") != statement || text(item, "difficulty") != text(task, "difficulty") ||
+               text(item, "statement_sha256") != digest(statement.trim()) || count(item, "attempts") != 1 ||
+               ![ "steps", "model_calls", "tokens" ].all({ k => (field(item, k).as_u64() ?? 1) == 0 }) {
                 fail problem("inconsistent baseline report for $id")
             }
-            if text(item, "statement") != statement { continue }
-            if flag(item, "proved") {
-                let args = object([("statement", string(statement)), ("lean_code", field(item, "proof"))])
-                if !flag(validate_proof(args)?, "ok") { continue }
+            let state = text(item, "outcome")
+            if state == "refuted" || field(item, "false").is_object() {
+                if !opts.tactic.is_empty() { fail problem("this baseline tactic cannot refute a statement") }
+                entries.insert(id.clone(), replay_refutation(item, profile, opts.timeout)?)
+            } else if positive {
+                entries.insert(id.clone(), replay_benchmark_proof(item, opts, profile, true)?)
+            } else if !["unresolved", "error", "unavailable", "timed_out", "cancelled"].any({ k => k == state }) ||
+                      !text(item, "proof").is_empty() {
+                fail problem("inconsistent baseline verdict for $id")
+            } else if !verification_blocked(field(item, "check")) && state == "unresolved" {
+                entries.insert(id.clone(), item.clone())
             }
-            entries.insert(id.clone(), item.clone())
         }
     }
     entries
 }
 
 priv fn baseline_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
-    if has(cli, "report-only") { print_baseline(json_document(opt(cli, "report-only"))?)?; return 0 }
+    if has(cli, "report-only") {
+        put_line("Saved claims only. No replay performed.")?
+        print_baseline(json_document(opt(cli, "report-only"))?)?
+        return 0
+    }
     let path = opt(cli, "problems", benchmark_path()?)
-    let problems = baseline_items(json_document(path)?)?
+    let raw = json_source(path)?
+    let problems = baseline_items(parse(raw)?)?
     if problems.is_empty() { fail problem("no problems found") }
     let tactic = opt(cli, "tactic", "automation")
     let timeout = numeric(cli, "timeout", 120)?
@@ -132,12 +172,16 @@ priv fn baseline_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fail
     let prefix = if tactic == "automation" { "automation" } else { "lean" }
     let out = opt(cli, "out", "benchmark/${prefix}_baseline.json")
     let results = opt(cli, "results")
-    if out == results || (exists(out) && absolute(out)? == absolute(path)?) ||
-       (exists(results) && absolute(results)? == absolute(path)?) { fail problem("use distinct input and output files") }
-    mkdir(parent(out))?
-    may_write(out)?
-    let old = if exists(out) { json_document(out)? } else { std.json.Value.Null }
-    let entries = if old.is_null() { Map.new<str, std.json.Value>() } else { prior_baseline(old, problems, tactic, budget, depth)? }
+    prepare_outputs([path.clone()], [p.clone() for p in [out.clone(), results.clone()] if !p.is_empty()])?
+    let profile = verification_profile()?
+    let identity = object([("schema_version", number(1)), ("solver", string("blood/1")), ("tactic", string(tactic)),
+        ("max_steps", number(0)), ("model_calls", number(0)), ("problems_sha256", string(digest(raw))),
+        ("problems", number(problems.len())), ("verification_profile", string(profile)),
+        ("settings", benchmark_settings(opts, profile, workers)?)])
+    let prior = exists(out)
+    let saved = if prior { json_source(out)? } else { "" }
+    let old = if prior { parse(saved)? } else { std.json.Value.Null }
+    let entries = if !prior { Map.new<str, std.json.Value>() } else { prior_baseline(old, problems, identity, opts)? }
     let remaining: Vec<std.json.Value> = []
     for i in start-1..problems.len() {
         if has(cli, "resume") && entries.contains(text(problems[i], "id")) { continue }
@@ -154,12 +198,26 @@ priv fn baseline_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fail
             let runs = prove_group(remaining.slice(at, stop), opts, workers)
             for run in runs {
                 let item = remaining[at]
-                entries.insert(text(item, "id"), baseline_row(item, run))
+                let row = baseline_row(item, run)
+                if flag(row, "proved") {
+                    if !scorable(row, profile, opts.preamble) { fail problem("unbound baseline proof") }
+                    if has(cli, "validate") { row = replay_benchmark_proof(row, opts, profile, true)? }
+                } else if text(row, "outcome") == "refuted" {
+                    if !bound_refutation(row, profile) { fail problem("unbound baseline refutation") }
+                    if has(cli, "validate") { row = replay_refutation(row, profile, timeout)? }
+                }
+                entries.insert(text(item, "id"), move row)
                 at += 1
             }
         }
-        report = baseline_report(problems, entries, tactic, before+elapsed(began), budget, depth)
-        write_mode(out, "${report.encode()}\n", 384)?
+        if read(path)? != raw || benchmark_project(bundled()?) != text(field(identity, "settings"), "project_sha256") {
+            fail problem("baseline inputs changed while solving")
+        }
+        if exists(out) != prior || (prior && read(out)? != saved) { fail problem("baseline output changed while solving") }
+        report = merged(baseline_report(problems, entries, tactic, before+elapsed(began), budget, depth), identity)
+        saved = "${report.encode()}\n"
+        write_mode(out, saved, 384)?
+        prior = true
         if at == remaining.len() { break }
     }
     print_baseline(report)?
@@ -167,17 +225,23 @@ priv fn baseline_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fail
         let rows: Vec<std.json.Value> = []
         for item in problems {
             if entries.lookup(text(item, "id")) is .Some(entry) {
-                rows.push(merged(entry, object([("steps", number(0)), ("tokens", number(0))])))
+                rows.push(entry.clone())
             }
         }
-        let meta = object([("schema_version", number(1)), ("solver", string(tactic)), ("model", string("Lean")),
-                           ("max_steps", number(0)), ("complete", boolean(entries.len() == problems.len())),
-                           ("results", array(move rows))])
+        let meta = merged(identity, object([("model", string("Lean")), ("score", field(report, "solved")),
+            ("attempted", field(report, "attempted")), ("remaining", field(report, "remaining")),
+            ("status", field(report, "status")), ("total_tokens", number(0)),
+            ("total", field(report, "total")), ("refuted", field(report, "refuted")), ("unresolved", field(report, "unresolved")),
+            ("complete", field(report, "complete")), ("unjudged", field(report, "unjudged")), ("results", array(move rows))]))
         public_results(results, meta)?
     }
     if entries.len() == 0 { return 1 }
     for item in problems {
-        if entries.lookup(text(item, "id")) is .Some(entry) && text(entry, "outcome") != "error" { return 0 }
+        if entries.lookup(text(item, "id")) is .Some(entry) && verification_blocked(field(entry, "check")) { return 2 }
+    }
+    for item in problems {
+        if entries.lookup(text(item, "id")) is .Some(entry) &&
+           ["verified", "refuted", "unresolved"].any({ k => k == text(entry, "outcome") }) { return 0 }
     }
     2
 }

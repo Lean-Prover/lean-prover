@@ -10,7 +10,13 @@ The file contains two identities about vectors and distances in real inner produ
 
 Both orderings see the same goals, try one candidate at a time, and stop at a successful tactic. The attempt count and load-adjusted per-tactic limit are shared. Elapsed search time excludes initial project startup and the subsequent whole-file checks. The generated JSON includes the toolchain, dependency revisions, candidate lists, attempt durations and replay source.
 
-`closed` counts tactics that solved individual goals. `verified` counts closures included in a complete source that matched the original statements and passed kernel replay. If an ordering solved only some goals, another ordering may supply the remaining proofs to make the file checkable. Only the original closures receive credit. If a gap is left open by all orderings, none can receive whole-file verification credit. No model is invoked.
+Both CLIs report `attempts_used` for each ordering. In ordinary serial search this counts entries in the per-gap timing maps, including unsuccessful attempts. The inspector returns just the winner in its solution list. In `--explore` mode the count comes from the search trace. The cap is per gap. A timing is evidence of a completed tactic call, never proof of its success.
+
+`closed` counts tactics that solved individual gaps. `verified` counts only that ordering’s closures whose declaration name matches a theorem in the original reference and whose complete source passed statement comparison, the axiom audit and kernel replay. A proof-valued definition or a gap with an unknown owner earns no theorem credit. Two gaps in one theorem can contribute two closures.
+
+`shared_replay` says another ordering supplied a missing proof for replay. Only the original closures receive credit. `completed_targets` lists distinct names from credited gaps when the ordering supplied every proof itself. This list is empty on a shared replay. If all orderings miss the same gap, no replay is available. The report is for comparing strategies on local development inputs. It supplies no held-out solve rate. No model is invoked.
+
+The command checks the base file and observed local dependencies again before returning. If they changed, run the comparison again. A proposal contains the original source digest for review. Applying it needs separate approval and fresh verification.
 
 ## Bring an agent's candidates
 

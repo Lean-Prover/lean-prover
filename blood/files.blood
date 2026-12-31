@@ -6,7 +6,8 @@ priv struct Patch {
 
 priv fn preview(patch: Patch, written: bool = false) -> std.json.Value {
     let base = object([("path", string(patch.path)), ("file", string(patch.path)),
-        ("ok", boolean(patch.ok)), ("base_sha256", string(digest(patch.original))),
+        ("ok", boolean(patch.ok)), ("verified", boolean(certified_theorem(patch.check, patch.source))),
+        ("base_sha256", string(digest(patch.original))),
         ("source", string(patch.source)), ("sha256", string(digest(patch.source))),
         ("diff", string(diff(patch.path, patch.original, patch.source))),
         ("written", boolean(written)), ("check", patch.check.clone())])
@@ -48,8 +49,10 @@ priv fn checked_patch(p: Project, mut patch: Patch, before: std.json.Value, part
 
 priv fn checked_pair(p: Project, reference: Project, mut patch: Patch, before: std.json.Value, partial: bool)
     needs { Runtime } fails { Problem } {
+    let revision = selected_revisions([patch.path.clone()])?
     let report = verify_pair(p, reference, patch.path, patch.source, .Some(patch.original.clone()), true, partial, false)?
-    if read(patch.path)? != patch.original || receipt(p, [patch.path.clone()])?.encode() != before.encode() {
+    if read(patch.path)? != patch.original || receipt(p, [patch.path.clone()])?.encode() != before.encode() ||
+       selected_revisions([patch.path.clone()])? != revision {
         fail problem("source or project changed during verification")
     }
     report.receipt = before.clone()
@@ -89,10 +92,14 @@ priv fn fill_project(p: Project, reference: Project, chosen: Target, opts: Optio
         let solved = gaps.filter({ g => !g.solution.is_empty() }).len()
         let partial = solved < all.sorries.len()
         checked_pair(p, reference, mut patch, before, partial)?
-        if !flag(patch.check, "ok") { fail problem("proposed proof failed verification: ${field(patch.check, "findings").encode()}") }
+        if text(patch.check, "verdict") == "rejected" {
+            fail problem("proposed proof failed verification: ${text(patch.check, "reason")}")
+        }
         let remaining = session_scan(mut session, p, Target { path: chosen.path.clone() }, patch.source, object([]))?
         require_clean(remaining.messages)?
-        if !partial { patch.info = merged(patch.info, object([("whole_file_verified", boolean(true))])) }
+        if !partial && certified(patch.check, patch.source) {
+            patch.info = merged(patch.info, object([("whole_file_verified", boolean(true))]))
+        }
         if remaining.sorries.len() + solved != all.sorries.len() {
             fail problem("the resulting number of gaps does not match the edits")
         }
@@ -128,7 +135,7 @@ priv fn shorten(chosen: Target, seconds: u64, timeout: u64) -> Patch needs { Run
     let patch = Patch { path: chosen.path.clone(), source: splice(original, move edits)?, original: original.clone(), info }
     if patch.source != original {
         checked_patch(p, mut patch, before, true)?
-        if !patch.ok { fail problem("shortened proof failed verification") }
+        if text(patch.check, "verdict") == "rejected" { fail problem("shortened proof failed verification") }
     }
     patch
 }
@@ -168,21 +175,25 @@ priv fn format_file(path: str, width: u64, decl: str, timeout: u64, base: str = 
 
 priv fn review_patch(path: str, source: str, base: str, timeout: u64, repair: str = "") -> Patch needs { Runtime } fails { Problem } {
     if source.is_empty() { fail problem("missing candidate source") }
+    let revision = selected_revisions([path.clone()])?
     if !repair.is_empty() {
         let args = object([("action", string("repair")), ("declaration", string(repair)), ("base_sha256", string(base))])
-        return refactor_patch(path, args, source, timeout)?
+        let repaired = refactor_patch(path, args, source, timeout)?
+        if selected_revisions([path.clone()])? != revision { fail problem("source changed during repair") }
+        return repaired
     }
     let original = require_base(path, base)?
     let p = open_project(path, timeout)?
     defer discard_dir(p.dir)
     let before = receipt(p, [path.clone()])?
     let patch = Patch { path: path.clone(), original, source: source.clone(), info: object([]) }
+    if selected_revisions([path.clone()])? != revision { fail problem("source changed during setup") }
     checked_patch(p, mut patch, before)?
     patch
 }
 
 priv fn save_patch(patch: Patch, output: str) needs { Runtime } fails { Problem } {
-    if !flag(patch.check, "ok") { fail problem("candidate was not verified") }
+    if !patch.ok || !certified(patch.check, patch.source) { fail problem("candidate was not verified") }
     may_write(output)?
     let path = if exists(output) { absolute(output)? } else { output.clone() }
     if read(patch.path)? != patch.original { fail problem("file changed since verification: ${patch.path}") }
@@ -264,8 +275,9 @@ priv fn edit_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
         _ => review_document(doc, timeout)?,
     }
     let changed = patch.source != patch.original
-    let write = changed && ((cli.command == "review" && has(cli, "apply") && patch.ok) ||
-                ((cli.command == "fill" || cli.command == "shorten") && !has(cli, "dry-run")))
+    let requested = changed && ((cli.command == "review" && has(cli, "apply")) ||
+                    ((cli.command == "fill" || cli.command == "shorten") && !has(cli, "dry-run")))
+    let write = requested && patch.ok && certified(patch.check, patch.source)
     let output = opt(cli, "output", patch.path)
     if !file.is_empty() && digest(read(file)?) != hash { fail problem("proposal changed during review") }
     if write { save_patch(patch, output)? }
@@ -280,10 +292,10 @@ priv fn edit_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
                 put_line("line ${count(gap, "line")}  ${text(gap, "declaration")}  ${text(gap, "status")}  ${text(gap, "proof")}")?
             }
         }
-        if !patch.ok && patch.check.is_object() && !flag(patch.check, "ok") {
+        if patch.check.is_object() && !flag(patch.check, "verified") {
             put_line(render_check(decode<Report>(patch.check)?, false))?
         }
         put_line(if write { "Wrote $output." } else if changed { "Preview only." } else { "Nothing changed." })?
     }
-    if !patch.ok || (has(cli, "check") && changed) { 1 } else { 0 }
+    if !patch.ok || (requested && !write) || (has(cli, "check") && changed) { 1 } else { 0 }
 }

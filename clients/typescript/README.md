@@ -8,7 +8,15 @@ The combined local build produces `dist/lean-prover-client-<version>.tgz`. Insta
 
 The local client starts a single `prover rpc` process in a trusted workspace. It requires the installed CLI and Lean toolchain. It defaults to `--no-model --offline` and needs no HTTP service, open port or service token. Existing tool permissions apply. Lean can execute code during compilation. Keep untrusted projects isolated.
 
-From a built project run `node /path/to/clients/typescript/check.mjs Demo/First.lean Spec/First.lean`. Exit 0 requires a clean replay. A negative result exits 1 and a client failure exits 2.
+From a built project run `node /path/to/clients/typescript/check.mjs Demo/First.lean Spec/First.lean`. Exit 0 requires a clean replay. A negative result exits 1 and a client failure exits 2. The example checks the original file identities and bytes again before accepting a reply. Supply two separate files. A single path selects a file snapshot without a separately approved specification.
+
+For the inner response from a fresh local `check_file` call, use
+`matchesTheoremReply(check, sourceHash, specHash)`. Compute both hashes before
+the call and check them again afterwards. The helper requires Lean 4.33.0,
+the standard axiom policy, the named theorem, module and replay identities.
+Its checks for consistent evidence cannot grant trust to imported JSON.
+Use `historical(record)` when reopening a saved report and run a fresh check
+against a separately approved specification.
 
 Install this compiled folder with `npm install --install-links --offline /path/to/clients/typescript`. From an ES module, try the following.
 

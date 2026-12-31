@@ -1,0 +1,60 @@
+// Python project revisions and certificate identities use sorted ASCII JSON.
+// This encoding checks record consistency, never proof validity or authorship.
+namespace prover
+
+priv fn checkpoint_string(s: str) -> str {
+    let out = "\""
+    let i = 0u64
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        let c = ch.c.to_u64()
+        match c {
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ => {
+                if c >= 32 && c < 127 { out.push_char(ch.c) }
+                else if c < 65536 {
+                    out.push("\\u")
+                    out.push_hex_u64(c, 4)
+                } else {
+                    let pair = c-65536
+                    out.push("\\u")
+                    out.push_hex_u64(55296 + pair/1024, 4)
+                    out.push("\\u")
+                    out.push_hex_u64(56320 + pair%1024, 4)
+                }
+            },
+        }
+        i += ch.len
+    }
+    out.push("\"")
+    out
+}
+
+priv fn checkpoint_json(value: std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return checkpoint_string(s) }
+    if value.is_object() {
+        let names = keys(value)
+        names.sort()
+        let fields: Vec<str> = []
+        for key in names { fields.push("${checkpoint_string(key)}: ${checkpoint_json(field(value, key))}") }
+        return "{${std.text.join(fields, ", ")}}"
+    }
+    if value.is_array() {
+        let rows: Vec<str> = []
+        for i in 0..value.len() { rows.push(checkpoint_json(value.at(i) ?? .Null)) }
+        return "[${std.text.join(rows, ", ")}]"
+    }
+    value.encode()
+}
+
+test "queue revision encoding matches sorted ASCII JSON and Python punctuation" {
+    let doc = std.json.Value.parse(r#"{"β": ["𝔸", true], "a": "a:\t\n/\"\\"}"#)?
+    assert checkpoint_json(doc) == r#"{"a": "a:\t\n/\"\\", "\u03b2": ["\ud835\udd38", true]}"#
+    assert checkpoint_string("\x7f") == "\"\\u007f\""
+}

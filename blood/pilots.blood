@@ -1,12 +1,9 @@
 namespace prover
 
-priv fn pilot_check(source: str, timeout: u64, theorem: str) -> str needs { Runtime } fails { Problem } {
+priv fn pilot_check(source: str, reference: str, timeout: u64) -> Report needs { Runtime } fails { Problem } {
     let p = open_project("", timeout)?
     defer discard_dir(p.dir)
-    let report = verify(p, "Pilot.lean", source, .None)?
-    if !report.ok { return report.findings[0].text.clone() }
-    if !theorem.is_empty() && !report.theorems.any({ c => c.name == theorem }) { return "missing theorem $theorem" }
-    ""
+    verify(p, "Pilot.lean", source, .Some(reference.clone()))?
 }
 
 priv fn verify_function(cli: Cli, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
@@ -14,7 +11,10 @@ priv fn verify_function(cli: Cli, timeout: u64) -> std.json.Value needs { Runtim
     let draft = contract_draft(read(cli.args[0])?, opt(cli, "spec"))?
     let witness = has_key(draft, "inputs")
     let name = if witness { "pilotCounterexample" } else { "pilotContract" }
-    let error = pilot_check(text(draft, "lean"), timeout, name)?
+    let report = pilot_check(text(draft, "lean"), text(draft, "reference"), timeout)?
+    draft = merged(draft, object([("check", encode(report))]), ["reference"])
+    let error = proof_failure(report)
+    if error.is_empty() && !report.theorems.any({ c => c.name == name }) { error = "missing theorem $name" }
     if !error.is_empty() {
         return merged(draft, object([("ok", boolean(false)), ("status", string("unverified")),
                                      ("diagnostics", string(error))]), ["inputs", "expected", "actual"])

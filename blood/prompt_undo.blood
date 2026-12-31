@@ -1,0 +1,67 @@
+// Undo belongs to the current text editor only. A submitted turn, command,
+// profile form or hidden key must never become a recoverable editor entry.
+namespace prover
+
+priv struct DraftHistory {
+    past: Vec<Draft> = [], future: Vec<Draft> = [], group: str = "",
+    cursor: u64 = 0, length: u64 = 0,
+}
+
+priv fn save_edit(mut stack: Vec<Draft>, draft: Draft) {
+    let size = draft.line.len()
+    for row in stack { size += row.line.len() }
+    while !stack.is_empty() && (size > 1048576 || stack.len() >= 32) {
+        size -= stack[0].line.len()
+        stack.drop_front(1)
+    }
+    stack.push(draft.clone())
+}
+
+priv fn record_edit(mut ui: Screen, before: Draft, group: str) {
+    if before.line.trim().starts_with("/") || ui.line.trim().starts_with("/") {
+        ui.prompt.edits = DraftHistory {}
+        return
+    }
+    if before.line == ui.line {
+        ui.prompt.edits.group = ""
+        return
+    }
+    // A run of typing or backspaces is one operation.
+    let continuous = !group.is_empty() && ui.prompt.edits.group == group &&
+                     ui.prompt.edits.cursor == before.cursor && ui.prompt.edits.length == before.line.len()
+    if !continuous { save_edit(mut ui.prompt.edits.past,before) }
+    ui.prompt.edits.group = group.clone()
+    ui.prompt.edits.cursor = ui.cursor
+    ui.prompt.edits.length = ui.line.len()
+    ui.prompt.edits.future = []
+}
+
+priv fn undo_draft(mut ui: Screen, redo: bool) {
+    let current = current_draft(ui)
+    let change = if redo { try ui.prompt.edits.future.pop() } else { try ui.prompt.edits.past.pop() }
+    let .Ok(draft) = change else {
+        ui.notice = if redo { "No draft edit to redo" } else { "No draft edit to undo" }
+        return
+    }
+    if redo { save_edit(mut ui.prompt.edits.past,current) }
+    else { save_edit(mut ui.prompt.edits.future,current) }
+    ui.line = draft.line.clone()
+    ui.cursor = draft.cursor
+    ui.prompt.edits.group = ""
+    ui.prompt.selection = draft.anchor
+    ui.prompt.preferred = .None
+    ui.prompt.completion = 0
+    ui.prompt.dismissed = false
+    ui.notice = if redo { "Draft edit restored" } else { "Draft edit undone   ·   ctrl+y redo" }
+}
+
+priv fn edit_prompt_key(mut ui: Screen, key: Key) {
+    if key.name == "Ctrl-Z" || key.name == "Ctrl-Y" { undo_draft(mut ui,key.name=="Ctrl-Y"); return }
+    let before = current_draft(ui)
+    let group = if ui.prompt.selection.is_some() { "" } else if key.name == "Text" {
+        if key.value.trim().is_empty() { "space" } else { "typing" }
+    } else if key.name == "Backspace" { "delete" } else { "" }
+    apply_prompt_key(mut ui,key)
+    if (key.name == "Up" || key.name == "Down") && ui.line != before.line { return }
+    record_edit(mut ui,before,group)
+}

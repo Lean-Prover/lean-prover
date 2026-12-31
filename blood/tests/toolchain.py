@@ -11,6 +11,10 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 root = Path.cwd()
+bin_dir = Path(sys.argv[0]).absolute().parent
+standard_project = (root / "lakefile.toml").is_file() and (
+    root / "lakefile.toml"
+).read_text() == 'name = "ProverCheckerTest"\n'
 assert "OPENAI_API_KEY" not in os.environ and "PROVER_TEST_PRIVATE" not in os.environ
 
 
@@ -161,6 +165,12 @@ if name == "lake" and args == ["env", "lean", "--server"]:
             assert params["position"] == {"line": 0, "character": 2}
             reply = {"contents": "⊢ A"}
         elif method == "$/lean/plainGoal":
+            changed = root / "replace-lsp-input"
+            if changed.is_file():
+                assert root.name.startswith("blood test ") and (root / "trace-lsp").exists()
+                target = root / ".lake/build/lib/lean/Test.olean"
+                assert target.resolve() == target and target.read_text() == "fixture"
+                changed.replace(target)
             reply = {"rendered": str(params["position"]["line"])}
         elif method == "textDocument/codeAction":
             assert len(params["context"]["diagnostics"]) == 1
@@ -201,12 +211,21 @@ if name == "lake":
     if args[:2] == ["env", "lean"]:
         file = Path(args[2])
         assert file.is_absolute() and file.is_relative_to(root)
+        if file.name == "Probe.lean" and "theorem probe_repair" in file.read_text():
+            assert "exact True.intro" in file.read_text()
+            issue = "setup error" if (bin_dir / "repair-seed-error").exists() else "Type mismatch"
+            print(f"{file}:3:2: error: {issue}")
+            sys.exit(1)
         messages = imported_messages(file.read_text())
         for i, (level, message) in enumerate(messages):
             print(f"{file}:{i + 1}:1: {level}: {message}")
         sys.exit(any(level == "error" for level, _ in messages))
     if args == ["env"]:
-        print(f"LEAN={Path(sys.argv[0]).with_name('lean').absolute()}")
+        selected = bin_dir / "lean"
+        if (bin_dir / "different-compiler").exists():
+            assert root.name.startswith("blood test ") and bin_dir.is_relative_to(root / ".prover/toolchains")
+            selected = root / "bin/lean"
+        print(f"LEAN={selected}")
         print("LEAN_PATH=local=library")
     elif args[0] == "setup-file":
         assert Path(args[1]).is_absolute() and args[2] == "--no-build"
@@ -231,6 +250,63 @@ if name == "curl":
     assert args[0] == "--disable" and args[-2:] == ["--config", "-"]
     assert "fixture-key" not in str(args)
     config = sys.stdin.read()
+    setup_script = bin_dir / "setup-replies.json"
+    if setup_script.exists():
+        url = json.loads(
+            next(s[6:] for s in config.splitlines() if s.startswith("url = "))
+        )
+        payload = next(
+            (
+                json.loads(json.loads(s.partition(" = ")[2]))
+                for s in config.splitlines()
+                if s.startswith("data-binary = ")
+            ),
+            None,
+        )
+        with (bin_dir / "setup-trace.jsonl").open("a") as stream:
+            stream.write(json.dumps({"url": url, "body": payload}) + "\n")
+        script = json.loads(setup_script.read_text())
+        if script["anonymous"]:
+            assert "authorization:" not in config.lower()
+            assert "x-api-key:" not in config.lower()
+            assert "fixture-key" not in config
+        if payload is None:
+            models = script["models"].get(url, [])
+            reply = {"data": [{"id": item} for item in models]}
+        else:
+            body = script["replies"].pop(0)
+            setup_script.write_text(json.dumps(script))
+            if body == "HTTP_401":
+                print("401", end="")
+                Path(args[args.index("--output") + 1]).write_text(
+                    '{"error":{"message":"fixture-key"}}'
+                )
+                sys.exit(22)
+            if url.endswith("/messages"):
+                assert 'header = "anthropic-version:' in config
+                reply = {
+                    "content": [{"type": "text", "text": body}],
+                    "usage": {"input_tokens": 7, "output_tokens": 3},
+                }
+            elif url.endswith("/responses"):
+                reply = {
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": body}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 7, "output_tokens": 3},
+                }
+            else:
+                assert url.endswith("/chat/completions")
+                reply = {
+                    "choices": [{"message": {"content": body}}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                }
+        Path(args[args.index("--output") + 1]).write_text(json.dumps(reply))
+        print("200", end="")
+        sys.exit(0)
     script = root / "http-fixture.json"
     if script.exists():
         assert args[args.index("--write-out") + 1] == "%{http_code}"
@@ -380,6 +456,8 @@ if name == "curl":
         sys.exit(0)
     if "Repair a Lean 4 proof" in config:
         body = "rfl"
+        if (bin_dir / "repair-seed-error").exists():
+            (bin_dir / "unexpected-repair").touch()
     if payload["model"] == "bad-model":
         body = "by nope"
     if "Lean 4 project assistant" in config:
@@ -454,13 +532,48 @@ if name == "curl":
     sys.exit(0)
 
 if name == "leanchecker":
-    assert args == ["ProverTarget"]
+    assert args == ["--verbose", "ProverTarget"]
     file = Path(os.environ["LEAN_PATH"].split(":")[0]) / "ProverTarget.olean"
-    sys.exit(int("REJECT_KERNEL" in file.read_text()))
+    if (bin_dir / "silent-checker").exists():
+        sys.exit(0)
+    print("replaying ProverTarget")
+    if (bin_dir / "replace-managed-library").is_file():
+        assert root.name.startswith("blood test ") and bin_dir.is_relative_to(root / ".prover/toolchains")
+        library = bin_dir.parent / "lib/lean/Std.olean"
+        assert library.resolve() == library and library.read_bytes() == b"protocol fixture only"
+        (bin_dir / "replace-managed-library").replace(library)
+    replacement = bin_dir / "replace-on-replay"
+    if replacement.is_file():
+        assert root.name.startswith("blood test ") and bin_dir == root / "bin"
+        options = {
+            "source": root / "Test α.lean", "reference": root / "Spec.lean",
+            "config": root / "lakefile.toml", "pin": root / "lean-toolchain",
+            "import": root / "Shared.lean",
+            "artifact": root / ".lake/build/lib/lean/Shared.olean",
+            "sidecar": root / ".lake/build/lib/lean/Shared.olean.server",
+            "ir": root / ".lake/build/lib/lean/Shared.ir",
+        }
+        selected = options[replacement.read_text()]
+        assert selected.resolve() == selected and selected.is_file()
+        other = root / "identical"
+        with other.open("xb") as out:
+            out.write(selected.read_bytes())
+        os.replace(other, selected)
+    if "REJECT_KERNEL" in file.read_text() or (
+        (bin_dir / "reject-repair").exists() and "probe_repair" in file.read_text()
+    ):
+        print("leanchecker found a problem in ProverTarget", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 
 assert name == "lean"
 if args == ["--version"]:
-    print("Lean version fixture")
+    if (bin_dir / "wrong-version").exists():
+        print("Lean (version 4.32.0, protocol fixture)")
+    elif standard_project or (root / "lean-toolchain").is_file():
+        print("Lean (version 4.33.0, protocol fixture)")
+    else:
+        print("Lean version fixture")
     sys.exit(0)
 if len(args) == 4 and args[1] == "-o" and Path(args[3]).name == "ProverTool.lean":
     base, _, out, source = args
@@ -526,9 +639,15 @@ if args[0] == "--json":
             )
         )
         sys.exit(1)
-    if "COMPILE_ERROR" in source or (
-        "probe_repair" in source and "True.intro" in source
-    ):
+    if standard_project and "theorem goal : True := by exact Nat.zero" in source:
+        print(json.dumps({"severity": "error", "pos": {"line": 1}, "data": "bad term"}))
+        sys.exit(1)
+    if "probe_repair" in source and "True.intro" in source:
+        issue = "Type mismatch" if not (bin_dir / "repair-seed-error").exists() else "setup error"
+        line = source[:source.index("True.intro")].count("\n") + 1
+        print(json.dumps({"severity": "error", "pos": {"line": line}, "data": issue}))
+        sys.exit(1)
+    if "COMPILE_ERROR" in source:
         print(json.dumps({"severity": "error", "pos": {"line": 3}, "data": "bad term"}))
         sys.exit(1)
     Path(out).write_text(source)
@@ -570,14 +689,29 @@ def answer(asked, out):
         folder, _, extra = search_path.partition(":")
         assert extra.split(":")[-1] == "local=library"
         source = (Path(folder) / "ProverTarget.olean").read_text()
+        if "probe_repair" in source and (bin_dir / "repair-other-name").exists():
+            source = source.replace("probe_repair", "other_task")
+        if "probe_repair" in source and "sorry" not in source:
+            if (bin_dir / "repair-other-statement").exists():
+                source = source.replace("1 = 3", "1 = 4")
+            if (bin_dir / "repair-unapproved-axiom").exists():
+                source += "\n-- UNEXPECTED_AXIOM"
         if "REJECT_STAGED" in source and ":" in extra:
             source += "\ntheorem dependent : True := by sorry"
         proof = "sorry" not in source
         axioms = [] if proof else ["sorryAx"]
         if "UNEXPECTED_AXIOM" in source:
             axioms.append("custom")
+        if (
+            standard_project
+            and "axiom unapproved" in source
+            and not (bin_dir / "miss-axiom").exists()
+        ):
+            axioms.append("unapproved")
         constants = []
-        for match in re.finditer(r"(?:theorem|lemma) +(\w+) (.*?) :=", source):
+        for match in re.finditer(
+            r"(?:theorem|lemma) +(\w+) (.*?) :=", source, re.DOTALL
+        ):
             decl, goal = match.groups()
             line = source[: match.start()].count("\n") + 1
             constants.append(
@@ -590,8 +724,37 @@ def answer(asked, out):
                     "shape": "",
                     "value": None,
                     "type": {"text": " ".join(goal.split()), "used": []},
+                    # Scripted inspector data for this simple, binder-free test.
+                    "negation": {
+                        "text": f": ¬ ({goal.removeprefix(': ').strip()})",
+                        "used": [],
+                    }
+                    if request.get("negate")
+                    else None,
                     "hole": not proof,
                     "axioms": axioms,
+                }
+            )
+        # Script the reviewed examples only. The live gate requires Lean
+        # to classify the elaborated values itself.
+        value = source.partition("\n")[0].removeprefix("def reviewed_count : Nat := ")
+        if source.startswith("def reviewed_count : Nat := ") and value in (
+            "0", "2", "sorry", "Nat.succ (by sorry)", "(sorry : Nat → Nat) 0"
+        ):
+            gap = "sorry" in value
+            constants.append(
+                {
+                    "name": "reviewed_count",
+                    "kind": "def",
+                    "line": 1,
+                    "parts": [],
+                    "levels": 0,
+                    "shape": "",
+                    "value": {"text": value, "used": []},
+                    "type": {"text": "Nat", "used": []},
+                    "hole": gap,
+                    "open_value": value == "sorry",
+                    "axioms": ["sorryAx"] if gap else [],
                 }
             )
         response = {"constants": constants, "axioms": axioms}
@@ -709,6 +872,8 @@ def answer(asked, out):
                 )
                 if "probeSplit" in source and "refine ⟨?_, ?_⟩" not in source:
                     goals = ["⊢ True ∧ True"]
+                if standard_project and "probe_repair" in source:
+                    goals = ["⊢ 2 + 1 = 3"]
                 tactics = dict(request.get("tries", [])).get(i, [])
                 if "scripts" in request:
                     tactics = dict(request["scripts"]).get(i, [])
@@ -744,6 +909,8 @@ def answer(asked, out):
                     )
                     if tactic == "exact prover_plan_1":
                         good = "theorem prover_plan_1 : True := by\n  simp" in source
+                    if standard_project and "probe_repair" in source:
+                        good = tactic in ("rfl", "simp", "omega", "decide")
                     opened = {
                         "intro": ["⊢ True", "⊢ True"],
                         "constructor": ["⊢ True"],
@@ -760,14 +927,38 @@ def answer(asked, out):
                     )
                     if tactic == "exact Nat.add_zerro":
                         attempts[-1]["error"] = "Unknown identifier 'Nat.add_zerro'"
+                    if standard_project and tactic == "exact True.intro":
+                        attempts[-1]["error"] = (
+                            ""
+                            if (bin_dir / "silent-seed").exists()
+                            else "type mismatch, expected 2 + 1 = 3"
+                        )
                 refutation = (
-                    {"values": [], "lean": "example : ¬ False := by simp"}
+                    {
+                        "values": [],
+                        "statement": "False",
+                        "proof": "by simp",
+                        "lean": "example : ¬ False := by simp",
+                    }
                     if "REFUTED" in source
                     else None
                 )
+                # ProverTool.firstThatWorks reports a duration for each completed
+                # tactic, but only returns the first winning Attempt in serial mode.
+                timings = {t: 100 for t in tactics}
+                if "scripts" in request and "TIMED_ATTEMPTS" in source:
+                    assert request["jobs"] == 1
+                    win = next((k for k, row in enumerate(attempts) if row["ok"]), None)
+                    if win is not None:
+                        timings = {t: 100 for t in tactics[:win + 1]}
+                    attempts = [] if win is None else [attempts[win]]
+                    if "OUTSIDE_PLAN" in source:
+                        timings["unexpected_tactic"] = 1
+                    if "BAD_DURATION" in source:
+                        timings[tactics[0]] = True
                 sites.append(
                     {
-                        "times": {t: 100 for t in tactics},
+                        "times": timings,
                         "parts": [[["Nat.add", "Eq"], []]]
                         if "probePremises" in source
                         or request.get("name") == "LemmaQuery.lean"
@@ -777,7 +968,7 @@ def answer(asked, out):
                         else [],
                         "start": m.start(),
                         "stop": m.end(),
-                        "decl": "t",
+                        "decl": "other" if "-- GAP_BELONGS_TO_HELPER" in source else "t",
                         "tactic": True,
                         "proof": True,
                         "goals": goals,

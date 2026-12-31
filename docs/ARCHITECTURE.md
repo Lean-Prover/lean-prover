@@ -2,6 +2,8 @@
 
 The engine proposes tactics and Lean checks the result. The [agent integration guide](AGENT-INTEGRATION.md) describes the client contract.
 
+See [the ecosystem guide](ECOSYSTEM.md) for the Blood CLI, native Desktop, shared verification report, design sources and Cloud worker boundary. The following sections describe the existing Python agent and service.
+
 `agent/mcp.py` combines the standalone tools with `mcp_files.py` and `operations.py`. The Python SDK, one-shot CLI, Code Mode and native RPC tool calls use the same dispatcher. It validates arguments, resolves paths under the workspace and checks permissions. `agent/service.py` exposes a restricted subset for a prebuilt project. `agent/review.py` derives fresh evidence before a human can apply a proposal. `agent/research.py` schedules dependencies, persists checkpoints and revalidates saved proofs.
 
 ```
@@ -29,6 +31,12 @@ The engine proposes tactics and Lean checks the result. The [agent integration g
                            ▼
   audit: validate.py, check.py    axioms, gaps, meaning, kernel replay
 ```
+
+## Verification boundary in the compatibility CLI
+
+A trusted operator supplies the reference independently. `agent/validate.py` retains both the submitted bytes and the exact source Lean checks, including the standard header or a named replacement for an anonymous example. `agent/check.py` compares elaborated declarations with the reference, checks assumptions and requires successful replay of a fresh object. Acceptance uses the project pin `leanprover/lean4:v4.33.0` plus compiler, inspector, replay tool and compiled artifact identities. A missing or different pin leaves a theorem unavailable for acceptance. A plain diagnostic may still be useful.
+
+`agent/disprove.py` treats a goal witness as a hint until the original whole proposition and the independently elaborated negation agree. `agent/research.py` checks fresh evidence on a cache hit and after assembling helper tactics into a parent proof. The native counterparts are `blood/audit.blood`, `blood/evidence.blood`, `blood/refutation.blood` and `blood/benchmark.blood`. The [proofkit contract](ECOSYSTEM.md#trusted-statement-and-result) is shared with Desktop and the preview worker. A JSON shape check never executes Lean.
 
 ## What happens to a theorem
 
@@ -149,11 +157,15 @@ retrieval (`ports.py`), which is how most tests run without either.
 
 ## Rules that hold everywhere
 
-- **A proof counts only after the audit.** It compiles the finished file,
-  compares the meaning of the statement with the one asked for, lists the
-  axioms, and rejects `sorry`, added axioms, `native_decide`, and code that
-  runs while Lean compiles. If a model wrote any of it, every declaration goes
-  through Lean's kernel once more, because source text can tamper with Lean.
+- **A proof counts only after the audit and replay.** Check the finished
+  file against the separate approved specification. Require agreement of the
+  elaborated declarations and relevant definitions, a named theorem, reviewed
+  axioms and fresh kernel replay. A gap in part of a definition does not give
+  permission to replace its value. See [what a placeholder authorizes](ALIGNMENT.md#review-definitions-that-the-theorem-uses).
+  A candidate containing `sorry`, new assumptions or a dependency on a
+  compiler-trust axiom cannot establish the theorem. The user still reviews
+  intent. Run only trusted local projects since Lean and Lake can execute code
+  before these checks complete.
 - **"Not proved" and "could not try" are different.** A model that does not
   answer, a missing key, or a statement that does not compile is never recorded
   as a failed proof.

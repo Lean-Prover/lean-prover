@@ -80,8 +80,9 @@ priv fn stamp_events(mut events: Vec<std.json.Value>) -> u64 needs { std.sys.Clo
     pos
 }
 
-priv fn publish_events(mut events: Vec<std.json.Value>, opts: Options) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn publish_events(mut events: Vec<std.json.Value>, opts: Options, signals: RunSignals) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let pos = stamp_events(mut events)
+    if signals.trace.is_some() { send_trace(events,pos,signals) }
     if pos == events.len() || (!opts.stream && opts.transcript.is_none()) { return }
     let text = ""
     for i in pos..events.len() { text.push("${events[i].encode()}\n") }

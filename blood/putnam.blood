@@ -1,0 +1,64 @@
+// The checked-in PutnamBench translation includes the proposed answers.
+namespace prover
+
+priv fn putnam_sha256() -> str { "d620fc310c15eb4555b9a6bb9f24d24604a749e97a661f0d1c52a0d72ee12675" }
+
+priv fn selected_problems_path(cli: Cli) -> str needs { Runtime } fails { Problem } {
+    if has(cli, "problems") { return opt(cli, "problems") }
+    if opt(cli, "set") == "putnam" { return "${resources()?}/benchmark/putnam.json" }
+    benchmark_path()?
+}
+
+priv fn putnam_inventory(problems: Vec<std.json.Value>, hash: str) -> std.json.Value fails { Problem } {
+    if hash != putnam_sha256() || problems.len() != 672 {
+        fail problem("the supplied-answer PutnamBench set does not match its pinned 672-problem revision")
+    }
+    let answers = 0u64
+    let hashes = std.json.object()
+    for row in problems {
+        let id = text(row, "id")
+        let statement = text(row, "statement").trim()
+        let sig = signature(statement)?
+        guard_source(sig, true)?
+        if text(row, "source") != "putnambench" || text(row, "source_name") != id ||
+           !sig.contains("theorem prover_$id") || !statement.starts_with(sig) ||
+           statement[sig.len()..statement.len()].trim() != "sorry" {
+            fail problem("unexpected PutnamBench target or proof placeholder in $id")
+        }
+        if tokens(sig).any({ t => t.word == "abbrev" }) { answers += 1 }
+        hashes.push(id, string(digest("${header()}$sig\n  sorry\n")))
+    }
+    if answers != 346 { fail problem("unexpected number of supplied Putnam answer abbreviations") }
+    object([("track", string("putnambench-supplied-answers")), ("problems_sha256", string(hash)),
+            ("targets_sha256", string(digest(hashes.finish().encode()))), ("problems", number(problems.len())),
+            ("answer_abbreviations", number(answers)), ("targets_parsed", number(problems.len()))])
+}
+
+priv fn dataset_info(problems: Vec<std.json.Value>, hash: str) -> std.json.Value fails { Problem } {
+    if hash == putnam_sha256() { return putnam_inventory(problems, hash)? }
+    object([("problems_sha256", string(hash)), ("problems", number(problems.len()))])
+}
+
+priv fn inventory_command(cli: Cli, path: str) -> u8 needs { Runtime } fails { Problem } {
+    if has(cli, "report") || has(cli, "results") || has(cli, "start") {
+        fail problem("a --limit 0 inventory does not write score files or resume a run")
+    }
+    let raw = read(path)?
+    let problems = problem_set(path, raw, opt(cli, "set"))?
+    let info = dataset_info(problems, digest(raw))?
+    let inventory = merged(info, object([("status", string("inventory")), ("attempted", number(0)),
+        ("score", std.json.Value.Null), ("complete", boolean(false)), ("verification_profile", string(verification_profile()?))]))
+    if has(cli, "json") { put_line(inventory.encode())? }
+    else { put_line("Inventory only. ${problems.len()} problems, no proofs attempted.\nSHA-256 ${digest(raw)}")? }
+    0
+}
+
+test "all 672 supplied-answer PutnamBench targets retain their entire signature" {
+    provide { std.sys.Host } {
+        let raw = read("../benchmark/putnam.json")?
+        let problems = load_problems(raw, true)?
+        let info = putnam_inventory(problems, digest(raw))?
+        assert count(info, "problems") == 672 && count(info, "answer_abbreviations") == 346
+        assert (try putnam_inventory(problems, digest("$raw "))).is_err()
+    }
+}

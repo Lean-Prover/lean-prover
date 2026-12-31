@@ -5,8 +5,8 @@ priv fn run_statement(task: std.json.Value, cached: std.json.Value, options: Opt
     let proof = text(cached, "proof")
     if !proof.is_empty() {
         let args = object([("lean_code", string(proof)), ("statement", string(statement))])
-        if (try validate_proof(args)) is .Ok(verdict) {
-            if flag(verdict, "ok") {
+        if (try validate_proof(args, options.timeout)) is .Ok(verdict) {
+            if flag(verdict, "verified") && certified(field(verdict, "check"), proof) {
                 return object([("status", string("verified")), ("proof", string(proof)), ("resumed", boolean(true)),
                                ("check", field(verdict, "check"))])
             }
@@ -44,6 +44,7 @@ priv fn draft_file(p: Project, reference: Project, task: std.json.Value, path: s
     if digest(read(path)?) != pin || receipt(p, [path.clone()])?.encode() != before.encode() {
         fail problem("source or project changed during queue task")
     }
+    patch.ok = patch.ok && certified(patch.check, patch.source)
     if changed {
         extra.push("candidate", preview(patch))
         extra.push("resumed", boolean(resumed))
@@ -76,11 +77,13 @@ priv fn run_file_task(task: std.json.Value, cached: std.json.Value, opts: Option
         }
         return draft_file(reference, reference, task, path, prior, opts)?
     }
-    let report = check_file(path, spec, true, opts.timeout)?
+    let pin = if spec.is_empty() { text(task, "path_sha256") } else { text(task, "against_sha256") }
+    let report = check_file(path, spec, true, opts.timeout, pin, "", "", false, spec.is_empty())?
     if digest(read(path)?) != text(task, "path_sha256") || (!spec.is_empty() && digest(read(spec)?) != text(task, "against_sha256")) {
         fail problem("source changed during project run")
     }
-    object([("status", string(if report.ok { "verified" } else { "unresolved" })), ("check", encode(report))])
+    object([("status", string(if comparison_passed(report) { "verified" } else { "unresolved" })),
+            ("scope", string(report.scope)), ("check", encode(report))])
 }
 
 priv fn run_task(task: std.json.Value, cached: std.json.Value, initial: Options, draft: bool) -> std.json.Value needs { Runtime } {

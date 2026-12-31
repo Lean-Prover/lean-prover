@@ -137,7 +137,10 @@ priv fn guard_argument(source: str, key: str) fails { Problem } {
 priv fn guard_source(source: str, complete: bool) fails { Problem } {
     let forbidden: Vec<str> = ["Lean", "IO", "macro",
         "macro_rules", "syntax", "axiom", "sorryAx", "native_decide", "skipKernelTC", "#"]
-    for token in tokens(source.replace("«", "").replace("»", "")) {
+    let clean = source.replace("«", "").replace("»", "")
+    for token in tokens(clean) {
+        // Mathlib's cardinality notation #{...} is an expression, not a command.
+        if token.word == "#" && token.stop < clean.len() && clean.byte(token.stop) == 123 { continue }
         if program_word(token.word) || forbidden.contains(token.word) || (complete && (token.word == "sorry" || token.word == "admit")) {
             fail problem("not allowed in a proof: ${token.word}")
         }
@@ -145,6 +148,7 @@ priv fn guard_source(source: str, complete: bool) fails { Problem } {
 }
 
 priv fn header() -> str { "import Mathlib\n\nopen BigOperators Nat Finset\n\n" }
+priv fn std_header() -> str { "import Std\n\n" }
 
 priv fn signature(statement: str, proposition: bool = false) -> str fails { Problem } {
     let s = statement.trim()
@@ -157,15 +161,27 @@ priv fn signature(statement: str, proposition: bool = false) -> str fails { Prob
     }
     if decl == words.len() {
         if !proposition { fail problem("expected a Lean theorem, lemma or example") }
-        let binders = words.any { w => w.depth == 0 && w.word == ":" }
+        // A colon inside a quantified expression belongs to that expression.
+        // Only a leading sequence of binder groups can precede the result colon.
+        let binders = false
+        for w in words {
+            if w.depth != 0 { continue }
+            if w.word == ":" { binders = true; break }
+            if w.word != "(" && w.word != ")" && w.word != "[" && w.word != "]" &&
+               w.word != "{" && w.word != "}" { break }
+        }
         return signature(if binders { "example $s" } else { "example : $s" })?
     }
     let end = words[words.len()-1].stop
+    let bindings = 0u64
     for i in decl+1..words.len() {
-        if words[i].depth == 0 && words[i].word == ":=" {
-            // Leave an expression-level let in the target intact.
-            if i + 1 < words.len() && words[i+1].word != "by" && words[i+1].word != "sorry" &&
-               words.slice(decl, i).any({ w => w.word == "let" && w.depth == 0 }) { continue }
+        if words[i].depth != 0 { continue }
+        let word = words[i].word
+        if word == "let" || word == "letI" || word == "have" || word == "haveI" { bindings += 1 }
+        if word == ":=" {
+            // A local binding may itself use a tactic proof. Its assignment
+            // is part of the trusted target, even when followed by "by".
+            if bindings != 0 { bindings -= 1; continue }
             end = words[i-1].stop
             break
         }

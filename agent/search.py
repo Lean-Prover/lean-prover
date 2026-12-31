@@ -173,7 +173,12 @@ def search_problem(
     if first is not None and not first.errors:
         start.last_output = f"Automation alone does not close it. The goal:\n{first.goals}"
         if gap := first.refuted:
-            start.refutation = gap.refutation
+            from . import disprove, leantool
+
+            try:
+                start.refutation = disprove.replay(lean_dir, statement, gap.refutation, HEADER, timeout=timeout)
+            except (OSError, leantool.LeanToolError) as exc:
+                start.error = f"refutation check unavailable: {exc}"
             return start
         if first.done:
             body = first.text.removeprefix(strict(signature).rstrip("\n")).strip("\n")
@@ -206,6 +211,7 @@ def enabled() -> bool:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
+    from .disprove import is_refuted
     from .problems import load_problems
 
     ap = argparse.ArgumentParser(prog="prover search", description=__doc__)
@@ -224,8 +230,10 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     for p in problems:
         st = search_problem(p.statement, beam_width=args.beam, max_steps=args.max_steps)
+        refuted = is_refuted(p.statement, st.refutation)
         results.append({"id": p.id, "proved": st.proved, "proof": st.proof,
-                        "false": st.refutation is not None, "error": st.error,
+                        "false": refuted, "error": st.error,
+                        **({"refutation_check": st.refutation} if refuted else {}),
                         "diag_count": st.diag_count, "goal_count": st.goal_count})
         if st.error:
             print(f"{p.id}: {st.error}", file=sys.stderr)

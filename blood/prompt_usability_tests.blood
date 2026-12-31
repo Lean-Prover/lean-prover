@@ -1,0 +1,280 @@
+namespace prover
+
+priv fn press_label(mut ui: Screen, mut t: Terminal, action: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let _ = screen_frame(mut ui,t)
+    let hit = for spot in ui.prompt.actions {
+        if spot.action == action { break spot.clone() }
+    } else { fail problem("missing control $action") }
+    prompt_press(mut ui,mut t,"\x1b[<0;${hit.x};${hit.y}M")?
+}
+
+test "welcome actions are in bounds, switch modes and stage examples without submitting them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = prompt_test_terminal()
+        for (h,w) in [(9u64,32u64),(10,42),(14,60),(17,65),(19,74),(24,80),(31,116),(50,190)] {
+            let ui = prompt_test_screen(h,w)
+            let home = screen_frame(mut ui,t)
+            assert home.contains("ctrl+p") && home.contains("Prove") && home.contains("Chat") && home.contains("Check")
+            for a in ui.prompt.actions {
+                assert a.y >= 1 && a.y <= h && a.x >= 1 && a.x+a.width <= w+1
+            }
+            press_label(mut ui,mut t,"/mode Check")?
+            assert ui.prompt.mode == "Check"
+            prompt_press(mut ui,mut t,"\x1bOR")?
+            assert inline_check(ui.line)?.1 == "rfl"
+            assert ui.queued.is_empty() && ui.prompt.posts.is_empty()
+            let example = ui.line.clone()
+            press_label(mut ui,mut t,"/commands")?
+            assert ui.prompt.picker.name == "Commands"
+            press_label(mut ui,mut t,"close")?
+            assert ui.prompt.picker.name.is_empty() && ui.line == example
+        }
+    }
+}
+
+test "shortcuts are searchable without adding messages or changing a draft" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen(24,80)
+        let t = prompt_test_terminal()
+        prompt_press(mut ui,mut t,"proof α\x1bOPprovider")?
+        assert ui.prompt.picker.name == "Shortcuts"
+        assert screen_frame(mut ui,t).contains("provider or API key")
+        prompt_press(mut ui,mut t,"\x1bOP")?
+        assert ui.prompt.picker.name.is_empty() && ui.line == "proof α"
+        assert ui.history.is_empty() && ui.prompt.posts.is_empty()
+        prompt_press(mut ui,mut t,"\x15/help\r")?
+        assert ui.prompt.picker.name == "Shortcuts"
+        prompt_press(mut ui,mut t,"\x1b")?
+        assert ui.prompt.posts.is_empty() && ui.queued.is_empty()
+    }
+}
+
+test "Lean symbols require Tab and selections replace whole graphemes across lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        prompt_press(mut ui,mut t,"\\forall\t n : \\nat\t, n = n \\and\t True")?
+        assert ui.line == "∀ n : ℕ, n = n ∧ True" && ui.prompt.mode == "Prove"
+        prompt_press(mut ui,mut t,"\x1b[1;6DFalse")?
+        assert ui.line == "∀ n : ℕ, n = n ∧ False"
+        prompt_press(mut ui,mut t,"\x15é集合λ\x1b[1;2D\x1b[1;2D")?
+        assert edit_span(ui) == ("é集".len(),"é集合λ".len())
+        prompt_press(mut ui,mut t,"\x7f\x1b[1;2D\x1b[1;2Dβ")?
+        assert ui.line == "β" && ui.cursor == 2 && ui.prompt.selection.is_none()
+        prompt_press(mut ui,mut t,"\x0aabc\x1b[1;2A")?
+        assert edit_span(ui) == (2u64,6u64)
+        prompt_press(mut ui,mut t,"λ")?
+        assert ui.line == "βλ" && ui.queued.is_empty()
+        prompt_press(mut ui,mut t,"\x15\x1b[200~\\forall\r\nα\nβ\r\n/quit\x1b[201~")?
+        assert ui.line == "\\forall\nα\nβ\n/quit" && !ui.done
+    }
+}
+
+test "vertical navigation restores the preferred column and drag selection clips at draft rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        input_line(mut ui,"abcde\nx\n12345")
+        let _ = screen_frame(mut ui,t)
+        prompt_press(mut ui,mut t,"\x1b[A\x1b[A")?
+        assert ui.cursor == 5
+        let x = ui.prompt.cursor_left
+        let y = ui.prompt.cursor_top
+        prompt_press(mut ui,mut t,"\x1b[<0;${x+2};${y}M\x1b[<32;${x+4};${y}M")?
+        assert edit_span(ui) == (2u64,4u64)
+        prompt_press(mut ui,mut t,"Z")?
+        assert ui.line == "abZe\nx\n12345"
+        prompt_press(mut ui,mut t,"\x1b[<0;$x;${y+3}M")?
+        assert ui.cursor == 3
+        let _ = screen_frame(mut ui,t)
+        prompt_press(mut ui,mut t,"\x1b[<0;$x;${y+4}M")?
+        assert ui.focus == .Providers && ui.prompt.paused.cursor == 3
+        prompt_press(mut ui,mut t,"\x1b")?
+        assert ui.cursor == 3 && ui.line == "abZe\nx\n12345"
+    }
+}
+
+test "a missing Lake opens setup and keeps text out of jobs, session history and model requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path()),("PROVER_LEAN_DIR",dir.path()),("PATH",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen(24,80)
+            let t = prompt_test_terminal()
+            ui.prompt.inspector.setup = local_setup()
+            assert no_lean(ui)
+            assert screen_frame(mut ui,t).contains("Lean missing")
+            prompt_press(mut ui,mut t,"True\r")?
+            assert ui.line == "True" && ui.prompt.inspector.tab == "Status"
+            assert screen_frame(mut ui,t).contains("Set up Lean")
+            assert ui.queued.is_empty() && ui.prompt.posts.is_empty() && ui.history.is_empty()
+            assert t.runs == 0 && t.calls == 0 && t.solved == 0
+            prompt_press(mut ui,mut t,"c")?
+            assert ui.prompt.inspector.tab.is_empty() && ui.prompt.mode == "Chat" && ui.line == "True"
+            assert ui.queued.is_empty() && ui.prompt.posts.is_empty() && t.runs == 0 && t.calls == 0
+            prompt_press(mut ui,mut t,"\x1b[Z\x15\x18n")?
+            assert no_lean(ui)
+            prompt_press(mut ui,mut t,"\tHow do I prove True?\r")?
+            assert ui.prompt.picker.name == "Models" && ui.queued.is_empty()
+            prompt_press(mut ui,mut t,"\x1b")?
+            assert ui.line == "How do I prove True?" && ui.prompt.mode == "Chat"
+        }
+    }
+}
+
+test "inline problem mentions and the catalog transfer only an editable draft" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        screen_filter(mut ui,mut t,"")
+        prompt_press(mut ui,mut t,"\tExplain @iden\r")?
+        assert ui.line.starts_with("Explain theorem identity") && ui.queued.is_empty()
+        assert mention_start("name@domain").is_none() && mention_start("/model x@host").is_none()
+        prompt_press(mut ui,mut t,"\x15\x1b[Zkeep\x02\x1b")?
+        assert ui.compose && ui.line == "keep" && ui.prompt.mode == "Prove"
+        prompt_press(mut ui,mut t,"\x02\t")?
+        assert ui.compose && ui.line.starts_with("theorem identity") && ui.prompt.stash[0].line == "keep"
+        assert ui.queued.is_empty() && !ui.done
+    }
+}
+
+test "provider selection from a mouse or wheel never makes requests and manual IDs preserve a pending question" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen(24,80)
+            let t = prompt_test_terminal()
+            prompt_press(mut ui,mut t,"\tWhat is a tactic?\x1bOS")?
+            let frame = screen_frame(mut ui,t)
+            assert frame.contains("Model providers") && frame.contains("keyring") && frame.contains("find local")
+            assert !frame.contains("What is a tactic?")
+            prompt_press(mut ui,mut t,"\x1b[<65;5;8M")?
+            assert ui.profile == 1 && !ui.probing
+            press_label(mut ui,mut t,"select 0")?
+            assert ui.profile == 0 && ui.profiles[0] == "ollama" && !ui.probing
+            press_label(mut ui,mut t,"i")?
+            assert ui.prompt.form.step == 5 && screen_frame(mut ui,t).contains("Model ID")
+            assert (try prompt_press(mut ui,mut t,"bad id\r")).is_err()
+            prompt_press(mut ui,mut t,"\x15local:8b\r")?
+            assert ui.focus == .Browse && ui.prompt.form.step == 0 && ui.line == "What is a tactic?"
+            assert t.opts.route is .Some(r) && r.name == "ollama" && r.model == "local:8b"
+            assert ui.prompt.chat_route is .Some(choice) && choice.model == "local:8b"
+            assert ui.probe.is_none() && ui.queued.is_empty() && ui.history.is_empty()
+            assert !exists(key_file()) && t.calls == 0
+        }
+    }
+}
+
+test "custom provider form allows review and going back, never persists an abandoned endpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = prompt_test_terminal()
+            prompt_press(mut ui,mut t,"/conn\radesk\rhttp://localhost:9000/v1\r\t\r")?
+            assert ui.prompt.form.step == 4 && ui.prompt.form.kind == 1
+            prompt_press(mut ui,mut t,"\x02\x02")?
+            assert ui.prompt.form.step == 2 && ui.line == "http://localhost:9000/v1"
+            prompt_press(mut ui,mut t,"\x02")?
+            assert ui.prompt.form.step == 1 && ui.line == "desk"
+            prompt_press(mut ui,mut t,"\x1b\x1b")?
+            assert !exists(provider_path()) && !ui.probing && ui.focus == .Browse && ui.line.is_empty()
+        }
+    }
+}
+
+test "rendering Lean and Markdown never changes the submitted source or proof state" {
+    provide { std.sys.Host } {
+        let vars = std.sys.EnvMap.from([("COLORTERM","truecolor"),("TERM","xterm-256color")])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            ui.color = true
+            let t = prompt_test_terminal()
+            t.styles = theme_styles("graphite")?
+            let body = "# **A tactic**\nUse `rfl` here.\n```lean\nexample : True := by trivial\n```"
+            post(mut ui,"Chat  ·  unverified",body)
+            let frame = screen_frame(mut ui,t)
+            assert frame.contains("A tactic") && !frame.contains("**A tactic**")
+            assert frame.contains("195;179;255") && frame.contains("unverified")
+            assert ui.prompt.posts[0].body == body && ui.prompt.inspector.record.is_null()
+            assert visible_transcript(ui,false)?.contains("**A tactic**") && t.solved == 0
+        }
+    }
+}
+
+test "the Ctrl-X menu shares keyboard actions and only links navigation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen(24,80)
+        let t = prompt_test_terminal()
+        prompt_press(mut ui,mut t,"keep\x18")?
+        let frame = screen_frame(mut ui,t)
+        assert frame.contains("Shortcuts") && frame.contains("Providers") && frame.contains("Evidence")
+        assert !ui.prompt.actions.any({ a => a.action == "/quit" || a.action == "/new" || a.action == "/copy" })
+        press_label(mut ui,mut t,"/status")?
+        assert ui.prompt.inspector.tab == "Status" && ui.prompt.leader == 0
+        prompt_press(mut ui,mut t,"\x1b\x18v")?
+        assert ui.prompt.inspector.tab == "Evidence" && ui.line == "keep"
+    }
+}
+
+test "screen override uses a palette even for dumb terminals but respects plain and NO_COLOR" {
+    provide { std.sys.Host } {
+        let vars = std.sys.EnvMap.from([("TERM","dumb")])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            assert theme_styles("graphite")?.is_null()
+            assert theme_styles("plain",true)?.is_null()
+            assert text(theme_styles("graphite",true)?,"body").contains("38;5;")
+        }
+        let quiet = std.sys.EnvMap.from([("TERM","dumb"),("NO_COLOR","1")])?
+        provide { std.sys.Env.Fixed(move quiet) } {
+            assert theme_styles("graphite",true)?.is_null()
+        }
+    }
+}
+
+test "draft edit history is separate from chat turns, commands, secret entry and submitted text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let ui = prompt_test_screen()
+            let t = prompt_test_terminal()
+            prompt_press(mut ui,mut t,"True\x15\x1a")?
+            assert ui.line == "True" && ui.cursor == 4
+            prompt_press(mut ui,mut t,"\x19\x1a\x1b[1;2D\x03")?
+            assert ui.line == "True" && ui.prompt.selection.is_none() && (std.sys.Stdio.Capture.stdout_text() ?? "").contains("]52;")
+            prompt_press(mut ui,mut t,"\x1b[1;2Dλ\x1a")?
+            assert ui.line == "True" && ui.prompt.edits.future.len() == 1 && edit_span(ui) == (2u64,3u64)
+            prompt_press(mut ui,mut t,"α\x19")?
+            assert ui.line == "Trαe" && ui.prompt.edits.future.is_empty() && ui.prompt.posts.is_empty()
+            prompt_press(mut ui,mut t,"\x15True\r\x1a")?
+            assert ui.line.is_empty() && ui.queued.len() == 1 && ui.prompt.edits.past.is_empty()
+            prompt_press(mut ui,mut t,"/connect\rsvalue\x1bq\x1a")?
+            assert ui.line.is_empty() && ui.prompt.edits.past.is_empty() && !exists(key_file())
+        }
+    }
+}
+
+test "a run of typing, paste and symbol expansion have independent undo boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        prompt_press(mut ui,mut t,"\\forall\t\x1b[200~ x, True\x1b[201~\x1a")?
+        assert ui.line == "∀" && ui.cursor == 3
+        prompt_press(mut ui,mut t,"\x1a")?
+        assert ui.line == "\\forall"
+        prompt_press(mut ui,mut t,"\x1a")?
+        assert ui.line.is_empty()
+        prompt_press(mut ui,mut t,"\x19\x19\x19")?
+        assert ui.line == "∀ x, True" && ui.cursor == ui.line.len()
+        for _ in 0..48u64 { prompt_press(mut ui,mut t," α")? }
+        assert ui.prompt.edits.past.len() <= 32
+    }
+}

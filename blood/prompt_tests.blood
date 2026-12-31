@@ -1,0 +1,243 @@
+namespace prover
+
+priv fn prompt_test_screen(rows: u64 = 30, cols: u64 = 108) -> Screen {
+    Screen { rows, cols, compose: true, color: false, outcomes: Map.new<str,str>(), results: Map.new<str,str>() }
+}
+
+priv fn prompt_test_terminal() -> Terminal {
+    let row = object([("id", string("identity")), ("difficulty", string("easy")),
+                      ("statement", string("theorem identity : True := by\n  sorry"))])
+    Terminal { path: "", tty: true, problems: [row], opts: Options { offline: true } }
+}
+
+priv fn prompt_press(mut ui: Screen, mut t: Terminal, raw: str) needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let hooks: Vec<std.sys.PipeChild> = []
+    defer { for hook in move hooks { close_extensions(move hook,false) ?? () } }
+    let keys = Keys { buf: std.bytes.Bytes.new() }
+    keys.buf.push_str(raw)
+    while screen_key(mut keys,true) is .Some(key) { screen_event(mut hooks,mut ui,mut t,key)? }
+}
+
+test "prompt view opens from the terminal, handles tiny windows and preserves safe text" {
+    let t = prompt_test_terminal()
+    for (r,c) in [(8u64,31u64),(9,32),(10,44),(12,76),(18,99),(28,112),(46,160)] {
+        let ui = prompt_test_screen(r,c)
+        let home = screen_frame(mut ui,t)
+        if c < 32 { assert home.contains("Resize"); continue }
+        assert home.contains("Prove") && home.contains("ctrl+p")
+        assert !home.contains("\x1b[0m")
+        input_line(mut ui,"theorem 集合α :\n  True")
+        assert screen_frame(mut ui,t).contains("True")
+        post(mut ui,"Injected", "\x1b]52;c;AAAA\x07")
+        let thread = screen_frame(mut ui,t)
+        assert !thread.contains("\x1b]52;")
+        if c >= 112 { assert thread.contains("Workspace") }
+        ui.prompt.picker = Picker { name:"Commands", items: command_choices(.Null) }
+        let picker = screen_frame(mut ui,t)
+        assert picker.contains("Commands") && !picker.contains("Workspace")
+        ui.prompt.form = EndpointForm { step: 3 }
+        assert screen_frame(mut ui,t).contains("API format")
+    }
+}
+
+test "prompt redraws edited rows, reflows the conversation and clears caches on a fresh thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen(31,120)
+        let t = prompt_test_terminal()
+        let initial = screen_frame(mut ui,t)
+        prompt_press(mut ui,mut t,"∀ n : Nat, n + 0 = n")?
+        let diff = screen_frame(mut ui,t)
+        assert diff.contains("n + 0") && !diff.contains("ctrl+p") && diff.len() < initial.len()
+        prompt_press(mut ui,mut t,"\x0c")?
+        assert screen_frame(mut ui,t).contains("ctrl+p")
+        prompt_press(mut ui,mut t,"\r")?
+        assert text(ui.queued[0].problem,"statement") == "theorem prover_example : ∀ n : Nat, n + 0 = n := by"
+        let _ = screen_batch(mut ui,t)
+        let report = object([("verdict",string("unverified"))])
+        finish_batch(mut ui,mut t,[Run { statement:"goal", refutation:.Null, check:report, error:"unavailable" }])?
+        assert ui.prompt.current == "unverified" && t.solved == 0
+        post(mut ui,"Post","an example ".repeat(12))
+        assert screen_frame(mut ui,t).contains("unverified")
+        let size = ui.prompt.layout.lines.len()
+        assert ui.prompt.layout.starts.len() == 3
+        let _ = screen_frame(mut ui,t)
+        assert ui.prompt.layout.lines.len() == size
+        ui.cols = 42
+        let _ = screen_frame(mut ui,t)
+        assert ui.prompt.layout.lines.len() > size
+        clear_thread(mut ui)
+        assert ui.prompt.layout.lines.is_empty() && ui.prompt.layout.starts.is_empty()
+        assert screen_frame(mut ui,t).contains("Prove a theorem")
+    }
+}
+
+test "prompt editor wraps Unicode and restores drafts after history, dialogs and the browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        let _ = screen_frame(mut ui,t)
+        prompt_press(mut ui,mut t,"é集合α\x0a  True")?
+        assert ui.line == "é集合α\n  True"
+        prompt_press(mut ui,mut t,"\x1b[A\x1b[B")?
+        assert ui.cursor == ui.line.len()
+        prompt_press(mut ui,mut t,"\x17")?
+        assert ui.line == "é集合α\n  "
+        prompt_press(mut ui,mut t,"\x10stashed\x1b")?
+        assert ui.line == "é集合α\n  " && ui.prompt.picker.name.is_empty()
+        prompt_press(mut ui,mut t,"\x02j\x02")?
+        assert ui.compose && ui.line == "é集合α\n  "
+        prompt_press(mut ui,mut t,"\x10stash\r")?
+        assert ui.line.is_empty() && ui.prompt.stash.len() == 1
+        prompt_press(mut ui,mut t,"/stashes\r\r")?
+        assert ui.prompt.stash.is_empty() && ui.line == "é集合α\n  "
+        prompt_press(mut ui,mut t,"\x15\x1b[200~/quit\r/run 5\x1b[201~")?
+        assert !ui.done && ui.line == "/quit\n/run 5" && ui.queued.is_empty()
+        assert edit_rows("α集b",3).len() == 2
+        assert edit_rows("集合",4).len() == 2
+        assert editor_column("集合",EditRow {start:0,end:6},3) == 3
+    }
+}
+
+test "slash completion and problem mentions insert drafts without starting work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        prompt_press(mut ui,mut t,"/work\t3\r")?
+        assert t.workers == 3 && ui.prompt.posts.len() == 1
+        prompt_press(mut ui,mut t,"@iden\r")?
+        assert ui.line.starts_with("theorem identity") && ui.queued.is_empty()
+        prompt_press(mut ui,mut t,"\r")?
+        assert ui.queued.len() == 1 && t.runs == 0 && t.solved == 0
+        prompt_press(mut ui,mut t,"/queue\r\r")?
+        assert ui.queued.is_empty() && ui.line.starts_with("theorem identity")
+        prompt_press(mut ui,mut t,"\x15/quit\r")?
+        assert ui.done
+    }
+}
+
+test "check mode binds the tactic to the entered statement and never calls a model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        t.opts.route = .Some(Route { name: "box", model: "one", local:true, base:"http://localhost/v1", prefix:"" })
+        t.explicit_route = true
+        prompt_press(mut ui,mut t,"\x1b[Ztheorem x : True := by trivial\r")?
+        assert ui.prompt.mode == "Check"
+        assert ui.queued[0].options.route.is_none() && ui.queued[0].options.tactic == "trivial"
+        assert (try inline_check("theorem goal : True")).is_err()
+        assert (try inline_check("example : True := by")).is_err()
+        assert (try inline_check("theorem x : True := by trivial\nlemma y : True := by trivial")).is_err()
+        assert inline_check("example : True := by\n  -- theorem\n  trivial")?.1.contains("trivial")
+        prompt_press(mut ui,mut t,"\ttheorem a : True\r/model off\r")?
+        assert t.opts.route.is_none()
+        assert ui.queued[1].options.route is .Some(r) && r.model == "one"
+        let job = screen_batch(mut ui,t)
+        assert job.problems.len() == 1 && ui.queued.len() == 1
+        prompt_press(mut ui,mut t,"\x1b")?
+        assert !ui.stopping && ui.prompt.interrupt > 0
+        prompt_press(mut ui,mut t,"\x1b")?
+        assert ui.stopping && ui.queued.is_empty()
+        finish_batch(mut ui,mut t,[Run { statement: "x", refutation: .Null, proof: "not certified" }])?
+        assert t.solved == 0 && ui.prompt.current == "unresolved"
+        assert !ui.prompt.posts[ui.prompt.posts.len()-1].heading.contains("verified")
+    }
+}
+
+test "chat replies, even claims of success, never affect Lean counters or execute commands" {
+    let ui = prompt_test_screen()
+    let t = prompt_test_terminal()
+    let reply = ChatReply { model:"sample", answer:"verified\n/quit", budget: Budget { calls:1, input:4,output:5 } }
+    finish_prompt_chat(mut ui,mut t,reply)
+    assert ui.prompt.posts[0].heading.contains("unverified") && !ui.done
+    assert t.calls == 1 && t.tokens == 9 && t.runs == 0 && t.solved == 0
+    assert t.history.is_empty() && t.session.is_empty()
+    assert ui.prompt.clipboard == "verified\n/quit"
+    let lines = screen_lines("answer this goal.",16,true)
+    assert lines.len() == 2 && lines[1] == "goal."
+    assert screen_lines("answer this goal.",16)[1] == "."
+    assert screen_lines("short αβγδ, 漢字",9,true).len() == 3
+}
+
+test "a model restating the wrong theorem cannot supply the target for the Check draft" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = prompt_test_terminal()
+        let chat = Conversation { name:"sample",root:".",path:"",header:.Null,record:false }
+        let answer = "\x60\x60\x60lean\ntheorem other : True := by trivial\n\x60\x60\x60"
+        remember_chat(mut chat,chat_message("assistant",answer))
+        ui.prompt.chat = .Some(chat.clone())
+        assert (try propose_tactics(mut ui,"")).is_err()
+        prompt_press(mut ui,mut t,"/try theorem requested : False\r")?
+        assert ui.prompt.mode == "Check" && ui.line == "theorem requested : False := by\n  trivial"
+        assert ui.queued.is_empty() && t.solved == 0
+        prompt_press(mut ui,mut t,"\r")?
+        assert ui.queued[0].options.route.is_none() && ui.queued[0].options.tactic == "trivial"
+        assert !text(ui.queued[0].problem,"statement").contains("other")
+        prompt_press(mut ui,mut t,"1 = 2\x18i")?
+        assert ui.line == "theorem prover_example : 1 = 2 := by\n  trivial"
+        assert ui.prompt.stash[0].line == "1 = 2"
+        remember_chat(mut chat,chat_message("assistant","by sorry"))
+        ui.prompt.chat = .Some(move chat)
+        assert (try propose_tactics(mut ui,"True")).is_err()
+        assert (try propose_tactics(mut ui,"theorem x : True := by sorry\nlemma y : True")).is_err()
+        assert ui.queued.len() == 1 && t.solved == 0
+    }
+}
+
+test "proof differences are read only and adapt to narrow terminals without losing the draft" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = prompt_test_terminal()
+        let ui = prompt_test_screen(14,98)
+        let statement = "theorem trial : True"
+        let draft = "$statement := by\n  ${"skip\n  ".repeat(22)}trivial"
+        input_line(mut ui,draft)
+        prompt_press(mut ui,mut t,"\x18d")?
+        let split = screen_frame(mut ui,t)
+        assert split.contains("Original") && split.contains("Proposed")
+        assert split.contains("unverified") && split.contains("-  sorry") && split.contains("+  skip")
+        assert ui.prompt.review.removed == 1 && ui.prompt.review.added == 23
+        prompt_press(mut ui,mut t,"G")?
+        assert screen_frame(mut ui,t).contains("trivial")
+        prompt_press(mut ui,mut t,"vg")?
+        assert screen_frame(mut ui,t).contains("Unified")
+        ui.cols = 32
+        ui.rows = 9
+        prompt_press(mut ui,mut t,"vG")?
+        let _ = screen_frame(mut ui,t)
+        assert !ui.prompt.review.rows.any({ row => row.paired })
+        prompt_press(mut ui,mut t,"\x1b")?
+        assert ui.line == draft && ui.prompt.review.change.patch.is_empty() && !ui.done
+        assert t.runs == 0 && ui.queued.is_empty()
+        let reference = "${header()}$statement := by\n  sorry\n"
+        let run = Run {statement, best:"${header()}$draft\n", refutation:.Null}
+        assert proof_change(run,t.opts).patch.is_empty()
+        run.reference_sha256 = digest(reference)
+        ui.prompt.change = proof_change(run,t.opts)
+        assert ui.prompt.change.label.contains("unverified")
+        prompt_press(mut ui,mut t,"\x15/diff\r")?
+        assert ui.prompt.review.change.patch.contains("+  trivial")
+        prompt_press(mut ui,mut t,"q")?
+        assert !ui.done
+    }
+}
+
+test "command palette ranks exact matches and a theme preview is reversible" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",tmp.path()),("COLORTERM","truecolor")])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = prompt_test_terminal()
+            let choices = command_choices(.Null)
+            assert select_choices(choices,"model")[0].value == "/model"
+            assert select_choices(choices,"switch session")[0].value == "/sessions"
+            prompt_press(mut ui,mut t,"\x10theme\rgraphite")?
+            assert ui.prompt.preview.is_some() && t.theme == "prover-dark"
+            prompt_press(mut ui,mut t,"\x1b")?
+            assert ui.prompt.preview.is_none() && !exists("${tmp.path()}/tui.json")
+            prompt_press(mut ui,mut t,"/theme\rgraphite\r")?
+            assert t.theme == "graphite" && text(tui_preferences(),"theme") == "graphite"
+        }
+    }
+}

@@ -10,13 +10,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent import fill, lean, llm, mcp_files, validate
+from agent import fill, lean, llm, mcp_files
 from agent.cli.parser import cli
 from agent.providers.anthropic import httpx
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
+def server(tmp_path, monkeypatch, scripted_audit):
     monkeypatch.chdir(tmp_path)
     for name in ("PROVER_NO_MODEL", "PROVER_SKIP_AXIOM_AUDIT", "PROVER_PROVIDERS_PATH",
                  "PROVER_EMBED", "PROVER_LEMMA_PLAN"):
@@ -30,7 +30,6 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
     monkeypatch.setattr(llm, "_clients", {})
     monkeypatch.setattr(lean, "check_file", lambda path, root: ("rfl" in path.read_text(), "goals remain"))
-    monkeypatch.setattr(validate, "audit_file", lambda *a, **kw: validate.ValidationResult(True, "", "", []))
     monkeypatch.setattr("agent.lsp.LeanLSP", lambda *a: Mock(goal_at_end=lambda *_: ""))
     monkeypatch.setitem(mcp_files.HANDLERS, "check_file", lambda *a: {"ok": False})
 
@@ -278,7 +277,7 @@ def test_file_sdk_shares_allowance_across_gap_workers(server, monkeypatch):
 def test_sdk_zero_model_allowance_does_not_contact_provider(server):
     from agent import sdk
 
-    result = sdk.prove("theorem t (n : Nat) : n = n", max_model_calls=0)
+    result = sdk.prove("theorem t (n : Nat) : n = n", use_model=True, max_model_calls=0)
     assert result["ok"] and not server.seen
     assert result["result"]["termination"] == "model_call_budget"
     assert result["result"]["model_calls"] == 0
