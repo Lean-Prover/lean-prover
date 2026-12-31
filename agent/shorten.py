@@ -51,8 +51,7 @@ def shorten_file(path: Path, name: str | None = None, *, seconds: int = 300) -> 
         spec = check.compile_spec(project, source, setup, workdir, 300)
         outcome.text = splice(text, [(c["start"], c["stop"], c["text"]) for c in answer["changed"]])
         source.write_text(outcome.text, encoding="utf-8")
-        report = check.verify(project, source, setup, workdir, spec=spec,
-                              allowed={*check.STANDARD_AXIOMS, *spec.axioms})
+        report = check.verify(project, source, setup, workdir, spec=spec)
         if not report.ok:
             raise LeanToolError(f"the shortened file did not pass the check, so nothing was changed: "
                                 f"{report.findings[0].text}")

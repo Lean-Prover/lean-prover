@@ -1,0 +1,131 @@
+// Profiles are user-level. The terminal editor exposes routing and pricing
+// metadata only. Sign-in and secret storage remain separate.
+namespace prover
+
+priv fn profile_fields() -> Vec<str> {
+    ["label", "provider", "base_url", "context_window", "cost_in", "cost_out"]
+}
+
+priv fn profile_editable(profile: std.json.Value) -> std.json.Value {
+    let value = std.json.object()
+    for key in profile_fields() {
+        if has_key(profile, key) { value.push(key, field(profile, key)) }
+    }
+    value.finish()
+}
+
+priv fn profile_update(old: std.json.Value, changes: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if !changes.is_object() || changes.len() == 0 { fail problem("use /models edit ID with a JSON object") }
+    for key in keys(changes) {
+        if !profile_fields().contains(key) { fail problem("edit label, provider, base_url, context_window, cost_in or cost_out") }
+        let v = field(changes, key)
+        if key == "cost_in" || key == "cost_out" {
+            if v.is_null() { continue }
+            let n = v.as_f64() ?? -1.0
+            if !(n >= 0.0 && n <= 1000000000.0) { fail problem("invalid profile price") }
+        } else if key == "context_window" {
+            if !v.is_null() && (v.as_u64() ?? 10000001) > 10000000 { fail problem("invalid profile context window") }
+        } else {
+            let .Some(s) = v.as_str() else { fail problem("expected text for $key") }
+            if s.len() > 2048 || !safe_header_value(s) { fail problem("invalid $key") }
+        }
+    }
+    let row = merged(old, changes)
+    let provider = text(row, "provider")
+    let base = text(row, "base_url")
+    if !base.is_empty() && !provider.is_empty() { fail problem("select a provider or a base_url, leaving the other empty") }
+    if !provider.is_empty() { let _ = provider_route(provider, text(row, "name"), false)? }
+    if !base.is_empty() { let _ = normalized_base(base, "openai", false)? }
+    if text(old, "provider") != provider || text(old, "base_url") != base {
+        // A saved private key or header must not follow an endpoint edit.
+        if !text(old, "api_key").is_empty() || !text(old, "env_key").is_empty() || has_key(old, "headers") {
+            fail problem("create a separate profile for a different endpoint when the current profile has credentials")
+        }
+    }
+    row
+}
+
+priv fn profile_change(mut t: Terminal, command: str, value: str) needs { Runtime } fails { Problem } {
+    if value.is_empty() || t.disabled { fail problem("model access and an ID are required") }
+    let path = "${configuration()}/models.json"
+    let (id, json) = split_arg(value)
+    let name = clean_text(id)?
+    let provider = ""
+    if command == "add" && (try id.rsplit_once("@")) is .Ok(pair) {
+        name = pair.before.clone()
+        provider = pair.after.clone()
+        if provider.is_empty() { fail problem("missing provider name") }
+    }
+    if name.is_empty() || name.len() > 256 || name.starts_with("-") || name.contains("@") || !safe_header_value(name) {
+        fail problem("invalid model ID")
+    }
+    if !json.is_empty() && command != "edit" && command != "add" { fail problem("expected a single model ID") }
+    mkdir(parent(path))?
+    try {
+        let fd = std.sys.Fs.open(parent(path), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let before = config_object(path)?
+        let profiles = elements(before.get("profiles") ?? array([]))?
+        let at = for i in 0..profiles.len() { if text(profiles[i], "name") == name { break i } } else { profiles.len() }
+        if at == profiles.len() && command != "add" { fail problem("unknown model profile") }
+        let stored = before.clone()
+        let using = t.opts.route is .Some(r) && r.model == name
+        let activate = false
+        match command {
+            "add" => {
+                if at < profiles.len() { fail problem("this model already exists") }
+                let row = object([("name", string(name))])
+                let changes = if json.is_empty() { object([]) } else { parse(json)? }
+                if !changes.is_object() { fail problem("expected profile fields as a JSON object") }
+                if !provider.is_empty() { changes = merged(changes, object([("provider", string(provider))])) }
+                if changes.len() == 0 { changes = object([("provider", string("openai"))]) }
+                profiles.push(profile_update(row, changes)?)
+            },
+            "edit" => {
+                profiles[at] = profile_update(profiles[at], parse(json)?)?
+                activate = using
+            },
+            "use" => {
+                stored = merged(before, object([("active", string(name))]))
+                activate = true
+            },
+            "delete" => {
+                let .Ok(_) = (try profiles.remove(at)) else { fail problem("unknown profile") }
+                if text(before, "active") == name { stored = merged(before, object([]), ["active"]) }
+            },
+            _ => fail problem("unknown profile operation"),
+        }
+        if activate {
+            let row = profiles[at]
+            let provider = text(row, "provider")
+            if !provider.is_empty() { let _ = provider_route(provider, name, t.opts.offline)? }
+            else if !text(row, "base_url").is_empty() { let _ = provider_route(name, name, t.opts.offline, row)? }
+        }
+        stored = merged(stored, object([("profiles", array(move profiles))]))
+        write_mode(path, "${stored.encode()}\n", 384)?
+        if command == "delete" {
+            if using { t.opts.route = .None }
+            put_line("Deleted profile $name")?
+        } else {
+            if activate { terminal_model(mut t, name)? }
+            put_line("Saved profile $name")?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot lock the settings directory"),
+        _ => ?
+    }
+}
+
+priv fn profiles_command(mut t: Terminal, arg: str) needs { Runtime } fails { Problem } {
+    let (command, value) = split_arg(arg)
+    if command == "use" || command == "add" || command == "edit" || command == "delete" { return profile_change(mut t, command, value)? }
+    if !arg.is_empty() { return terminal_model(mut t, arg)? }
+    let data = config_object("${configuration()}/models.json")?
+    for profile in elements(data.get("profiles") ?? array([]))? {
+        let name = text(profile, "name")
+        let mark = if text(data, "active") == name { "*" } else { "-" }
+        put_line(clean_text("$mark $name  ${text(profile, "provider")}  ${text(profile, "label")}")?)?
+    }
+    put_line("Use /model ID@PROVIDER for this session. Save profiles with /models add ID@PROVIDER, /models edit ID JSON, /models use ID or /models delete ID.")?
+}

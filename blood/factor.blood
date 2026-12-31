@@ -1,0 +1,107 @@
+namespace prover
+
+priv struct Hypothesis { names: Vec<str>, body: str }
+
+priv fn capture_context(context: str, target: str, proof: str) -> (str, Vec<str>) fails { Problem } {
+    let groups: Vec<Hypothesis> = []
+    let seen = Set.new<str>()
+    for line in context.lines() {
+        if line.trim().is_empty() || line.starts_with("case ") { continue }
+        if line.starts_with(" ") && !groups.is_empty() {
+            let i = groups.len()-1
+            groups[i].body.push(" ${line.trim()}")
+            continue
+        }
+        let .Ok(p) = (try line.split_once(" : ")) else { fail problem("unsupported local context") }
+        let names = p.before.split_whitespace()
+        for name in names { if !seen.insert(name.clone()) { fail problem("ambiguous local context") } }
+        let ty = p.after.split(" := ").get(0) ?? ""
+        if names.is_empty() || ty.is_empty() { fail problem("expected a typed hypothesis") }
+        groups.push(Hypothesis { names, body: ty })
+    }
+    let needed = Set.new<str>()
+    let implicit = false
+    let tactics: Vec<str> = ["assumption", "contradiction", "grind", "omega", "linarith", "aesop", "simp_all"]
+    for token in tokens("$target $proof") {
+        if tactics.contains(token.word) { implicit = true }
+        needed.insert(token.word.clone())
+    }
+    let binders = ""
+    let args: Vec<str> = []
+    while !groups.is_empty() {
+        let .Ok(group) = (try groups.pop()) else { break }
+        if group.names.len() == 1 && group.names[0].starts_with("inst✝") {
+            binders = " [${group.body}]$binders"
+        } else {
+            let names = [n.clone() for n in group.names if implicit || needed.contains(n)]
+            if names.is_empty() { continue }
+            if names.any({ n => !simple_name(n) }) { fail problem("cannot capture an inaccessible hypothesis") }
+            binders = " (${std.text.join(names, " ")} : ${group.body})$binders"
+            names.append_move(move args)
+            args = move names
+        }
+        for token in tokens(group.body) { needed.insert(token.word.clone()) }
+    }
+    (binders, args)
+}
+
+priv fn factor_proof(source: str, d: Span, trace: Trace, args: std.json.Value) -> (str, std.json.Value) fails { Problem } {
+    let parts = text(args, "declaration").split(":")
+    let site = parts.get(1) ?? ""
+    let choices: Vec<TacticStep> = []
+    for step in trace.steps {
+        validate_range(source, step.start, step.stop)?
+        if step.start < d.body || step.stop > d.stop { fail problem("tactic outside selected proof") }
+        let words = tokens(source[step.start..step.stop])
+        if words.len() >= 5 && words[0].word == "have" && words[2].word == ":" &&
+           (site.is_empty() || words[1].word == site) { choices.push(step.clone()) }
+        if site == "sorry" && source[step.start..step.stop] == "sorry" { choices.push(step.clone()) }
+    }
+    if choices.is_empty() || (!site.is_empty() && choices.len() != 1) { fail problem("select a typed have or a tactic gap with theorem:local_name or theorem:sorry") }
+    let step = choices[0]
+    let goal = step.goals.get(0) ?? ""
+    let .Ok(pair) = (try goal.split_once("⊢")) else { fail problem("missing local context") }
+    let code = source[step.start..step.stop]
+    let target = pair.after.trim()
+    let proof = "sorry"
+    let start = step.start
+    if site != "sorry" {
+        let words = tokens(code)
+        let at = for i in 3..words.len() {
+            let t = words[i]
+            if t.depth == 0 && t.word == ":=" { break i }
+            if t.word == "let" || t.word == "by" || t.word == "where" { fail problem("expected an explicit simple type for have") }
+        } else { fail problem("missing local proof") }
+        if at+1 >= words.len() { fail problem("missing local proof") }
+        target = code[words[2].stop..words[at].start].trim()
+        proof = code[words[at+1].start..code.len()].trim()
+        start += words[at+1].start
+    }
+    if proof == "sorry" || proof == "by sorry" { proof = "by ${proof_line(args)?}" }
+    else if has_key(args, "proof") { fail problem("an explicit proof requires a gap") }
+    let (binders, captured) = capture_context(pair.before, target, proof)?
+    let new = text(args, "new_name")
+    let helper = if (try d.name.rfind(".")) is .Ok(dot) { "${d.name[0..dot+1]}$new" } else { new.clone() }
+    let at = if (try source[0..d.start].rfind("\n")) is .Ok(n) { n+1 } else { 0u64 }
+    let indent = source[at..d.start]
+    if !indent.trim().is_empty() { fail problem("the declaration needs its own line") }
+    let insert = "theorem $helper$binders : $target := $proof\n\n$indent"
+    let call = "$helper ${std.text.join(captured, " ")}".trim()
+    if site == "sorry" { call = "exact $call" }
+    let changed = "${source[0..d.start]}$insert${source[d.start..start]}$call${source[step.stop..source.len()]}"
+    let info = object([("helper", string(helper)), ("captured", encode(captured)), ("line", number(1+source[0..start].count("\n")))])
+    (changed, info)
+}
+
+test "factoring captures transitive binder types and preserves the original proof" {
+    let text = "theorem t (a : Nat) : a = a := by\n  have h : a = a := rfl\n  exact h"
+    let .Some(d) = parsed_span(text, 0, text.len())? else { assert false; return }
+    let step = TacticStep { start: text.find("have")?, stop: text.find("\n  exact")?, goals: ["a b : Nat\n⊢ a = a"], premises: [] }
+    let trace = Trace { decl: "t", start: 0, stop: text.len(), steps: [step], left: [] }
+    let args = object([("declaration", string("t:h")), ("new_name", string("helper"))])
+    let (out, _) = factor_proof(text, d, trace, args)?
+    assert out.starts_with("theorem helper (a : Nat) : a = a := rfl\n\n")
+    assert out.ends_with("have h : a = a := helper a\n  exact h")
+    let (binders, names) = capture_context("α : Type\nx : α\nh : x = x", "x = x", "h")?
+    assert names == ["α","x","h"] && binders == " (α : Type) (x : α) (h : x = x)"
+}

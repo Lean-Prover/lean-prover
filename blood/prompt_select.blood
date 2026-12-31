@@ -1,0 +1,175 @@
+namespace prover
+
+priv fn close_picker(mut ui: Screen) {
+    ui.prompt.picker = Picker {}
+    ui.prompt.preview = .None
+    ui.notice = ""
+}
+
+priv fn choose_problem(mut ui: Screen, mut t: Terminal, choice: Choice) fails { Problem } {
+    let i = std.num.parse_u64(choice.value) ?? fail problem("unknown problem")
+    if i >= t.problems.len() { fail problem("catalog changed") }
+    let s = clean_text(text(t.problems[i],"statement"))?
+    if s.len()+ui.line.len() > 262144 { fail problem("statement too long") }
+    if ui.line.is_empty() && ui.prompt.mode != "Chat" {
+        let sig = signature(s)?
+        let draft = if ui.prompt.mode == "Check" { "$sig\n  " } else { sig.strip_suffix(" := by") ?? sig.clone() }
+        input_line(mut ui,draft)
+    }
+    else { insert_at_cursor(mut ui,s) }
+    t.current = i
+    ui.notice = "${choice.title}  ·  review before submitting"
+}
+
+priv fn prompt_choose(mut ui: Screen, mut t: Terminal, name: str, choice: Choice)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let value = choice.value
+    let n = std.num.parse_u64(value) ?? 0
+    if choice.fill {
+        if !ui.line.is_empty() { stash_prompt(mut ui)? }
+        input_line(mut ui, "$value ")
+        ui.prompt.dismissed = false
+        return
+    }
+    match name {
+        "Mode" => set_prompt_mode(mut ui,t,value)?,
+        "Problems" => choose_problem(mut ui,mut t,choice)?,
+        "Shortcuts" => {
+            if !value.is_empty() { return prompt_command(mut ui,mut t,value)? }
+        },
+        "Themes" => prompt_command(mut ui,mut t,"/theme $value")?,
+        "Sessions" => resume_prompt(mut ui,mut t,choice)?,
+        "Open Lean file" => open_source(mut ui,value)?,
+        "Reference file" => {
+            let path = ui.prompt.file.item.path.clone()
+            open_source(mut ui,path,value)?
+        },
+        "Lean files" => {
+            let root = absolute(".")?
+            let file = project_file(root, value)?
+            let content = clean_text(bounded_read(file,65536)?)?
+            if content.is_empty() { fail problem("empty file") }
+            let insert = if ui.prompt.mode == "Chat" { "\n$value\n\x60\x60\x60lean\n$content\n\x60\x60\x60\n" } else { content.clone() }
+            if ui.line.len()+insert.len() > 262144 { fail problem("draft too large") }
+            insert_at_cursor(mut ui,insert)
+            ui.notice = "Inserted $value  ·  review before submitting"
+        },
+        "History" => {
+            if !ui.line.is_empty() && ui.line != value { stash_prompt(mut ui)? }
+            input_line(mut ui,value)
+        },
+        "Export conversation" => transcript_action(mut ui,value)?,
+        "Fork chat" => change_chat(mut ui,t,"fork",value)?,
+        "Timeline" | "Find" => { ui.prompt.jump = n+1 },
+        "Stashed prompts" => {
+            let draft = ui.prompt.stash.remove(n) ?? fail problem("draft no longer available")
+            if !ui.line.is_empty() { stash_prompt(mut ui)? }
+            restore_draft(mut ui,draft)
+            if draft.mode == "Chat" { ui.prompt.chat_route = chat_target(t)? }
+        },
+        "Queue" => {
+            if n >= ui.queued.len() { fail problem("queued work already started") }
+            if !ui.line.is_empty() { stash_prompt(mut ui)? }
+            let queued = ui.queued.remove(n) ?? fail problem("item already started")
+            if n == 0 { ui.resume = ProofSeed {} }
+            input_line(mut ui,text(queued.problem,"statement"))
+            set_prompt_mode(mut ui,t,queued.mode)?
+            ui.notice = "Removed from queue for editing"
+        },
+        _ => prompt_command(mut ui,mut t,value)?,
+    }
+}
+
+priv fn picker_move(current: u64, size: u64, code: str) -> u64 {
+    if size == 0 { return 0 }
+    match code {
+        "Up" | "Ctrl-P" | "Shift-Tab" => (current+size-1)%size,
+        "Down" | "Ctrl-N" | "Tab" => (current+1)%size,
+        "PageUp" => current-std.num.min(current,8), "Home" => 0,
+        "PageDown" => std.num.min(size-1,current+8), "End" => size-1,
+        _ => current,
+    }
+}
+
+priv fn picker_event(mut ui: Screen, mut t: Terminal, key: Key, code: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if code == "Escape" || code == "Ctrl-C" || code == "F1" && ui.prompt.picker.name == "Shortcuts" { close_picker(mut ui); return }
+    let name = ui.prompt.picker.name.clone()
+    if name == "Models" && code == "Ctrl-A" {
+        close_picker(mut ui)
+        return prompt_command(mut ui,mut t,"/connect")?
+    }
+    let query = search_input(ui.prompt.picker.query,key)
+    if query != ui.prompt.picker.query {
+        ui.prompt.picker.query = query.clone()
+        ui.prompt.picker.selected = 0
+    }
+    let items = select_choices(ui.prompt.picker.items,query)
+    if items.is_empty() { ui.prompt.preview = .None; return }
+    let index = picker_move(ui.prompt.picker.selected,items.len(),code)
+    ui.prompt.picker.selected = index
+    if code == "Ctrl-F" && (name == "Models" || name == "Sessions") {
+        return toggle_pin(mut ui,t,items[index])?
+    }
+    if code == "Enter" || code == "Ctrl-J" {
+        let choice = items[index]
+        if name == "Queue" {
+            let i = std.num.parse_u64(choice.value) ?? ui.queued.len()
+            if i >= ui.queued.len() || text(ui.queued[i].problem,"statement") != choice.title {
+                open_picker(mut ui,t,"Queue")?
+                ui.notice = "Queue changed. Choose again"
+                return
+            }
+        }
+        close_picker(mut ui)
+        prompt_choose(mut ui,mut t,name,choice)?
+    } else if name == "Themes" { ui.prompt.preview = .Some(theme_styles(items[index].value,t.force_screen)?) }
+}
+
+priv fn manager_event(mut ui: Screen, mut t: Terminal, key: Key, code: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let selected = false
+    if ui.prompt.form.step > 0 { return edit_connection(mut ui,mut t,key,code)? }
+    if ui.prompt.filtering { provider_search(mut ui,key,code); return }
+    if !ui.probing && !ui.confirm_test && (ui.focus == .Providers || ui.focus == .Discovered) && (code == "/" || code == "Ctrl-F") {
+        ui.prompt.filtering = true
+        show_provider_rows(mut ui)
+        return
+    }
+    if ui.probing {
+        if code == "Escape" || code == "Ctrl-C" || code == "q" {
+            ui.stopping = true
+            ui.focus = .Browse
+            ui.notice = "Stopping after this request"
+        } else { return }
+    } else if code == "Ctrl-C" || (code == "Escape" && ui.focus != .Providers && ui.focus != .Discovered) {
+        ui.focus = .Browse
+        ui.notice = ""
+    } else if ui.focus == .Providers || ui.focus == .Discovered {
+        selected = ui.focus == .Discovered && !ui.confirm_test && (code == "Enter" || code == "Ctrl-J")
+        provider_key_event(mut ui,mut t,code)?
+    } else if ui.focus == .Models || ui.focus == .DeleteProfile {
+        selected = ui.focus == .Models && (code == "Enter" || code == "Ctrl-J")
+        profile_key(mut ui,mut t,code)?
+    } else if ui.focus == .Prompt {
+        if code == "Enter" || code == "Ctrl-J" {
+            let line = ui.line.trim()
+            if !line.starts_with("/providers ") && !line.starts_with("/models ") {
+                fail problem("enter the setup command or press Esc")
+            }
+            if line.contains("--key ") || line.contains("--key=") {
+                input_line(mut ui,"")
+                fail problem("use /providers key NAME for hidden entry")
+            }
+            ui.notice = screen_capture(mut t,line)?.replace("\n"," ")
+            ui.focus = .Browse
+            selected = line.contains("--model") || line.starts_with("/models use ")
+        } else { edit_key(mut ui,key) }
+    }
+    if ui.focus == .Browse {
+        let saved = std.mem.replace(mut ui.prompt.paused, Draft {})
+        restore_draft(mut ui,saved)
+        screen_detail(mut ui)
+        if selected { prompt_route_changed(mut ui,mut t,true)? }
+    }
+}

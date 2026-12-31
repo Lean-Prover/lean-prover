@@ -1,0 +1,142 @@
+namespace prover
+
+priv struct RealRoots { name: str, values: Vec<Fraction>, rest: Vec<Monomial> }
+
+// Read small univariate equations in descending order. A candidate is
+// retained only when synthetic division leaves an exact zero remainder.
+priv fn rational_roots(p: Vec<Monomial>) -> RealRoots fails { Problem } {
+    let names = poly_variables(p)
+    let degree = poly_degree(p)
+    if names.len() != 1 || degree > 10 { fail problem("expected one variable and a small degree") }
+    let n = names[0]
+    let powers: Vec<Vec<str>> = [[]]
+    for i in 0..degree {
+        let next = powers[i].clone()
+        next.push(n.clone())
+        powers.push(move next)
+    }
+    let row: Vec<Fraction> = []
+    for i in 0..degree+1 { row.push(poly_coeff(p, powers[degree-i])) }
+    let values: Vec<Fraction> = []
+    while row.len() > 1 && row[row.len()-1].top.is_zero() {
+        values.push(whole_q(0))
+        row.truncate(row.len()-1)
+    }
+    if row.len() > 1 {
+        let first = row[0].top.abs().to_u64_checked() ?? 0
+        let last = row[row.len()-1].top.abs().to_u64_checked() ?? 0
+        let options: Vec<Fraction> = []
+        for b in 1..17 {
+            if (first != 0 && first%b != 0) || options.len() >= 128 { continue }
+            for a in 1..129 {
+                if (last != 0 && last%a != 0) || options.len() >= 128 { continue }
+                let q = div_q(count_q(a), count_q(b))?
+                if !options.contains(q) { options.push(minus_q(q)); options.push(move q) }
+            }
+        }
+        for q in options {
+            while row.len() > 1 {
+                let carry = whole_q(0)
+                let next: Vec<Fraction> = []
+                for c in row {
+                    carry = add_q(mul_q(q, carry)?, c)?
+                    next.push(carry.clone())
+                }
+                if !carry.top.is_zero() { break }
+                next.truncate(next.len()-1)
+                values.push(q.clone())
+                row = move next
+            }
+        }
+    }
+    if row.len() == 2 {
+        let root = div_q(minus_q(row[1]), row[0])?
+        values.push(move root)
+        row.truncate(1)
+    }
+    let left: Vec<Monomial> = []
+    for i in 0..row.len() { poly_term(mut left, powers[row.len()-1-i], row[i])? }
+    values.sort_by { a,b => a.top.mul(b.bottom).cmp(b.top.mul(a.bottom)) }
+    RealRoots { name: n.clone(), values, rest: left }
+}
+
+priv fn root_script(aim: Aim, g: AlgebraGoal, p: Vec<Monomial>) -> str fails { Problem } {
+    let roots = rational_roots(p)?
+    let v = roots.name
+    if roots.values.is_empty() || !aim.variables.any({ x => x.name == v && x.kind != "ℕ" && x.kind != "Nat" }) {
+        fail problem("no suitable roots")
+    }
+    if g.kind == "ℤ" && roots.values.any({ x => x.bottom != std.bigint.BigInt.one() }) { fail problem("nonintegral root") }
+    let factors: Vec<str> = []
+    let cases: Vec<str> = []
+    let close = "first | linarith | (norm_num at *; done) | nlinarith | (simp_all; done)"
+    for x in roots.values {
+        let factor = show_poly(add_poly(var_poly(v), constant_poly(x), whole_q(-1))?)
+        factors.push("($factor)")
+        cases.push("· obtain rfl : $v = ${show_q(x)} := by linarith\n  $close")
+    }
+    if poly_degree(roots.rest) != 0 {
+        let sq = complete_squares(roots.rest)?
+        if !sq.rest.top.is_pos() { fail problem("unresolved factor") }
+        let shown: Vec<str> = []
+        for f in sq.forms { shown.push("sq_nonneg (${show_poly(integer_form(f.body)?)})") }
+        factors.push("(${show_poly(roots.rest)})")
+        cases.push("· nlinarith [${std.text.join(shown, ", ")}]")
+    }
+    let pattern = "k"
+    for _ in 1..factors.len() {
+        pattern = if pattern.contains("|") { "($pattern) | k" } else { "$pattern | k" }
+    }
+    let start = "${g.prefix}have key : ${std.text.join(factors, " * ")} = 0 := by nlinarith"
+    let split = if factors.len() == 1 { "have k := key" } else { "simp only [_root_.mul_eq_zero] at key\nrcases key with $pattern" }
+    "$start\n$split\n${std.text.join(cases, "\n")}"
+}
+
+priv fn existential_scripts(aim: Aim) -> Vec<str> {
+    let .Ok(body) = (try aim.target.strip_prefix("∃ ")) else { return [] }
+    let .Ok(header) = (try body.split_once(", ")) else { return [] }
+    let (binders, cond) = aim_binders(header.before, "ℕ")
+    if binders.is_empty() || binders.len() > 2 { return [] }
+    let values: Vec<str> = ["0", "1", "2"]
+    for v in aim.variables { if values.len() < 7 { values.push(v.name.clone()) } }
+    for word in goal_words(aim.target) {
+        if small_literal(word) && !values.contains(word) && values.len() < 7 { values.push(word.clone()) }
+    }
+    for n in ["3", "-1"] { if !values.contains(n) && values.len() < 7 { values.push(n.clone()) } }
+    let finish = "by first | (norm_num; done) | (simp; done) | omega | positivity | nlinarith | grind"
+    let out: Vec<str> = []
+    let guard = if cond.is_empty() { "" } else { "by first | norm_num | positivity | omega, " }
+    if binders.len() == 1 {
+        let small = "first"
+        for i in 3..61 { small.push("\n| exact ⟨$i, ${guard}by norm_num⟩") }
+        out.push(move small)
+        for value in values { out.push("exact ⟨$value, $guard$finish⟩") }
+    } else {
+        let first = values.slice(0, std.num.min(4u64, values.len()))
+        for a in first { for b in first { out.push("exact ⟨$a, $b, $finish⟩") } }
+    }
+    out
+}
+
+test "rational roots retain multiplicity and an unresolved factor" {
+    try {
+        let a = rational_roots(polynomial("2 * x ^ 3 - 3 * x ^ 2 - 11 * x + 6")?)?
+        assert [show_q(x) for x in a.values] == ["-2", "1 / 2", "3"]
+        assert show_poly(a.rest) == "2"
+        let b = rational_roots(polynomial("x ^ 4 - 1")?)?
+        assert [show_q(x) for x in b.values] == ["-1", "1"]
+        assert show_poly(b.rest) == "x ^ 2 + 1"
+        let c = rational_roots(polynomial("x ^ 3 - 6 * x ^ 2 + 9 * x")?)?
+        assert [show_q(x) for x in c.values] == ["0", "3", "3"]
+        assert rational_roots(polynomial("x ^ 2 - 2")?)?.values.is_empty()
+    } catch { _ => assert false }
+}
+
+test "equation scripts distinguish separate cases and witnesses" {
+    let a = goal_scripts("x y : ℝ\nh : x + y = 7 ∧ x * y = 12\n⊢ x = 3", [])
+    assert a.any({ s => s.contains("casesm*") && s.contains("obtain rfl : x = -y + 7") && s.contains("(y - 3) * (y - 4) = 0") })
+    let b = goal_scripts("x : ℤ\nh : x ^ 3 - 7 * x = 6\n⊢ x ^ 2 = 9 ∨ x < 0", [])
+    assert b.any({ s => s.contains("(x + 2) * (x + 1) * (x - 3) = 0") && s.contains("rcases key with (k | k) | k") })
+    assert goal_scripts("⊢ ∃ (n : ℕ), n ^ 2 = 49", []).any({ s => s.contains("exact ⟨7, by") })
+    assert goal_scripts("⊢ ∃ a b, a + b = 3", []).any({ s => s.contains("exact ⟨1, 2, by") })
+}

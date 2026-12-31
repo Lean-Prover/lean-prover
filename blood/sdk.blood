@@ -1,0 +1,116 @@
+// An in-process client. Both entry points pass through operate() so the SDK
+// and command-line brokers share argument, workspace and permission checks.
+namespace prover
+
+/// Select a workspace and optional route explicitly. Model access, direct
+/// writes and session recording start disabled.
+pub struct Client {
+    pub workspace: str = ".", pub model: str = "", pub provider: str = "",
+    pub offline: bool = false, pub writes: bool = false, pub record: bool = false,
+}
+
+/// Give each outstanding tool invocation its own shared cancellation flag.
+pub struct CallProgress { priv state: RunSignals = RunSignals {} }
+
+pub fn CallProgress.new() -> CallProgress { CallProgress {} }
+
+/// Prevent subsequent work. A proof check or request in flight can finish.
+pub fn CallProgress.cancel(handle: CallProgress) { handle.state.stop.store(1, .Release) }
+
+pub fn CallProgress.cancelled(handle: CallProgress) -> bool { handle.state.stop.load(.Acquire) != 0 }
+
+/// Read the cumulative usage counters while the proof runs on another worker.
+pub fn CallProgress.usage(handle: CallProgress) -> std.json.Value {
+    let budget = live_budget(handle.state)
+    object([("model_calls", number(budget.calls)), ("tokens", number(budget.input)),
+            ("cost_usd", if budget.price_known { std.json.Value.from_f64(budget.cost) } else { .Null })])
+}
+
+/// Static metadata. Reading the full catalog never loads credentials.
+pub fn Client.capabilities() -> std.json.Value { capabilities(true, true, true) }
+
+pub fn Client.definitions(dialect: str) -> std.json.Value fails { Problem } {
+    match dialect {
+        "anthropic" | "openai" | "responses" => definitions("$dialect-tools"),
+        _ => fail problem("expected anthropic, openai or responses"),
+    }
+}
+
+priv fn sdk_root(client: Client) -> str needs { std.sys.Fs } fails { Problem } {
+    let root = absolute(client.workspace)?
+    let .Ok(stat) = (try std.sys.Fs.stat(root)) else { fail problem("invalid workspace") }
+    if !(stat.kind is .Dir) { fail problem("workspace must be a directory") }
+    root
+}
+
+priv fn sdk_access(client: Client, tool: str) -> Options needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let offline = client.offline || enabled("PROVER_OFFLINE")
+    let proof = tool == "prove_theorem" || tool == "benchmark_score"
+    let access = Options { offline, direct: client.writes || proof, record: client.record && !enabled("PROVER_NO_SESSIONS"),
+                           default_model: proof && !client.model.is_empty() }
+    if !client.model.is_empty() {
+        let cli = Cli { command: "call", options: Map.new<str, str>(), lists: Map.new<str, Vec<str>>() }
+        cli.options.insert("model", client.model.clone())
+        if !client.provider.is_empty() { cli.options.insert("provider", client.provider.clone()) }
+        if offline { cli.options.insert("offline", "") }
+        access.route = route(cli)?
+    }
+    access
+}
+
+priv fn cancelled_response() -> std.json.Value {
+    object([("error", string("cancelled")), ("outcome", string("cancelled"))])
+}
+
+/// Return a schema-versioned tool envelope. Check its result for proof status.
+pub fn Client.call(client: Client, name: str, arguments: std.json.Value = .Null, request_id: str = "",
+                   progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
+    let start = std.sys.Clock.now()
+    let args = if arguments.is_null() { object([]) } else { arguments.clone() }
+    let result = try {
+        if progress.cancelled() { cancelled_response() }
+        else {
+            let root = sdk_root(client)?
+            let access = sdk_access(client, name)?
+            operate(name, args, root, access, progress.state)?
+        }
+    } catch {
+        Problem { message } => if message == "cancelled" { cancelled_response() } else { object([("error", string(message))]) },
+    }
+    tool_response(name, result, start, request_id)
+}
+
+priv fn sdk_args(settings: std.json.Value, fixed: std.json.Value) -> std.json.Value {
+    if settings.is_null() { return fixed.clone() }
+    if !settings.is_object() { return settings.clone() }
+    merged(settings, fixed)
+}
+
+pub fn Client.prove(client: Client, statement: str, settings: std.json.Value = .Null, request_id: str = "",
+                    progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
+    let defaults = object([("max_steps", number(20)), ("use_model", boolean(!client.model.is_empty()))])
+    let args = sdk_args(settings, object([("statement", string(statement))]))
+    let data = if args.is_object() { merged(defaults, args) } else { args.clone() }
+    client.call("prove_theorem", data, request_id, progress)
+}
+
+/// Recheck complete Lean source against an independently supplied statement.
+pub fn Client.validate(client: Client, statement: str, source: str, request_id: str = "",
+                       progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
+    let args = object([("statement", string(statement)), ("lean_code", string(source))])
+    client.call("validate_proof", args, request_id, progress)
+}
+
+/// Without an external reference the response is a diagnostic file audit.
+/// Read result.verified for proof acceptance and result.certificate for evidence.
+pub fn Client.check(client: Client, path: str, against: str = "", request_id: str = "",
+                    progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
+    let args = object([("path", string(path))])
+    if !against.is_empty() { args = merged(args, object([("against", string(against))])) }
+    client.call("check_file", args, request_id, progress)
+}
+
+pub fn Client.fill(client: Client, path: str, settings: std.json.Value = .Null, request_id: str = "",
+                   progress: CallProgress = CallProgress {}) -> std.json.Value needs { Runtime } {
+    client.call("fill_gaps", sdk_args(settings, object([("path", string(path))])), request_id, progress)
+}

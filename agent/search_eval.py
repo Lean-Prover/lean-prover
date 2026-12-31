@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 
 from . import check, fill, leantool, strategies, tactic_search
-from .operations import digest
+from .proofkit import digest
+from .proofkit.modules import current, observe_project, signal
 from .validate import runs_code
 
 BASELINE = ("ring", "linarith", "nlinarith", "positivity", "simp", "omega", "grind", "norm_num")
@@ -99,10 +100,23 @@ def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=Fals
     width = beam_width or 2
     if path.suffix != ".lean" or not path.is_file() or not 1 <= seconds <= 120 or not 1 <= attempts <= 8:
         raise ValueError("expected a Lean file, 1–120 seconds and 1–8 attempts")
+    path = path.resolve()
+    revision = signal(path)
     original = path.read_bytes().decode()
+    base = digest(original)
     project = leantool.open_project(path)
-    setup = leantool.file_setup(project, path)
     receipt = check.receipt(project, path)
+    watched = observe_project(project.root, original, "")
+    build = leantool.build_state(project.root)
+
+    def unchanged():
+        return (check.receipt(project, path) == receipt and path.read_bytes() == original.encode()
+                and signal(path) == revision and leantool.build_state(project.root) == build
+                and current(project.root, watched))
+
+    setup = leantool.file_setup(project, path)
+    if not unchanged():
+        raise ValueError("file or project changed during search setup")
     results = {}
     with project.workdir() as folder:
         session = fill.Session(project, setup, folder, str(path), seconds=seconds)
@@ -128,12 +142,23 @@ def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=Fals
                 results[label]["wall_seconds"] = round(time.monotonic() - started, 3)
                 continue
             answer = session.scan(original, scripts=list(enumerate(groups)), seconds=effective_seconds)
-            results[label] = {"wall_seconds": round(time.monotonic() - started, 3), "gaps": []}
+            results[label] = {"wall_seconds": round(time.monotonic() - started, 3), "gaps": [], "attempts_used": 0}
+            if any(m["severity"] == "error" for m in answer["messages"]):
+                raise ValueError("scan failed during search")
             for gap, group, row in zip(gaps, groups, answer["sorries"], strict=True):
-                if gap.start != row["start"] or gap.goals != row["goals"]:
+                if (gap.start != row["start"] or gap.stop != row["stop"]
+                        or gap.decl != row["decl"] or gap.goals != row["goals"]):
                     raise ValueError("goal changed during search")
+                # Serial firstThatWorks reports each completed tactic in times
+                # and only the winner in attempts.
+                times = row.get("times")
+                solution = fill.winner(row["attempts"])
+                if (not isinstance(times, dict) or (solution and not times)
+                        or any(key not in group or type(ms) is not int or ms < 0 for key, ms in times.items())):
+                    raise ValueError("unexpected tactic timings")
+                results[label]["attempts_used"] += len(times)
                 results[label]["gaps"].append({"name": gap.decl, "line": gap.line, "candidates": group,
-                                               "attempts": row["times"], "solution": fill.winner(row["attempts"])})
+                                               "attempts": times, "solution": solution})
         # Replay each distinct completed file against the original statements.
         # A missing tactic may be supplied by another arm for replay, never for scoring.
         cache = {}
@@ -145,6 +170,8 @@ def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=Fals
                       if arm["gaps"][i]["solution"]), None) for i, row in enumerate(rows)]
             strategy["closed"] = sum(bool(row["solution"]) for row in rows)
             strategy["verified"] = 0
+            strategy["completed_targets"] = []
+            strategy["shared_replay"] = False
             if not all(proofs) or not strategy["closed"]:
                 continue
             text = fill.splice(original, [fill.replacement(original, gap, proof)
@@ -158,14 +185,18 @@ def compare(path: Path, attempts: int, seconds: int, extra=None, *, explore=Fals
                     src.write_bytes(text.encode())
                     audit = check.verify(project, src, setup, stage, spec=spec)
                     audit.file = path.name
-                    cache[sha] = audit.ok and audit.replayed is True and bool(spec.written())
+                    exact = audit.verified and audit.source_sha256 == sha and audit.spec_sha256 == base
+                    cache[sha] = frozenset(audit.targets) if exact else frozenset()
                     audits[sha] = {"source": text, "check": audit.as_dict()}
             strategy["replay_sha256"] = sha
-            if cache[sha]:
-                strategy["verified"] = strategy["closed"]
-    if check.receipt(project, path) != receipt or path.read_bytes() != original.encode():
-        raise ValueError("file changed during search")
-    receipt["sha256"] = {path.name: digest(original)}
+            strategy["shared_replay"] = strategy["closed"] < len(gaps)
+            credit = [row["name"] for row in rows if row["solution"] and row["name"] in cache[sha]]
+            strategy["verified"] = len(credit)
+            if not strategy["shared_replay"]:
+                strategy["completed_targets"] = sorted(set(credit))
+    if not unchanged():
+        raise ValueError("file or project changed during search")
+    receipt["sha256"] = {path.name: base}
     if ranker is not None:
         receipt["ranker_sha256"] = digest(json.dumps(ranker, sort_keys=True, allow_nan=False))
     return {"receipt": receipt, "system": platform.platform(), "machine": platform.machine(), "model_calls": 0, "gaps": len(gaps),
@@ -180,8 +211,16 @@ def proposal(report, strategy, path):
     if arm["verified"] != report["gaps"] or not all(r["solution"] for r in arm["gaps"]):
         return {"ok": False, "strategy": strategy, "error": "strategy did not independently verify every gap"}
     replay = report["replays"][arm["replay_sha256"]]
+    base = report["receipt"]["sha256"][path.name]
+    sha = digest(replay["source"])
+    audit = replay["check"]
+    if (digest(path.read_bytes()) != base or sha != arm["replay_sha256"]
+            or audit["source_sha256"] != sha or audit["spec_sha256"] != base
+            or audit["verified"] is not True or audit["scope"] != "theorem"
+            or any(r["name"] not in audit["targets"] for r in arm["gaps"])):
+        return {"ok": False, "strategy": strategy, "error": "proposal does not match this search"}
     return {"ok": True, "strategy": strategy, "path": str(path), "source": replay["source"],
-            "base_sha256": report["receipt"]["sha256"][path.name], "check": replay["check"], "written": False}
+            "base_sha256": base, "check": audit, "written": False}
 
 
 def command(args):

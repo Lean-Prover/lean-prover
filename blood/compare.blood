@@ -1,0 +1,226 @@
+// Run every ordering against the exact same gaps. Replay complete files only.
+namespace prover
+
+priv struct Comparison {
+    name: str, mode: str, choices: Vec<Vec<str>>, results: Vec<std.json.Value> = [],
+    proofs: Vec<str> = [], attempts: u64 = 0, seconds: f64 = 0.0,
+}
+
+priv fn ordering(name: str, goal: str, limit: u64) -> Vec<str> {
+    let fixed: Vec<str> = ["ring", "linarith", "nlinarith", "positivity", "simp", "omega", "grind", "norm_num"]
+    let list: Vec<str> = []
+    if name == "guided" { list = moves(goal) }
+    if name != "baseline" && name != "guided" { list = search_seeds(goal, name) }
+    if name != "beam" && name != "sketch" { list.append_cloned(fixed) }
+    let out: Vec<str> = []
+    for t in list {
+        if !out.contains(t) && !t.ends_with("?") && t.char_count() <= 2500 { out.push(t.clone()) }
+        if out.len() == limit { break }
+    }
+    out
+}
+
+priv fn comparisons(gaps: Vec<Gap>, limit: u64, search: bool, extra: std.json.Value)
+    -> Vec<Comparison> fails { Problem } {
+    let strategies: Vec<Comparison> = []
+    let labels: Vec<str> = ["baseline", "guided"]
+    if search { labels.append_move(["best_of_n", "beam", "sketch"]) }
+    for gap in gaps {
+        if !gap.site.proof || gap.site.goals.len() != 1 { fail problem("expected a single proposition at line ${gap.line}") }
+    }
+    for name in labels {
+        let mode = if name == "beam" || name == "sketch" { name.clone() } else { "best_of_n" }
+        let choices = [ordering(name, g.site.goals[0], limit) for g in gaps]
+        strategies.push(Comparison { name: name.clone(), mode, choices })
+    }
+    if !extra.is_object() || extra.len() > 8 { fail problem("expected up to eight other strategies") }
+    for name in keys(extra) {
+        let group = field(extra, name)
+        if labels.contains(name) || name.is_empty() || !group.is_object() || group.len() != gaps.len() {
+            fail problem("expected a distinct strategy with one list per gap line")
+        }
+        let choices: Vec<Vec<str>> = []
+        let lines = Set.new<u64>()
+        for gap in gaps {
+            let scripts = decode<Vec<str>>(field(group, "${gap.line}"))?
+            if !lines.insert(gap.line) || scripts.len() != limit { fail problem("expected $limit tactics per distinct line") }
+            let seen = Set.new<str>()
+            for script in scripts {
+                if script.trim().is_empty() || script.trim().ends_with("?") || script.char_count() > 2500 ||
+                   !seen.insert(script.trim()) { fail problem("expected distinct, explicit tactics") }
+                guard_source(script, true)?
+            }
+            choices.push(move scripts)
+        }
+        strategies.push(Comparison { name: name.clone(), mode: "best_of_n", choices })
+    }
+    strategies
+}
+
+priv fn run_comparison(p: Project, path: str, source: str, gaps: Vec<Gap>, mut plan: Comparison,
+                       search: bool, limit: u64, seconds: u64, width: u64) needs { Runtime } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let answers: Vec<Site> = []
+    if !search {
+        let scripts = array([array([number(i), encode(plan.choices[i])]) for i in 0..gaps.len()])
+        let options = object([("scripts", scripts), ("seconds", number(seconds)), ("jobs", number(1))])
+        let reply = scan(p, Target { path: path.clone() }, source, options)?
+        require_clean(reply.messages)?
+        if reply.sorries.len() != gaps.len() { fail problem("number of goals changed during search") }
+        answers = reply.sorries
+    }
+    for i in 0..gaps.len() {
+        let gap = gaps[i]
+        let seeds = plan.choices[i]
+        let row = std.json.object()
+        row.push("name", string(gap.site.decl))
+        row.push("line", number(gap.line))
+        let proof = ""
+        if search {
+            let trace: Vec<std.json.Value> = []
+            proof = explore(p, source, gap, seeds, plan.mode, limit, seconds, width, mut trace)?
+            let times = std.json.object()
+            for t in trace { times.push(text(t, "proof"), std.json.Value.from_f64((field(t, "seconds").as_f64() ?? 0.0) * 1000.0)) }
+            plan.attempts += trace.len()
+            let reason = if !proof.is_empty() { "closed" } else if trace.len() == limit { "attempt_limit" } else { "exhausted" }
+            row.push("termination", string(reason))
+            row.push("seeds", encode(seeds))
+            row.push("attempts", times.finish())
+            row.push("candidates", encode([text(t, "proof") for t in trace]))
+            row.push("trace", array(move trace))
+        } else {
+            let site = answers[i]
+            if site.start != gap.site.start || site.stop != gap.site.stop ||
+               site.decl != gap.site.decl || site.goals != gap.site.goals {
+                fail problem("goal changed during search")
+            }
+            // firstThatWorks only returns the winning Attempt. The timing
+            // map records the completed calls, including unsuccessful ones.
+            proof = winner(site.attempts)
+            if !site.times.is_object() || (!proof.is_empty() && site.times.len() == 0) {
+                fail problem("missing tactic timings")
+            }
+            for key in keys(site.times) {
+                if !seeds.contains(key) || field(site.times, key).as_u64().is_none() {
+                    fail problem("unexpected tactic timing")
+                }
+            }
+            plan.attempts += site.times.len()
+            row.push("candidates", encode(seeds))
+            row.push("attempts", site.times)
+        }
+        row.push("solution", optional_string(proof))
+        plan.proofs.push(move proof)
+        plan.results.push(row.finish())
+    }
+    plan.seconds = elapsed(start)
+}
+
+priv fn compare_search(cli: Cli) -> std.json.Value needs { Runtime } fails { Problem } {
+    let path = absolute(cli.args[0])?
+    let revision = stamp(path)?
+    let source = require_base(path, "")?
+    let base = digest(source)
+    let limit = numeric(cli, "attempts", 4, 8)?
+    let seconds = numeric(cli, "seconds", 10, 120)?
+    let search = has(cli, "explore")
+    if has(cli, "beam-width") && !search { fail problem("--beam-width requires --explore") }
+    let width = numeric(cli, "beam-width", 2, 8)?
+    let extra = if has(cli, "candidates") { json_document(opt(cli, "candidates"))? } else { object([]) }
+    let p = open_project(path, numeric(cli, "timeout", 600)?)?
+    defer discard_dir(p.dir)
+    let initial = receipt(p, [path.clone()])?
+    let before = environment_evidence(p, p)?
+    let target = Target { path: path.clone() }
+    let raw = scan(p, target, source, object([]))?
+    require_clean(raw.messages)?
+    let gaps = select_gaps(target, source, raw)
+    if gaps.is_empty() || gaps.len() > 100 { fail problem("expected 1 to 100 gaps") }
+    let strategies = comparisons(gaps, limit, search, extra)?
+    if has(cli, "ranker") { ranked_plans(json_document(opt(cli, "ranker"))?, gaps, limit, mut strategies)? }
+    for plan in mut strategies {
+        run_comparison(p, path, source, gaps, mut plan, search, limit, seconds, width)?
+    }
+    let replays = std.json.object()
+    let verified = Map.new<str, Vec<str>>()
+    let results = std.json.object()
+    for plan in strategies {
+        let count = plan.proofs.filter({ proof => !proof.is_empty() }).len()
+        let row = object([("gaps", encode(plan.results)), ("attempts_used", number(plan.attempts)),
+                          ("wall_seconds", std.json.Value.from_f64(plan.seconds)), ("closed", number(count)), ("verified", number(0)),
+                          ("completed_targets", array([])), ("shared_replay", boolean(false))])
+        if search { row = merged(row, object([("mode", string(plan.mode))])) }
+        // Other strategies can complete a file for replay, but never increase this strategy's score.
+        let complete = gaps.clone()
+        for i in 0..gaps.len() {
+            let proof = plan.proofs[i].clone()
+            if proof.is_empty() {
+                for other in strategies {
+                    if !other.proofs[i].is_empty() { proof = other.proofs[i].clone(); break }
+                }
+            }
+            complete[i].solution = move proof
+        }
+        if count > 0 && !complete.any({ g => g.solution.is_empty() }) {
+            let candidate = apply_solutions(source, complete)?
+            let hash = digest(candidate)
+            if !verified.contains(hash) {
+                let check = verify(p, path, candidate, .Some(source.clone()))?
+                let raw = encode(check)
+                let exact = certified_theorem(raw, candidate) && text(check.certificate, "spec_sha256") == base
+                let targets: Vec<str> = if exact { check.theorem_targets.clone() } else { [] }
+                verified.insert(hash.clone(), move targets)
+                replays.push(hash, object([("source", string(candidate)), ("check", raw)]))
+            }
+            let .Some(targets) = verified.lookup(hash) else { fail problem("missing search replay") }
+            let score = 0u64
+            let shared = count < gaps.len()
+            let completed: Vec<str> = []
+            for i in 0..gaps.len() {
+                let name = gaps[i].site.decl
+                if plan.proofs[i].is_empty() || !targets.contains(name) { continue }
+                score += 1
+                if !shared && !completed.contains(name) { completed.push(name.clone()) }
+            }
+            completed.sort()
+            row = merged(row, object([("replay_sha256", string(hash)), ("verified", number(score)),
+                                     ("completed_targets", encode(completed)), ("shared_replay", boolean(shared))]))
+        }
+        results.push(plan.name, row)
+    }
+    let after = environment_evidence(p, p)?
+    if after.revision != before.revision || after.evidence.encode() != before.evidence.encode() ||
+       read(path)? != source || stamp(path)? != revision || initial.encode() != receipt(p, [path.clone()])?.encode() {
+        fail problem("project changed during search")
+    }
+    let report = object([("gaps", number(gaps.len())), ("attempt_limit", number(limit)),
+                         ("seconds_per_attempt", number(seconds)), ("effective_seconds", number(seconds)),
+                         ("model_calls", number(0)), ("parallel", number(1)), ("strategies", results.finish()),
+                         ("replays", replays.finish()), ("receipt", initial)])
+    if has(cli, "proposal") {
+        let name = opt(cli, "proposal")
+        let strategy = field(field(report, "strategies"), name)
+        if !strategy.is_object() { fail problem("unknown strategy $name") }
+        if count(strategy, "verified") != gaps.len() {
+            return object([("ok", boolean(false)), ("strategy", string(name)),
+                           ("error", string("strategy did not independently verify every gap"))])
+        }
+        let replay = field(field(report, "replays"), text(strategy, "replay_sha256"))
+        return merged(replay, object([("ok", boolean(true)), ("strategy", string(name)), ("path", string(path)),
+                                     ("base_sha256", string(base)), ("written", boolean(false))]))
+    }
+    if search { merged(report, object([("beam_width", number(width))])) } else { report }
+}
+
+priv fn compare_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let report = try { compare_search(cli)? } catch {
+        Problem { message } => {
+            put_line(object([("error", string(message))]).encode())?
+            return 2
+        }
+    }
+    put_line(report.encode())?
+    if has(cli, "proposal") { return if flag(report, "ok") { 0 } else { 1 } }
+    let strategies = field(report, "strategies")
+    if keys(strategies).any({ s => count(field(strategies, s), "verified") == count(report, "gaps") }) { 0 } else { 1 }
+}

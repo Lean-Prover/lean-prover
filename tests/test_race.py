@@ -75,24 +75,28 @@ def _prove(monkeypatch, capsys, result: Result, *flags: str) -> tuple[int, str, 
     return code, out.out + out.err, seen
 
 
-def test_prove_passes_hints_and_context(monkeypatch, capsys, tmp_path) -> None:
+def test_prove_passes_hints_and_context(monkeypatch, capsys, tmp_path, scripted_audit) -> None:
     paper = tmp_path / "paper.txt"
     paper.write_text("Use induction.")
-    code, out, seen = _prove(monkeypatch, capsys, _result("t", proved=True, proof="theorem t : a < b"),
+    statement = "theorem t : True := by"
+    proof = statement + " trivial"
+    result = _result(statement, proved=True, proof=proof, check=scripted_audit(statement, proof))
+    code, out, seen = _prove(monkeypatch, capsys, result,
                              "--hint", "try omega", "--context", str(paper), "--models", "m1", "--link")
     assert code == 0
     assert "try omega" in seen["notes"] and "Use induction." in seen["notes"]
     assert seen["model_name"] == "m1"
-    assert "https://live.lean-lang.org/#code=theorem%20t%20%3A%20a%20%3C%20b" in out
+    assert "https://live.lean-lang.org/#code=theorem%20t%20%3A%20True%20%3A%3D%20by%20trivial" in out
 
 
 @pytest.mark.parametrize("output", ["json", "transcript"])
 @pytest.mark.parametrize("flags", [("--models", "fast,slow"), ("--n-attempts", "2")])
-def test_a_failed_attempt_does_not_hide_the_proof(monkeypatch, capsys, output, flags) -> None:
+def test_a_failed_attempt_does_not_hide_the_proof(monkeypatch, capsys, output, flags, scripted_audit) -> None:
     def prove(statement, *, on_event, **options) -> Result:
         for proved in (True, False):                # the slower one reports last
             on_event({"event": "result", "proved": proved, "steps": 1, "seconds": 0.1, "stopped": not proved})
-        return _result(statement, proved=True, proof="done")
+        proof = statement + " trivial"
+        return _result(statement, proved=True, proof=proof, check=scripted_audit(statement, proof))
 
     monkeypatch.setattr(main, "prove", prove)
     monkeypatch.setattr(main, "prove_best_of", lambda statement, n_attempts, **options: prove(statement, **options))
@@ -104,7 +108,7 @@ def test_a_failed_attempt_does_not_hide_the_proof(monkeypatch, capsys, output, f
 def test_prove_says_what_went_wrong(monkeypatch, capsys) -> None:
     false = _result("t", refutation={"values": [["n", "5"]], "proof": "p", "lean": "example : ¬ (∀ n, n < 5) := p"})
     code, out, _ = _prove(monkeypatch, capsys, false)
-    assert code == 1 and "false: counterexample n = 5" in out and "example : ¬" in out
+    assert code == 1 and "Unresolved" in out and "Refuted" not in out and "example : ¬" not in out
 
     code, out, _ = _prove(monkeypatch, capsys, _result("t", error="Mathlib is not built."))
     assert code == 2 and "Mathlib is not built." in out

@@ -1,0 +1,162 @@
+namespace prover
+
+@derive(Copy)
+priv struct EditRow { start: u64, end: u64 }
+
+priv fn edit_rows(value: str, width: u64) -> Vec<EditRow> {
+    let rows: Vec<EditRow> = []
+    let at = 0u64
+    let first = 0u64
+    let cells = 0u64
+    while at < value.len() {
+        if value.byte(at) == 10 {
+            rows.push(EditRow { start: first, end: at })
+            at += 1
+            first = at
+            cells = 0
+            continue
+        }
+        let g = std.text.cluster_in(value, at, value.len())
+        if cells+g.width > width && at > first {
+            rows.push(EditRow { start: first, end: at })
+            first = at
+            cells = 0
+        }
+        cells += g.width
+        at = g.end
+    }
+    rows.push(EditRow { start: first, end: at })
+    if cells >= width && width > 0 { rows.push(EditRow { start: at, end: at }) }
+    rows
+}
+
+priv fn edit_index(rows: Vec<EditRow>, cursor: u64) -> u64 {
+    let i = 0u64
+    while i+1 < rows.len() && rows[i+1].start <= cursor { i += 1 }
+    i
+}
+
+priv fn editor_column(value: str, row: EditRow, column: u64) -> u64 {
+    let at = row.start
+    let cells = 0u64
+    while at < row.end {
+        let g = std.text.cluster_in(value, at, row.end)
+        if cells + g.width > column { break }
+        cells += g.width
+        at = g.end
+    }
+    at
+}
+
+priv fn vertical_move(mut ui: Screen, up: bool, history: bool = true) {
+    let width = std.num.max(ui.prompt.visual_width, 12u64)
+    let rows = edit_rows(ui.line, width)
+    let i = edit_index(rows, ui.cursor)
+    if (up && i == 0) || (!up && i+1 == rows.len()) {
+        if history { recall_input(mut ui, up) }
+        return
+    }
+    let desired = ui.prompt.preferred ?? std.text.str_width_range(ui.line, rows[i].start, ui.cursor)
+    ui.prompt.preferred = .Some(desired)
+    let j = if up { i-1 } else { i+1 }
+    let at = editor_column(ui.line, rows[j], desired)
+    if j+1 < rows.len() && at == rows[j+1].start && at > rows[j].start { at = std.text.prev_grapheme(ui.line, at) }
+    ui.cursor = at
+}
+
+priv fn previous_word(value: str, cursor: u64) -> u64 {
+    let at = cursor
+    let word = false
+    while at > 0 {
+        let prev = std.text.prev_grapheme(value, at)
+        if value[prev..at].trim().is_empty() {
+            if word { break }
+        } else { word = true }
+        at = prev
+    }
+    at
+}
+
+priv fn move_edit_cursor(mut ui: Screen, key: Key) {
+    match key.name {
+        "Up" | "Down" => vertical_move(mut ui, key.name == "Up"),
+        "Ctrl-W" | "WordLeft" => {
+            let start = previous_word(ui.line, ui.cursor)
+            if key.name == "Ctrl-W" { ui.line = "${ui.line[0..start]}${ui.line[ui.cursor..ui.line.len()]}" }
+            ui.cursor = start
+        },
+        "Ctrl-U" => { ui.line = ""; ui.cursor = 0; ui.prompt.selection = .None },
+        "First" => { ui.cursor = 0 },
+        "Last" => { ui.cursor = ui.line.len() },
+        "WordRight" | "DeleteWord" => {
+            let at = ui.cursor
+            let word = false
+            while at < ui.line.len() {
+                let next = std.text.next_grapheme(ui.line, at)
+                if ui.line[at..next].trim().is_empty() {
+                    if word { break }
+                } else { word = true }
+                at = next
+            }
+            if key.name == "DeleteWord" { ui.line = "${ui.line[0..ui.cursor]}${ui.line[at..ui.line.len()]}" }
+            else { ui.cursor = at }
+        },
+        "Ctrl-K" => {
+            let end = ui.line.find_from("\n", ui.cursor) ?? ui.line.len()
+            if end == ui.cursor && end < ui.line.len() { end += 1 }
+            ui.line = "${ui.line[0..ui.cursor]}${ui.line[end..ui.line.len()]}"
+        },
+        "Home" | "End" => {
+            let rows = edit_rows(ui.line, std.num.max(12u64, ui.prompt.visual_width))
+            let i = edit_index(rows, ui.cursor)
+            ui.cursor = if key.name == "Home" { rows[i].start } else { rows[i].end }
+        },
+        _ => edit_key(mut ui, key),
+    }
+}
+
+priv fn search_input(query: str, key: Key) -> str {
+    if key.name == "Ctrl-U" { return "" }
+    if key.name == "Backspace" && !query.is_empty() {
+        return query[0..std.text.prev_grapheme(query, query.len())].clone()
+    }
+    if key.name == "Ctrl-W" { return query[0..previous_word(query, query.len())].clone() }
+    if (key.name == "Text" || key.name == "Paste") && query.len()+key.value.len() <= 256 {
+        return "$query${key.value.replace("\n", " ")}"
+    }
+    query.clone()
+}
+
+// Called after leaving the alternate screen and restoring the terminal mode.
+// Only the private draft file is exposed. Returning never submits its contents.
+priv fn external_draft(mut ui: Screen) needs { Runtime } fails { Problem } {
+    let config = (std.sys.Env.var_non_empty("VISUAL") ?? env("EDITOR")).trim()
+    if config.is_empty() { fail problem("set VISUAL or EDITOR to a trusted editor first") }
+    let args: Vec<str> = if std.path.is_abs(config) && exists(config) { [config.clone()] } else { config.split_whitespace() }
+    if args.is_empty() || args.len() > 32 { fail problem("invalid editor command") }
+    let exe = args[0].clone()
+    if !std.path.is_abs(exe) { args[0] = client_path(exe)? }
+    let work = scratch(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+    defer discard_dir(work)
+    let dir = absolute(work)?
+    let name = if ui.prompt.mode == "Chat" { "draft.md" } else { "draft.lean" }
+    let path = "$dir/$name"
+    write_mode(path,ui.line,384)?
+    args.push(path.clone())
+    if !interactive_command("editor",args,dir)? { fail problem("editor failed. Draft unchanged") }
+    let data = bounded_read(path,262144)?.replace("\r\n","\n").replace("\t","    ")
+    let _ = clean_text(data)?
+    if data.len() > 262144 { fail problem("edited draft exceeds 256 KiB") }
+    if data == ui.line { ui.notice = "Draft unchanged"; return }
+    let value = data.strip_suffix("\n") ?? data.clone()
+    input_line(mut ui,value)
+    ui.prompt.completion = 0
+    ui.prompt.dismissed = true
+    ui.notice = "Edited draft  ·  review before submitting"
+}
+
+priv fn prompt_page(mut ui: Screen, up: bool, distance: u64) {
+    ui.prompt.jump = 0
+    let n = ui.prompt.offset
+    ui.prompt.offset = if up { std.num.min(n+distance, ui.prompt.max_offset) } else { n-std.num.min(n,distance) }
+}

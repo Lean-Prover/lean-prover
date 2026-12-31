@@ -1,0 +1,123 @@
+namespace prover
+
+priv fn gateway_mcp_result(id: std.json.Value, result: std.json.Value) -> HttpResponse {
+    HttpResponse { status: 200, data: object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result.clone())]) }
+}
+
+priv fn mcp_done(mut q: JobQueue, key: str) -> std.json.Value {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id != key { continue }
+        if active_job(q.jobs[i].status) && !q.closed { return .Null }
+        let report = q.jobs[i].report.clone()
+        if (try q.jobs.remove(i)).is_err() { break }
+        if !report.is_null() { return report }
+        break
+    }
+    object([("ok", boolean(false)), ("error", string("cancelled"))])
+}
+
+priv fn cancel_request(mut q: JobQueue, request: std.json.Value) {
+    if request.is_null() { return }
+    for job in mut q.jobs {
+        if active_job(job.status) && job.request.encode() == request.encode() {
+            job.status = "cancelled"
+            job.revision += 1
+        }
+    }
+}
+
+priv fn gateway_mcp(server: Gateway, jobs: std.sync.Mutex<JobQueue>, msg: std.json.Value)
+    -> HttpResponse needs { Runtime } {
+    let method = text(msg, "method")
+    let params = msg.get("params") ?? object([])
+    if text(msg, "jsonrpc") != "2.0" || method.is_empty() || !params.is_object() {
+        return HttpResponse { status: 400, data: mcp_error(.Null, -32600, "invalid request") }
+    }
+    if !has_key(msg, "id") {
+        if method == "notifications/cancelled" {
+            jobs.with { mut q => cancel_request(mut q, field(params, "requestId")) }
+        }
+        return HttpResponse { status: 202 }
+    }
+    let id = protocol_id(msg)
+    if !id.is_str() && id.as_i64().is_none() { return HttpResponse { status: 400, data: mcp_error(.Null, -32600, "invalid id") } }
+    if method == "initialize" || method == "ping" { return HttpResponse { status: 200, data: mcp_one(server.root, msg) } }
+    if method == "tools/list" { return gateway_mcp_result(id, object([("tools", field(gateway_catalog(server), "tools"))])) }
+    if method != "tools/call" { return HttpResponse { status: 200, data: mcp_error(id, -32601, "method not found") } }
+    let .Ok(job) = (try create_job(server, text(params, "name"), field(params, "arguments"), "", id)) else {
+        return HttpResponse { status: 200, data: mcp_error(id, -32602, "invalid tool or project arguments") }
+    }
+    let queued = jobs.with { mut q => submit_job(mut q, job) }
+    if queued.status != 202 { return HttpResponse { status: queued.status, data: mcp_error(id, -32000, "duplicate request id or queue full") } }
+    loop {
+        let report = jobs.with { mut q => mcp_done(mut q, job.id) }
+        if !report.is_null() {
+            let result = report.get("result") ?? report.clone()
+            let content = object([("type", string("text")), ("text", string(result.encode()))])
+            return gateway_mcp_result(id, object([("isError", boolean(!flag(report, "ok"))),
+                        ("structuredContent", result), ("content", array([content]))]))
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn gateway_request(server: Gateway, jobs: std.sync.Mutex<JobQueue>, req: HttpRequest)
+    -> HttpResponse needs { Runtime } fails { Problem } {
+    if gateway_auth(server, req) is .Some(error) { return error.clone() }
+    let method = req.method
+    let path = req.target
+    if method == "GET" && path == "/v1/tools" { return HttpResponse { status: 200, data: gateway_catalog(server) } }
+    if (method == "GET" || method == "DELETE") && path.starts_with("/v1/jobs/") {
+        let parts = path[9..path.len()].clone().split("/")
+        if parts.len() > 2 || parts.is_empty() { return http_error(404, "unknown job resource") }
+        let resource = parts.get(1) ?? ""
+        return jobs.with { mut q => lookup_job(mut q, parts[0], resource, method == "DELETE") }
+    }
+    if method != "POST" { return http_error(405, "method not supported") }
+    let content = req.headers.lookup("content-type") ?? ""
+    if (content.split(";").get(0) ?? "").trim().lower() != "application/json" {
+        return http_error(415, "expected application/json")
+    }
+    let data = parse(req.body)?
+    if !data.is_object() { return http_error(400, "expected a JSON object") }
+    if path == "/mcp" {
+        let version = req.headers.lookup("mcp-protocol-version") ?? "2025-03-26"
+        if version != "2025-03-26" && version != "2025-06-18" && version != "2025-11-25" {
+            return http_error(400, "unsupported MCP version")
+        }
+        return gateway_mcp(server, jobs, data)
+    }
+    if path == "/v1/jobs" {
+        let key = req.headers.lookup("idempotency-key") ?? ""
+        let job = create_job(server, text(data, "tool"), field(data, "arguments"), key, .Null)?
+        return jobs.with { mut q => submit_job(mut q, job) }
+    }
+    http_error(404, "route not found")
+}
+
+priv fn http_client(server: Gateway, jobs: std.sync.Mutex<JobQueue>, fd: std.os.Fd)
+    needs { Runtime, std.sys.Net } {
+    let response = try {
+        let req = http_read(fd)?
+        gateway_request(server, jobs, req)?
+    } catch {
+        Problem { .. } => http_error(400, "invalid request, tool or project arguments"),
+    }
+    if !http_send(fd, http_frame(response)) || !response.stream { return }
+    let id = text(response.data, "id")
+    let current = response.data.clone()
+    let sent = std.sys.Clock.now()
+    while active_job(text(current, "status")) {
+        std.sys.Clock.sleep(std.time.millis(80))
+        let next = jobs.with { mut q => lookup_job(mut q, id, "", false) }
+        if next.status != 200 { break }
+        if count(next.data, "revision") != count(current, "revision") {
+            current = next.data.clone()
+            if !http_send(fd, "${current.encode()}\n") { break }
+            sent = std.sys.Clock.now()
+        } else if std.sys.Clock.now()-sent >= 5000000000 {
+            if !http_send(fd, "\n") { break }
+            sent = std.sys.Clock.now()
+        }
+    }
+}

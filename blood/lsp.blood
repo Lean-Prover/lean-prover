@@ -1,0 +1,237 @@
+// Each query uses exactly one revision. LSP input is framed by byte
+// length. Diagnostics and unrelated server notifications may interleave replies.
+namespace prover
+
+priv struct Document {
+    uri: str, pending: std.bytes.Bytes, start: u64 = 0, deadline: u64,
+    messages: Vec<std.json.Value> = [], sequence: u64 = 0, version: u64 = 0, last: str = "",
+}
+
+priv fn file_uri(path: str) -> str {
+    let uri = "file://"
+    std.enc.push_percent(mut uri, path, .Path)
+    uri
+}
+
+priv fn position_at(lines: Vec<str>, args: std.json.Value, prefix: str) -> std.json.Value fails { Problem } {
+    let line = positive(args, "${prefix}line", 1)-1
+    let col = positive(args, "${prefix}column", 1)-1
+    if line >= lines.len() { fail problem("line outside file") }
+    let row = lines[line].strip_suffix("\r") ?? lines[line].clone()
+    let utf16 = text(args, "encoding") == "utf16"
+    let index = 0u64
+    let units = 0u64
+    for i in 0..row.len() {
+        let ch = row.byte(i)
+        if ch >= 128 && ch < 192 { continue }
+        if (if utf16 { units } else { index }) == col { break }
+        index += 1
+        units += if ch >= 240 { 2u64 } else { 1u64 }
+    }
+    if (if utf16 { units } else { index }) != col { fail problem("column outside line or inside a surrogate pair") }
+    object([("line", number(line)), ("character", number(units))])
+}
+
+priv fn lsp_size(head: str) -> u64 fails { Problem } {
+    if head.is_empty() || head.len() > 8192 { fail problem("invalid language server headers") }
+    let size = 0u64
+    for line in head.lines() {
+        let .Ok(pair) = (try line.split_once(":")) else { fail problem("invalid language server header") }
+        if pair.before.lower() == "content-length" {
+            if size != 0 { fail problem("duplicate language server content length") }
+            size = natural(pair.after.trim(), "LSP message size", 16777216)?
+        }
+    }
+    if size == 0 { fail problem("missing language server content length") }
+    size
+}
+
+priv fn lsp_more(mut pipe: std.sys.PipeChild, mut doc: Document) needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if now >= doc.deadline { fail problem("Lean language server timed out") }
+    let n = pipe.read_within(mut doc.pending, doc.deadline-now) ?? 0
+    if n == 0 { fail problem("Lean language server stopped or timed out") }
+}
+
+priv fn lsp_read(mut pipe: std.sys.PipeChild, mut doc: Document) -> std.json.Value needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    if doc.start == doc.pending.len() { doc.pending.clear(); doc.start = 0 }
+    else if doc.start > 65536 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(doc.pending.view_of()[doc.start..doc.pending.len()])
+        doc.pending = move rest
+        doc.start = 0
+    }
+    loop {
+        let n = doc.pending.len()
+        let sep = std.bytes.find(doc.pending, doc.start, n, "\r\n\r\n")
+        if sep != n {
+            let size = lsp_size(doc.pending.to_str_range(doc.start, sep) ?? "")?
+            let end = sep+4+size
+            while doc.pending.len() < end { lsp_more(mut pipe, mut doc)? }
+            doc.start = end
+            let answer = parse(doc.pending.to_str_range(sep+4, end) ?? "")?
+            if !answer.is_object() { fail problem("invalid LSP response") }
+            return answer
+        }
+        if n-doc.start > 8192 { fail problem("oversized LSP header") }
+        lsp_more(mut pipe, mut doc)?
+    }
+}
+
+priv fn lsp_send(mut pipe: std.sys.PipeChild, message: std.json.Value) needs { std.sys.Process } fails { Problem } {
+    let body = merged(message, object([("jsonrpc", string("2.0"))])).encode()
+    if (try pipe.write_all("Content-Length: ${body.len()}\r\n\r\n$body")).is_err() {
+        fail problem("cannot write to the Lean language server")
+    }
+}
+
+priv fn lsp_query(mut pipe: std.sys.PipeChild, mut doc: Document, method: str, params: std.json.Value)
+    -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    doc.sequence += 1
+    let id = doc.sequence
+    lsp_send(mut pipe, object([("id", number(id)), ("method", string(method)), ("params", params.clone())]))?
+    for _ in 0..10000 {
+        let msg = lsp_read(mut pipe, mut doc)?
+        let kind = text(msg, "method")
+        if !kind.is_empty() {
+            if kind == "textDocument/publishDiagnostics" {
+                let event = field(msg, "params")
+                if text(event, "uri") == doc.uri && (field(event, "version").as_u64() ?? doc.version) == doc.version {
+                    doc.messages = elements(field(event, "diagnostics"))?
+                }
+            }
+            if has_key(msg, "id") {
+                // No editor-side file operations or commands are available.
+                lsp_send(mut pipe, mcp_error(field(msg, "id"), -32601, "client method unavailable"))?
+            }
+        } else if count(msg, "id") == id {
+            if has_key(msg, "error") { fail problem("Lean LSP $method: ${text(field(msg, "error"), "message")}") }
+            if !has_key(msg, "result") { fail problem("missing result for $method") }
+            return field(msg, "result")
+        }
+    }
+    fail problem("too many language server messages")
+}
+
+priv fn lsp_inspect(mut pipe: std.sys.PipeChild, root: str, uri: str, source: str, args: std.json.Value, pos: std.json.Value, end: std.json.Value, timeout: u64)
+    -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    let doc = Document { uri: uri.clone(), pending: std.bytes.Bytes.new(), deadline: std.sys.Clock.now()+timeout*1000000000 }
+    let result = lsp_use(mut pipe, mut doc, root, source, args, pos, end)?
+    lsp_finish(mut pipe, mut doc)?
+    result
+}
+
+priv fn lsp_finish(mut pipe: std.sys.PipeChild, mut doc: Document)
+    needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    let td = object([("uri", string(doc.uri))])
+    lsp_send(mut pipe, object([("method", string("textDocument/didClose")), ("params", object([("textDocument", td)]))]))?
+    let _ = lsp_query(mut pipe, mut doc, "shutdown", .Null)?
+    lsp_send(mut pipe, object([("method", string("exit")), ("params", .Null)]))?
+}
+
+priv fn lsp_use(mut pipe: std.sys.PipeChild, mut doc: Document, root: str, source: str, args: std.json.Value, pos: std.json.Value, end: std.json.Value)
+    -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    let td = object([("uri", string(doc.uri))])
+    let hash = digest(source)
+    if doc.version == 0 {
+        let init = object([("processId", .Null), ("rootUri", string(file_uri(root))), ("capabilities", object([]))])
+        let _ = lsp_query(mut pipe, mut doc, "initialize", init)?
+        lsp_send(mut pipe, object([("method", string("initialized")), ("params", object([]))]))?
+    }
+    if hash != doc.last {
+        doc.version += 1
+        doc.messages = []
+        let revision = merged(td, object([("version", number(doc.version))]))
+        if doc.version == 1 {
+            let opened = merged(revision, object([("languageId", string("lean")), ("text", string(source))]))
+            lsp_send(mut pipe, object([("method", string("textDocument/didOpen")), ("params", object([("textDocument", opened)]))]))?
+        } else {
+            let changes = array([object([("text", string(source))])])
+            let params = object([("textDocument", revision.clone()), ("contentChanges", changes)])
+            lsp_send(mut pipe, object([("method", string("textDocument/didChange")), ("params", params)]))?
+        }
+        let _ = lsp_query(mut pipe, mut doc, "textDocument/waitForDiagnostics", revision)?
+        doc.last = hash.clone()
+    }
+    let focused: Vec<std.json.Value> = []
+    for m in doc.messages {
+        let range = field(m, "range")
+        if !has_key(args, "line") || (count(field(range, "start"), "line") <= count(end, "line") &&
+                                   count(field(range, "end"), "line") >= count(pos, "line")) { focused.push(m.clone()) }
+    }
+    let action = text(args, "action")
+    let method = match action {
+        "goals" => "$$/lean/plainGoal", "term" => "$$/lean/plainTermGoal",
+        "symbols" => "textDocument/documentSymbol", "actions" => "textDocument/codeAction",
+        "definition" | "hover" | "references" | "completion" | "rename" => "textDocument/$action",
+        _ => fail problem("invalid inspection action"),
+    }
+    let params = object([("textDocument", td.clone())])
+    if action == "actions" {
+        let range = object([("start", pos.clone()), ("end", end.clone())])
+        params = merged(params, object([("range", range), ("context", object([("diagnostics", encode(focused))]))]))
+    } else if action != "symbols" { params = merged(params, object([("position", pos.clone())])) }
+    if action == "references" { params = merged(params, object([("context", object([("includeDeclaration", boolean(true))]))])) }
+    if action == "rename" { params = merged(params, object([("newName", field(args, "new_name"))])) }
+    let result = lsp_query(mut pipe, mut doc, method, params)?
+    let goals = if action == "goals" && !has_key(args, "end_line") { field(result, "goals") } else { std.json.Value.Null }
+    if action == "goals" {
+        result = field(result, "rendered")
+        if has_key(args, "end_line") {
+            let after = lsp_query(mut pipe, mut doc, method, merged(params, object([("position", end.clone())])))?
+            result = object([("before", result.clone()), ("after", field(after, "rendered"))])
+        }
+    }
+    let response = object([("action", string(action)), ("result", result), ("sha256", string(hash)),
+        ("position", pos.clone()), ("end", end.clone()), ("document_version", number(doc.version)), ("encoding", string("utf16")),
+        ("diagnostics", encode(focused)), ("diagnostic_count", number(doc.messages.len()))])
+    if goals.is_array() { merged(response, object([("goals", goals)])) } else { response }
+}
+
+priv fn inspection_range(source: str, args: std.json.Value) -> (std.json.Value, std.json.Value) fails { Problem } {
+    let lines = source.split("\n")
+    let pos = position_at(lines, args, "")?
+    if has_key(args, "end_line") != has_key(args, "end_column") { fail problem("supply both end_line and end_column") }
+    let end = if has_key(args, "end_line") { position_at(lines, args, "end_")? } else { pos.clone() }
+    if count(pos, "line") > count(end, "line") || (count(pos, "line") == count(end, "line") &&
+       count(pos, "character") > count(end, "character")) { fail problem("range end precedes start") }
+    if text(args, "action") == "rename" && text(args, "new_name").trim().is_empty() { fail problem("rename requires new_name") }
+    (pos, end)
+}
+
+priv fn inspect_position(path: str, args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let original = require_base(path, text(args, "base_sha256"))?
+    let source = field(args, "source").as_str() ?? original.clone()
+    let (pos, end) = inspection_range(source, args)?
+    let root = lake_root(path)?
+    if root.is_empty() { fail problem("inspection requires a Lake project") }
+    let timeout = configured_timeout("PROVER_LSP_TIMEOUT", 90)?
+    let cmd = process_command(root, child_environment(), "lake", ["env", "lean", "--server"], timeout+5)?
+    cmd.stderr = .Null
+    let response = try {
+        let pipe = std.sys.spawn_stdin(cmd)?
+        let result = try lsp_inspect(mut pipe, root, file_uri(path), source, args, pos, end, timeout)
+        if result.is_err() { pipe.abort() }
+        else {
+            pipe.close_stdin()
+            let output = pipe.close()?
+            if !succeeded(output) { fail problem("Lean language server did not close cleanly") }
+        }
+        result?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot run the Lean language server"),
+        _ => ?
+    }
+    if read(path)? != original { fail problem("source changed during inspection") }
+    merged(response, object([("base_sha256", string(digest(original)))]))
+}
+
+test "LSP positions count UTF-16 units and reject split surrogate pairs" {
+    let rows: Vec<str> = ["𝔸bλ\r"]
+    let args = object([("column", number(2))])
+    assert count(position_at(rows, args, "")?, "character") == 2
+    assert (try position_at(rows, merged(args, object([("encoding", string("utf16"))])), "")).is_err()
+    assert file_uri("/tmp/α test.lean") == "file:///tmp/%CE%B1%20test.lean"
+    assert lsp_size("Content-Type: application/json\r\nContent-Length: 7")? == 7
+    assert (try lsp_size("Content-Length: 1\r\nContent-Length: 2")).is_err()
+}

@@ -1,0 +1,240 @@
+// The interactive screen and the line interface share the same command handlers.
+namespace prover
+
+priv struct Terminal {
+    problems: Vec<std.json.Value>, current: u64 = 0, opts: Options,
+    path: str, disabled: bool = false, thinking: str = "off", theme: str = "prover-dark",
+    styles: std.json.Value = .Null, force_screen: bool = false,
+    session: str = "", tty: bool, runs: u64 = 0, solved: u64 = 0,
+    tokens: u64 = 0, calls: u64 = 0, history: Vec<std.json.Value> = [], completed: Vec<str> = [], workers: u64 = 1,
+    cost: f64 = 0.0, priced: bool = true, explicit_route: bool = false,
+}
+
+priv fn terminal_help() -> str {
+    r#"Browse     j, k, 0, G, number or ID, /list [filter], /show, /reload
+Proofs     /prove [THEOREM], /run [COUNT] pending, /stop, /workers [N], /steps [FILE]
+Project    /project [DIR|CHECKPOINT], /check FILE, /fill FILE (preview), /review PATCH
+Sessions   /sessions [ID], /resume [ID], /branch ID [STEP], /tree, /fork [STEP]
+           /name TITLE, /compact [HINT], /export FILE, /usage [ID|all], /new
+Dashboard  /status [DIR], /stats, /leaderboard, /doctor [--verify], /version, /update
+Models     /model [ID@PROVIDER|off], /models [add ID@PROVIDER|use ID|edit ID JSON|delete ID], /providers
+           /providers add NAME --url URL [--kind openai|responses|anthropic] [--model ID]
+           /providers key NAME, /providers --models NAME, /providers use NAME --model ID
+           /providers detect, /providers test NAME [--model ID --live], /providers routes
+           /providers route NAME --task TASK --model ID, /providers unroute TASK
+           /thinking [LEVEL], /login [PROVIDER], /logout PROVIDER, /local [ACTION]
+Resources  /prompts [NAME|off], /skills, /contexts, /tools, /system, /extensions
+Settings   /settings, /theme [NAME], /permissions [list|mode|remember|revoke]
+Terminal   /clear, /hotkeys, /help, /quit
+Enter runs the selected problem. j and k move to the next and previous problem."#
+}
+
+priv fn canonical_command(name: str) -> str {
+    match name {
+        "/board" => "/leaderboard", "/cost" => "/usage", "/think" => "/thinking", "/fresh" => "/new",
+        "/perm" => "/permissions", "/prefs" => "/settings", "/llama" => "/local",
+        _ => name.clone(),
+    }
+}
+
+priv fn show_problem(t: Terminal) needs { std.sys.Stdio } fails { Problem } {
+    let problem = t.problems[t.current]
+    let title = "[${t.current+1}/${t.problems.len()}]  ${text(problem, "id")}  ·  ${text(problem, "difficulty")}"
+    let label = clean_text(title)?
+    put_line(if t.tty { "\n${painted(t.styles, "accent", label)}" } else { label.clone() })?
+    put_line(clean_text(text(problem, "statement"))?)?
+}
+
+priv fn list_problems(t: Terminal, search: str) needs { std.sys.Stdio } fails { Problem } {
+    let query = search.lower()
+    let matched = 0u64
+    for i in 0..t.problems.len() {
+        let row = t.problems[i]
+        let summary = "${i+1}  ${text(row, "difficulty")}  ${text(row, "id")}"
+        if !query.is_empty() && !summary.lower().contains(query) && !text(row, "statement").lower().contains(query) { continue }
+        let mark = if i == t.current { ">" } else { " " }
+        put_line(clean_text("$mark $summary")?)?
+        matched += 1
+    }
+    put_line("$matched matches")?
+}
+
+priv fn terminal_prove(mut t: Terminal, statement: str, id: str) needs { Runtime } fails { Problem } {
+    put_line("Proving $id")?
+    let result = prove(statement, t.opts, id)
+    terminal_finish(mut t, id, result)?
+}
+
+priv fn terminal_action(mut t: Terminal, command: str, arg: str) needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let n = t.problems.len()
+    match command {
+        "j" => { t.current = (t.current + 1) % n },
+        "k" => { t.current = (t.current + n - 1) % n },
+        "G" => { t.current = n - 1 },
+        "0" => { t.current = 0 },
+        "/show" => {},
+        "/clear" => { if t.tty { put_line("\x1b[2J\x1b[H")? } },
+        "/help" | "/hotkeys" => return put_line(terminal_help())?,
+        "/stats" => return terminal_stats(t)?,
+        "/stop" => return put_line("No active batch.")?,
+        "/permissions" => return permission_command(arg)?,
+        "/system" => return put_line(proof_instructions())?,
+        "/new" => {
+            t.runs = 0
+            t.solved = 0
+            t.tokens = 0
+            t.calls = 0
+            t.cost = 0.0
+            t.priced = true
+            t.history = []
+            t.completed = []
+            t.session = ""
+            t.current = 0
+            if t.tty { put_line("\x1b[2J\x1b[H")? }
+        },
+        "/reload" => {
+            let problems = load_problems(read(t.path)?, false)?
+            if problems.is_empty() { fail problem("no problems in catalog") }
+            t.problems = move problems
+            t.current = 0
+            t.completed = []
+            put_line("Reloaded ${t.problems.len()} problems")?
+        },
+        "/list" => return list_problems(t, arg)?,
+        "/model" | "/models" | "/theme" | "/thinking" | "/settings" => return terminal_settings(mut t, command, arg)?,
+        "/skills" | "/prompts" | "/contexts" | "/tools" => return terminal_resources(mut t, command, arg)?,
+        "/login" | "/update" | "/local" | "/doctor" => return terminal_service(t, command, arg)?,
+        "/providers" => return terminal_providers(mut t, arg)?,
+        "/logout" => return forget_key(arg)?,
+        "/extensions" => return put_line("No extensions. Start with prover --extensions PATH to load one.")?,
+        "/workers" => {
+            if !arg.is_empty() { t.workers = natural(arg, "workers", 16)? }
+            return put_line("Proof workers  ${t.workers}")?
+        },
+        "" => {
+            let row = t.problems[t.current].clone()
+            return terminal_prove(mut t, text(row, "statement"), text(row, "id"))?
+        },
+        "/prove" => {
+            if arg.is_empty() {
+                let row = t.problems[t.current].clone()
+                return terminal_prove(mut t, text(row, "statement"), text(row, "id"))?
+            }
+            return terminal_prove(mut t, arg, "proof")?
+        },
+        "theorem" | "lemma" | "example" => return terminal_prove(mut t, "$command $arg", "proof")?,
+        "/fill" => {
+            let patch = fill(target(arg)?, t.opts)?
+            return put_line(if patch.source == patch.original { "No change." } else { diff(patch.path, patch.original, patch.source) })?
+        },
+        "/project" => {
+            let tasks = if arg.is_empty() { task_list(json_document("prover-project.json")?, true)? }
+                        else if arg.ends_with(".json") { task_list(json_document(arg)?, true)? }
+                        else { plan_project(arg)? }
+            for task in tasks { put_line("${text(task, "status")}  ${text(task, "id")}  ${text(task, "error")}")? }
+            return
+        },
+        "/resume" | "/branch" | "/fork" | "/name" | "/tree" | "/compact" => return history_command(mut t, command, arg)?,
+        "/steps" | "/status" => {
+            if arg.is_empty() {
+                if command == "/steps" { return history_command(mut t, command, arg)? }
+                terminal_stats(t)?
+                return put_line("Proof workers  ${t.workers}")?
+            }
+            let _ = dispatch(parse_cli([command[1..command.len()].clone(), "--", arg.clone()])?)?
+            return
+        },
+        "/export" => {
+            if t.session.is_empty() || arg.is_empty() { fail problem("run a recorded proof and supply an output path") }
+            return export_session(parse_cli(["export", t.session.clone(), "-o", arg.clone()])?)?
+        },
+        "/usage" | "/sessions" | "/check" | "/review" | "/version" | "/leaderboard" => {
+            let name = command[1..command.len()].clone()
+            let argv: Vec<str> = [name]
+            if command == "/check" && t.opts.standard { argv.push("--stdlib") }
+            if !arg.is_empty() { argv.append_move(["--", arg.clone()]) }
+            let _ = dispatch(parse_cli(argv)?)?
+            return
+        },
+        _ => {
+            let index = std.num.parse_u64(command) ?? 0
+            if index > 0 && index <= n { t.current = index - 1 }
+            else {
+                t.current = for i in 0..n {
+                    if text(t.problems[i], "id") == command { break i }
+                } else { fail problem("unknown command or problem. Type /help") }
+            }
+        }
+    }
+    show_problem(t)?
+}
+
+priv fn terminal(cli: Cli) needs { ScreenServices } fails { Problem } {
+    let path = opt(cli, "problems", benchmark_path()?)
+    let problems = load_problems(read(path)?, false)?
+    if problems.is_empty() { fail problem("no problems in catalog") }
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if has(cli,"screen") && has(cli,"line") { fail problem("choose --screen or --line") }
+    if has(cli,"screen") && !tty { fail problem("--screen needs interactive input and output. Use --line for pipes.") }
+    let preferences = tui_preferences()
+    let saved = thinking_level(text(preferences, "thinking_level")) ?? "off"
+    let thinking = thinking_level(display_setting("thinking", saved))?
+    let style = text(preferences, "theme")
+    let initial = if has(cli, "browse") || has(cli, "problems") || has(cli, "line") || !tty { "prover-dark" } else { "graphite" }
+    let theme = clean_text(display_setting("theme", if style.is_empty() { initial.clone() } else { style.clone() }))?
+    let t = Terminal { problems, path, opts: options(cli)?, tty, thinking, theme, workers: parallelism(cli)?,
+                       disabled: has(cli, "no-model") || enabled("PROVER_NO_MODEL"),
+                       explicit_route: has(cli, "model") || has(cli, "provider"), force_screen:has(cli,"screen") }
+    match try theme_styles(t.theme,t.force_screen) {
+        .Ok(styles) => { t.styles = styles.clone() },
+        .Err(_) => { t.theme = "prover-dark"; t.styles = theme_styles(t.theme,t.force_screen)? },
+    }
+    if t.opts.route is .Some(r) { t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() }) }
+    let paths = repeated(cli, "extensions")
+    if tty && !has(cli,"line") {
+        if env("TERM") != "dumb" || has(cli,"screen") {
+            if dashboard(mut t, paths, cli)? { return }
+            if has(cli,"screen") { fail problem("Cannot start the screen. Check the terminal and enable at least two Blood worker threads.") }
+            put_line("Line mode. Full screen needs a terminal and at least two Blood worker threads.")?
+        } else {
+            put_line("Line mode for TERM=dumb. In an ANSI terminal run prover --screen to use the full interface.")?
+        }
+    }
+    if !cli.args.is_empty() { fail problem("file preview needs a full-screen terminal. Use prover check FILE for scripts.") }
+    if has(cli,"prompt") || has(cli,"mode") || has(cli,"continue") || has(cli,"session-id") || has(cli,"stream") {
+        fail problem("these options require a full-screen terminal")
+    }
+    put_line("Lean Prover    /help for commands    /quit to exit")?
+    show_problem(t)?
+    if !paths.is_empty() { return terminal_extensions(paths, mut t)? }
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    while terminal_read(t, mut input)? is .Some(command) {
+        try {
+            if !terminal_key(t, command)? { terminal_line(mut t, mut input, command)? }
+        } catch {
+            Problem { message } => put_line("Error: $message")?,
+        }
+    }
+}
+
+priv fn terminal_line(mut t: Terminal, mut input: Input, command: str) needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let split = command.split_once(" ") ?? std.text.Pair { before: command.clone(), after: "" }
+    if split.before == "/run" { return run_pending(mut t, mut input, split.after.trim())? }
+    terminal_action(mut t, canonical_command(split.before), split.after.trim())?
+}
+
+priv fn terminal_read(t: Terminal, mut input: Input) -> Option<str> needs { std.sys.Stdio } fails { Problem } {
+    loop {
+        if t.tty {
+            try { std.sys.Stdio.write_out("\n${t.solved}/${t.runs} proved  > ")? } catch {
+                std.sys.IoError { .. } => fail problem("cannot write prompt"),
+            }
+        }
+        let .Some(line) = next_line(mut input, 262144)? else { return .None }
+        if line.len() > 262144 { put_line("Command too long")?; continue }
+        let .Ok(value) = try line.to_str() else { put_line("Expected UTF-8")?; continue }
+        let command = value.trim()
+        if command == "/quit" || command == "/exit" || command == "/q" || command == "q" { return .None }
+        return .Some(move command)
+    }
+}

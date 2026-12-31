@@ -1,0 +1,120 @@
+namespace prover
+
+priv fn terminal_record(mut t: Terminal, id: str, result: Run) {
+    t.runs += 1
+    t.tokens += result.budget.input + result.budget.output
+    t.calls += result.budget.calls
+    t.cost += result.budget.cost
+    if result.budget.calls > 0 && (!result.budget.price_known || !result.budget.usage_known) { t.priced = false }
+    if outcome(result) == "verified" { t.solved += 1 }
+    t.session = result.session.clone()
+    t.history = result.events.clone()
+    if result.error.is_empty() && !t.completed.contains(id) { t.completed.push(id.clone()) }
+}
+
+priv fn terminal_finish(mut t: Terminal, id: str, result: Run) needs { std.sys.Stdio } fails { Problem } {
+    terminal_record(mut t, id, result)
+    if !result.error.is_empty() { fail problem(result.error) }
+    put_line(clean_text(run_text(result))?)?
+}
+
+priv fn terminal_stats(t: Terminal) needs { std.sys.Stdio } fails { Problem } {
+    put_line("${t.solved}/${t.runs} proved  ${t.calls} model calls  ${t.tokens} tokens${terminal_cost(t, Budget {})}")?
+    if !t.session.is_empty() { put_line("Session  ${session_id(t.session)}")? }
+}
+
+priv fn replay_terminal(mut t: Terminal, arg: str) needs { Runtime } fails { Problem } {
+    let id = arg.strip_suffix(".jsonl") ?? arg.clone()
+    if id.is_empty() {
+        let _ = sessions_command(parse_cli(["sessions"])?)?
+        return
+    }
+    if !session_ids()?.contains(id) { fail problem("unknown session $id") }
+    let path = "${sessions_dir()}/$id.jsonl"
+    let events = session_events(path)?
+    for event in events {
+        put_line(clean_text("${text(event, "event")}  ${event_body(event)}")?)?
+    }
+    t.history = move events
+    t.session = path.clone()
+}
+
+priv fn session_branch(t: Terminal, id: str, step: str) -> (std.json.Value, ProofSeed) needs { Runtime } fails { Problem } {
+    let key = id.strip_suffix(".jsonl") ?? id.clone()
+    if key.is_empty() || !session_ids()?.contains(key) { fail problem("choose a recorded session with /resume ID") }
+    let records = session_events("${sessions_dir()}/$key.jsonl")?
+    let turn: Option<u64> = if step.is_empty() { .None }
+               else { .Some(std.num.parse_u64(step) ?? fail problem("expected a step number")) }
+    let statement = ""
+    let problem_id = ""
+    for event in records {
+        let kind = text(event, "event")
+        if kind == "start" {
+            statement = text(event, "statement")
+            problem_id = text(event, "problem_id")
+            break
+        }
+    }
+    if statement.is_empty() { fail problem("session has no theorem") }
+    let seed = seed_history(records, proof_identity(statement), key, turn, t.opts.feedback)?
+    if t.opts.route.is_some() && turn.is_some() && env("PROVER_BRANCH_SUMMARY") != "0" {
+        seed.exploration = explored_turns(records, t.opts.feedback)
+    }
+    let row = object([("id", string(if problem_id.is_empty() { "branch" } else { problem_id.clone() })),
+                      ("statement", string(statement))])
+    (move row, move seed)
+}
+
+priv fn branch_terminal(mut t: Terminal, id: str, step: str) needs { Runtime } fails { Problem } {
+    let (row, seed) = session_branch(t, id, step)?
+    let problem_id = text(row, "id")
+    let opts = t.opts.clone()
+    opts.resume = move seed
+    if !opts.resume.changed.is_empty() {
+        put_line("Changed since this session: ${std.text.join(opts.resume.changed, ", ")}. Rechecking in the current project.")?
+    }
+    put_line("Branching from ${opts.resume.id} with ${opts.resume.turns} earlier model turns")?
+    let result = prove(text(row, "statement"), opts, problem_id)
+    terminal_finish(mut t, problem_id, result)?
+}
+
+priv fn history_command(mut t: Terminal, command: str, arg: str) needs { Runtime } fails { Problem } {
+    if command == "/resume" { return replay_terminal(mut t, arg)? }
+    if command == "/branch" {
+        let (name, turn) = split_arg(arg)
+        return branch_terminal(mut t, name, turn)?
+    }
+    if t.history.is_empty() { fail problem("run a proof or choose a session with /resume ID") }
+    match command {
+        "/name" => {
+            let title = clean_text(arg)?
+            if t.session.is_empty() || title.is_empty() { fail problem("use /name TITLE for a recorded session") }
+            update_index(t.session, t.history, title)?
+            put_line("Session title  $title")?
+        },
+        "/fork" => {
+            let id = session_id(t.session)
+            branch_terminal(mut t, id, arg)?
+        },
+        "/tree" => {
+            for i in 0..t.history.len() {
+                let row = t.history[i]
+                put_line(clean_text("${i+1}  ${text(row, "event")}  step ${count(row, "step")}")?)?
+            }
+        },
+        "/compact" => {
+            let last = t.history[t.history.len()-1]
+            put_line(clean_text("${event_body(t.history[0])}\n${event_body(last)}")?)?
+            if !arg.is_empty() { t.opts.hint = clean_text(arg)?; put_line("Updated proof hints for this session.")? }
+        },
+        "/steps" => {
+            let source = text(t.history[t.history.len()-1], "proof")
+            if source.is_empty() { fail problem("the last session has no finished proof") }
+            guard_source(source, true)?
+            let p = open_project("", t.opts.timeout)?
+            defer discard_dir(p.dir)
+            print_steps(traced_steps(p, Target { path: "Proof.lean" }, source)?)?
+        },
+        _ => fail problem("unknown session action"),
+    }
+}

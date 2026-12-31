@@ -62,7 +62,7 @@ def test_load_problems_wrapped_dict(tmp_path: Path):
     assert ps[0].difficulty == "easy"
 
 
-def test_run_baseline_aggregates_and_tiers(tmp_path: Path, monkeypatch):
+def test_run_baseline_aggregates_and_tiers(tmp_path: Path, monkeypatch, scripted_audit):
     probs = [
         lb.Problem("ok1", "trivial", "theorem ok1 : True := by sorry"),
         lb.Problem("bad1", "hard", "theorem bad1 : False := by sorry"),
@@ -76,7 +76,6 @@ def test_run_baseline_aggregates_and_tiers(tmp_path: Path, monkeypatch):
         return ok, ("" if ok else "unsolved goals")
 
     monkeypatch.setattr(lb, "check_file", fake_check)
-    monkeypatch.setattr(lb, "audit_file", lambda *a, **k: SimpleNamespace(ok=True))
     report = lb.run_baseline(probs, tmp_path, tmp_path, timeout=5)
     assert report["total"] == 3
     assert report["solved"] == 2
@@ -150,7 +149,7 @@ def test_report_only_mode(tmp_path: Path, capsys, monkeypatch):
     assert "imo" in out and "mathd" in out
 
 
-def test_main_resume_merges_prior_report(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_main_resume_merges_prior_report(tmp_path: Path, monkeypatch, capsys, scripted_audit) -> None:
     """`--start N` with an existing --out must merge, not overwrite (resume)."""
     probs = tmp_path / "problems.json"
     probs.write_text(json.dumps([
@@ -165,7 +164,6 @@ def test_main_resume_merges_prior_report(tmp_path: Path, monkeypatch, capsys) ->
         return ok, ("" if ok else "unsolved goals")
 
     monkeypatch.setattr(lb, "check_file", fake_check)
-    monkeypatch.setattr(lb, "audit_file", lambda *a, **k: SimpleNamespace(ok=True))
     # Route the `from .loop import LEAN_DIR` inside main() to the temp dir so
     # temp .lean files stay out of the repo.
     monkeypatch.setattr("agent.loop.LEAN_DIR", tmp_path)
@@ -198,13 +196,14 @@ def two_problems(tmp_path: Path) -> Path:
     return path
 
 
-def test_automation_is_what_prove_does_without_a_model(tmp_path, monkeypatch, two_problems) -> None:
+def test_automation_is_what_prove_does_without_a_model(tmp_path, monkeypatch, two_problems, scripted_audit) -> None:
     asked = []
 
     def prove(statement, **options):
         asked.append(options["max_steps"])
         proof = f"{HEADER}theorem p1 : True := by\n  trivial\n" if "p1" in statement else ""
         return Result(statement=statement, proved=bool(proof), steps=0, seconds=0, proof=proof,
+                      check=scripted_audit(statement, proof) if proof else None,
                       refutation=None if proof else {"values": [], "proof": "by decide"})
 
     monkeypatch.setattr(lb, "prove", prove)
@@ -214,7 +213,8 @@ def test_automation_is_what_prove_does_without_a_model(tmp_path, monkeypatch, tw
     assert asked == [0, 0]
     assert (report["tactic"], report["solved"]) == ("automation", 1)
     assert report["solved_ids"][0]["tactic"] == "  trivial"          # the proof itself, for the training corpus
-    assert report["unsolved_ids"][0]["output"].startswith("false:")
+    assert report["unsolved_ids"][0]["outcome"] == "unresolved"
+    assert "false:" not in report["unsolved_ids"][0]["output"] and report["refuted"] == 0
 
 
 def test_results_that_fail_the_audit_do_not_count(tmp_path, monkeypatch) -> None:
@@ -237,14 +237,17 @@ def test_other_results_are_not_mixed_in(tmp_path, capsys, two_problems, prior, w
     assert json.loads(out.read_text()) == prior
 
 
-def test_an_interrupted_run_is_kept_and_continued(tmp_path, monkeypatch, two_problems) -> None:
+def test_an_interrupted_run_is_kept_and_continued(tmp_path, monkeypatch, two_problems, scripted_audit) -> None:
+    two_problems.write_text(two_problems.read_text().replace("1 = 2", "True"))
     asked = []
 
     def prove(statement, **_):
         asked.append(statement.split()[1])
         if asked == ["p1", "p2"]:
             raise KeyboardInterrupt
-        return Result(statement=statement, proved=True, steps=0, seconds=0, proof=f"{HEADER}theorem {asked[-1]} : True := by\n  trivial\n")
+        proof = HEADER + lb._signature(statement) + "\n  trivial\n"
+        return Result(statement=statement, proved=True, steps=0, seconds=0, proof=proof,
+                      check=scripted_audit(statement, proof))
 
     monkeypatch.setattr(lb, "prove", prove)
     out, short = tmp_path / "report.json", tmp_path / "short.json"
@@ -252,12 +255,63 @@ def test_an_interrupted_run_is_kept_and_continued(tmp_path, monkeypatch, two_pro
         lb.main(["--problems", str(two_problems), "--out", str(out)])
     assert [e["id"] for e in json.loads(out.read_text())["solved_ids"]] == ["p1"]
     args = _build_parser().parse_args(["lean-baseline", "--problems", str(two_problems), "--out", str(out), "--resume", "--results", str(short)])
+    prior = out.read_bytes()
+    assert not json.loads(prior)["complete"]
+    for change in ({"id": "p2"}, {"statement": "theorem p1 : False"}, {"proof": "different"},
+                   {"check": None}, {"tokens": 50}, {"verified": False}):
+        edited = json.loads(prior)
+        edited["solved_ids"][0].update(change)
+        out.write_text(json.dumps(edited))
+        assert args.fn(args) == 1
+        assert json.loads(out.read_text()) == edited and not short.exists()
+    out.write_bytes(prior)
+    with monkeypatch.context() as m:
+        m.setattr(lb.validate, "validate_text", lambda *a, **k: SimpleNamespace(ok=False))
+        assert args.fn(args) == 1 and out.read_bytes() == prior
     assert args.fn(args) == 0
     assert asked == ["p1", "p2", "p2"] and json.loads(out.read_text())["solved"] == 2
     # What the website reads: `prover bench --results` writes the same.
     shown = json.loads(short.read_text())
     assert (shown["model"], shown["solver"], shown["max_steps"]) == ("Lean automation, no model", "automation", 0)
-    assert [set(r) for r in shown["results"]] == [
-        {"id", "difficulty", "statement", "proved", "steps", "seconds", "tokens", "proof", "outcome", "verification"}] * 2
-    assert all(r["outcome"] == "verified" and r["verification"] == "lean" for r in shown["results"])
+    assert shown["complete"] and shown["settings"]["max_steps"] == 0
+    assert [r["verification"] for r in shown["results"]] == ["validated", "lean"]
+    assert all(r["outcome"] == "verified" and r["check"]["replayed"] for r in shown["results"])
     assert shown["results"][0]["proof"].endswith("theorem p1 : True := by\n  trivial\n")
+
+
+def test_parallel_ids_with_the_same_filename_are_isolated(tmp_path, monkeypatch, scripted_audit):
+    from threading import Barrier
+
+    original = {"one/a": "theorem a : True", "one?a": "theorem b : True"}
+    barrier = Barrier(2)
+    paths = set()
+
+    def run(file, *_args, **_kwargs):
+        paths.add(file)
+        barrier.wait(timeout=5)
+        return True, ""
+
+    monkeypatch.setattr(lb, "check_file", run)
+    report = lb.run_baseline([lb.Problem(k, "easy", v) for k, v in original.items()], tmp_path, tmp_path, parallel=2)
+    assert len(paths) == 2 and len({file.name for file in paths}) == 1
+    assert report["solved"] == 2 and all(not file.exists() for file in paths)
+    assert all(original[r["id"]] in r["proof"] for r in report["solved_ids"])
+
+
+def test_missing_lake_is_not_a_score_and_resume_checks_inputs(tmp_path, monkeypatch, two_problems, capsys):
+    out = tmp_path / "report.json"
+    args = ["--problems", str(two_problems), "--out", str(out), "--tactic", "prover_finish"]
+    monkeypatch.setattr(lb, "check_file", lambda *a, **k: (False, "(failed to launch: missing lake)"))
+    assert lb.main(args) == 2
+    unchanged = out.read_bytes()
+    blocked = json.loads(unchanged)
+    assert not blocked["complete"] and blocked["status"] == "incomplete"
+    assert (blocked["attempted"], blocked["unjudged"], blocked["unresolved"], blocked["model_calls"]) == (2, 2, 0, 0)
+    output = capsys.readouterr()
+    assert "No aggregate score" in output.out and "unavailable" in output.err
+    assert lb.main([*args, "--resume", "--parallel", "2"]) == 1
+    assert lb.main([*args, "--results", str(out)]) == 1
+    assert lb.main([*args, "--results", str(two_problems)]) == 1
+    assert lb.main([*args, "--start", "0"]) == 1
+    two_problems.write_bytes(two_problems.read_bytes() + b" ")
+    assert lb.main([*args, "--resume"]) == 1 and out.read_bytes() == unchanged

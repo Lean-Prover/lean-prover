@@ -1,0 +1,301 @@
+namespace prover
+
+priv struct Patch {
+    path: str, original: str, source: str, info: std.json.Value, ok: bool = true, check: std.json.Value = .Null,
+}
+
+priv fn preview(patch: Patch, written: bool = false) -> std.json.Value {
+    let base = object([("path", string(patch.path)), ("file", string(patch.path)),
+        ("ok", boolean(patch.ok)), ("verified", boolean(certified_theorem(patch.check, patch.source))),
+        ("base_sha256", string(digest(patch.original))),
+        ("source", string(patch.source)), ("sha256", string(digest(patch.source))),
+        ("diff", string(diff(patch.path, patch.original, patch.source))),
+        ("written", boolean(written)), ("check", patch.check.clone())])
+    merged(base, patch.info)
+}
+
+// One unified hunk with common leading and trailing lines trimmed to three lines of context.
+priv fn diff(path: str, old: str, new: str) -> str {
+    if old == new { return "" }
+    let a = old.lines()
+    let b = new.lines()
+    let common = std.num.min(a.len(), b.len())
+    let prefix = 0u64
+    while prefix < common && a[prefix] == b[prefix] { prefix += 1 }
+    let suffix = 0u64
+    while suffix + prefix < common && a[a.len()-suffix-1] == b[b.len()-suffix-1] { suffix += 1 }
+    let first = prefix - std.num.min(prefix, 3)
+    let tail = suffix - std.num.min(suffix, 3)
+    let name = std.path.file_name(path) ?? path.clone()
+    let out = "--- a/$name\n+++ b/$name\n@@ -${first+1},${a.len()-first-tail} +${first+1},${b.len()-first-tail} @@\n"
+    for i in first..prefix { out.push(" ${a[i]}\n") }
+    for i in prefix..a.len()-suffix { out.push("-${a[i]}\n") }
+    for i in prefix..b.len()-suffix { out.push("+${b[i]}\n") }
+    for i in a.len()-suffix..a.len()-tail { out.push(" ${a[i]}\n") }
+    out
+}
+
+priv fn require_base(path: str, base: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !path.ends_with(".lean") { fail problem("expected a .lean file") }
+    let source = read(path)?
+    if !base.is_empty() && digest(source) != base { fail problem("source changed since preview: $path") }
+    source
+}
+
+priv fn checked_patch(p: Project, mut patch: Patch, before: std.json.Value, partial: bool = false)
+    needs { Runtime } fails { Problem } {
+    checked_pair(p, p, mut patch, before, partial)?
+}
+
+priv fn checked_pair(p: Project, reference: Project, mut patch: Patch, before: std.json.Value, partial: bool)
+    needs { Runtime } fails { Problem } {
+    let revision = selected_revisions([patch.path.clone()])?
+    let report = verify_pair(p, reference, patch.path, patch.source, .Some(patch.original.clone()), true, partial, false)?
+    if read(patch.path)? != patch.original || receipt(p, [patch.path.clone()])?.encode() != before.encode() ||
+       selected_revisions([patch.path.clone()])? != revision {
+        fail problem("source or project changed during verification")
+    }
+    report.receipt = before.clone()
+    patch.ok = patch.ok && report.ok
+    patch.check = encode(report)
+}
+
+priv fn fill(chosen: Target, opts: Options, base: str = "", signals: RunSignals = RunSignals {},
+                  writer: McpWriter = McpWriter {}) -> Patch needs { Runtime } fails { Problem } {
+    let original = require_base(chosen.path, base)?
+    let p = open_project(chosen.path, opts.timeout)?
+    defer discard_dir(p.dir)
+    fill_project(p, p, chosen, opts, original, signals, writer)?
+}
+
+priv fn fill_project(p: Project, reference: Project, chosen: Target, opts: Options, original: str, signals: RunSignals = RunSignals {},
+                  writer: McpWriter = McpWriter {}) -> Patch needs { Runtime } fails { Problem } {
+    let before = receipt(p, [chosen.path.clone()])?
+    let session = LeanSession {}
+    defer close_helper(move session)
+    let all = automated_scan(mut session, p, chosen, original, 400, false, opts.jobs)?
+    let gaps = automatic_gaps(mut session, p, chosen, original, all, opts.jobs)?
+    let budget = Budget {}
+    let events: Vec<std.json.Value> = []
+    for g in mut gaps {
+        if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+        report_progress(opts, signals, writer, "checking proof at line ${g.line}")
+        let _ = repair(mut session, p, original, opts, mut g, mut budget, mut events, signals, false, writer)?
+    }
+    if signals.stop.load(.Acquire) != 0 { fail problem("cancelled") }
+    let changed = apply_solutions(original, gaps)?
+    let details = object([("gaps", array([gap_info(g) for g in gaps])), ("whole_file_verified", boolean(false))])
+    let patch = Patch { path: chosen.path.clone(), original: original.clone(), source: changed,
+                        info: merged(details, usage_fields(opts, budget)),
+                        ok: !gaps.any({ g => g.solution.is_empty() }) }
+    if patch.source != original {
+        let solved = gaps.filter({ g => !g.solution.is_empty() }).len()
+        let partial = solved < all.sorries.len()
+        checked_pair(p, reference, mut patch, before, partial)?
+        if text(patch.check, "verdict") == "rejected" {
+            fail problem("proposed proof failed verification: ${text(patch.check, "reason")}")
+        }
+        let remaining = session_scan(mut session, p, Target { path: chosen.path.clone() }, patch.source, object([]))?
+        require_clean(remaining.messages)?
+        if !partial && certified(patch.check, patch.source) {
+            patch.info = merged(patch.info, object([("whole_file_verified", boolean(true))]))
+        }
+        if remaining.sorries.len() + solved != all.sorries.len() {
+            fail problem("the resulting number of gaps does not match the edits")
+        }
+    }
+    if read(chosen.path)? != original { fail problem("source changed during fill") }
+    patch
+}
+
+priv fn shorten(chosen: Target, seconds: u64, timeout: u64) -> Patch needs { Runtime } fails { Problem } {
+    if chosen.line != 0 { fail problem("shorten expects a file or theorem name") }
+    let original = require_base(chosen.path, "")?
+    let p = open_project(chosen.path, timeout)?
+    defer discard_dir(p.dir)
+    let before = receipt(p, [chosen.path.clone()])?
+    let tactics: Vec<str> = ["rfl", "simp", "omega", "decide", "norm_num", "ring", "linarith",
+                             "positivity", "simp_all", "tauto", "grind", "aesop", "nlinarith"]
+    let req = request_for(p, "shorten", chosen, original)?
+    let answer = tool(p, merged(req, object([("seconds", number(seconds)), ("tactics", encode(tactics))])))?
+    if answer.get_view("messages").is_some() { require_clean(decode<Vec<Message>>(field(answer, "messages"))?)? }
+    let changes: Vec<std.json.Value> = []
+    let edits: Vec<Edit> = []
+    for e in elements(field(answer, "changed"))? {
+        let start = count(e, "start")
+        let stop = count(e, "stop")
+        let body = text(e, "text")
+        validate_range(original, start, stop)?
+        if body.is_empty() || body.len() >= stop - start { fail problem("expected a shorter proof") }
+        changes.push(object([("declarations", field(e, "decls")), ("steps", field(e, "notes")),
+                             ("saved", number(stop-start-body.len()))]))
+        edits.push(Edit { start, stop, replacement: body })
+    }
+    let info = object([("changes", array(move changes)), ("finished", field(answer, "finished"))])
+    let patch = Patch { path: chosen.path.clone(), source: splice(original, move edits)?, original: original.clone(), info }
+    if patch.source != original {
+        checked_patch(p, mut patch, before, true)?
+        if text(patch.check, "verdict") == "rejected" { fail problem("shortened proof failed verification") }
+    }
+    patch
+}
+
+priv fn format_file(path: str, width: u64, decl: str, timeout: u64, base: str = "")
+    -> Patch needs { Runtime } fails { Problem } {
+    if width < 40 || width > 160 { fail problem("width must be between 40 and 160") }
+    let original = require_base(path, base)?
+    let clean = original.replace("\r\n", "\n")
+    let crlf = original.contains("\r\n")
+    if clean.contains("\r") || (crlf && original.count("\r\n") != clean.count("\n")) {
+        fail problem("format requires consistent line endings")
+    }
+    let p = open_project(path, timeout)?
+    defer discard_dir(p.dir)
+    let before = receipt(p, [path.clone()])?
+    let req = request_for(p, "format", Target { path: path.clone() }, clean)?
+    let params = object([("width", number(width))])
+    if !decl.is_empty() {
+        let errors: Vec<Finding> = []
+        let spec = compile_module(p, "${p.dir}/reference", clean, mut errors)?
+        let matches = [c.clone() for c in spec.constants if c.line.is_some() && ".${c.name}".ends_with(".$decl")]
+        if matches.len() != 1 { fail problem("expected one declaration matching $decl") }
+        params = merged(params, object([("line", number(matches[0].line ?? 0))]))
+    }
+    let answer = tool(p, merged(req, params))?
+    let source = text(answer, "source")
+    if source.is_empty() { fail problem("Lean returned empty source") }
+    if crlf { source = source.replace("\n", "\r\n") }
+    let info = object([("width", number(width)), ("action", string("format")),
+                       ("changed_lines", field(answer, "changed_lines")), ("declarations", field(answer, "declarations"))])
+    let patch = Patch { path: path.clone(), original, source, info }
+    checked_patch(p, mut patch, before)?
+    if patch.ok && !flag(patch.check, "replayed") { fail problem("kernel replay unavailable for formatting") }
+    patch
+}
+
+priv fn review_patch(path: str, source: str, base: str, timeout: u64, repair: str = "") -> Patch needs { Runtime } fails { Problem } {
+    if source.is_empty() { fail problem("missing candidate source") }
+    let revision = selected_revisions([path.clone()])?
+    if !repair.is_empty() {
+        let args = object([("action", string("repair")), ("declaration", string(repair)), ("base_sha256", string(base))])
+        let repaired = refactor_patch(path, args, source, timeout)?
+        if selected_revisions([path.clone()])? != revision { fail problem("source changed during repair") }
+        return repaired
+    }
+    let original = require_base(path, base)?
+    let p = open_project(path, timeout)?
+    defer discard_dir(p.dir)
+    let before = receipt(p, [path.clone()])?
+    let patch = Patch { path: path.clone(), original, source: source.clone(), info: object([]) }
+    if selected_revisions([path.clone()])? != revision { fail problem("source changed during setup") }
+    checked_patch(p, mut patch, before)?
+    patch
+}
+
+priv fn save_patch(patch: Patch, output: str) needs { Runtime } fails { Problem } {
+    if !patch.ok || !certified(patch.check, patch.source) { fail problem("candidate was not verified") }
+    may_write(output)?
+    let path = if exists(output) { absolute(output)? } else { output.clone() }
+    if read(patch.path)? != patch.original { fail problem("file changed since verification: ${patch.path}") }
+    replace_source(path, patch.source)?
+}
+
+priv fn replace_source(path: str, source: str) needs { std.sys.Fs } fails { Problem } {
+    let mode = if exists(path) {
+        let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail problem("cannot stat $path") }
+        if !(stat.kind is .File) { fail problem("expected an ordinary file") }
+        stat.mode.to_u32() & 511
+    } else { 420u32 }
+    write_mode(path, source, mode)?
+}
+
+priv fn write_mode(path: str, source: str, mode: u32) needs { std.sys.Fs } fails { Problem } {
+    try {
+        let file = std.sys.AtomicFile.create(path, mode)?
+        let wrote = try file.write_all(source)
+        if wrote.is_err() { file.abort(); fail problem("cannot write $path") }
+        file.commit()?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot replace $path"),
+        _ => ?
+    }
+}
+
+priv fn stdin_text() -> str needs { std.sys.Stdio } fails { Problem } {
+    try {
+        let bytes = std.sys.Stdio.read_all_bytes(4194305)?
+        if bytes.len() > 4194304 { fail problem("input too large") }
+        bytes.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot read stdin"),
+        std.Malformed { .. } => fail problem("expected UTF-8 input"),
+        _ => ?
+    }
+}
+
+priv fn within_workspace(root: str, path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() || path.contains("\x00") { fail problem("invalid workspace path") }
+    let file = absolute(if std.path.is_abs(path) { path.clone() } else { std.path.join(root, path) })?
+    if root != "/" && file != root && !file.starts_with("$root/") { fail problem("path outside workspace") }
+    file
+}
+
+priv fn review_document(doc: std.json.Value, timeout: u64) -> Patch needs { Runtime } fails { Problem } {
+    let path = within_workspace(absolute(".")?, text(doc, "path"))?
+    may_read(absolute(".")?, path)?
+    let base = text(doc, "base_sha256")
+    if base.is_empty() { fail problem("expected base_sha256") }
+    review_patch(path, text(doc, "source"), base, timeout, text(doc, "repair_declaration"))?
+}
+
+priv fn edit_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let timeout = numeric(cli, "timeout", 600)?
+    let arg = cli.args[0]
+    let file = ""
+    let hash = ""
+    let doc = std.json.Value.Null
+    if cli.command == "review" {
+        let grouped = has(cli, "project")
+        if grouped && !arg.ends_with(".json") { fail problem("expected a .json checkpoint") }
+        let data = if arg == "-" { stdin_text()? } else { read(arg)? }
+        if data.len() > (if grouped { 67108864u64 } else { 4194304u64 }) { fail problem("review document too large") }
+        if arg != "-" { file = arg.clone(); hash = digest(data) }
+        doc = parse(data)?
+        for key in ["result", "structuredContent"] {
+            if has_key(doc, key) { doc = field(doc, key) }
+        }
+        if grouped || has(cli, "dependents") || flag(doc, "dependents") {
+            return batch_command(cli, doc, file, hash, timeout)?
+        }
+    }
+    let patch = match cli.command {
+        "fill" => fill(target(arg)?, options(cli)?)?,
+        "shorten" => shorten(target(arg)?, numeric(cli, "seconds", 300)?, timeout)?,
+        "format" => format_file(arg, numeric(cli, "width", 100)?, opt(cli, "declaration"), timeout)?,
+        _ => review_document(doc, timeout)?,
+    }
+    let changed = patch.source != patch.original
+    let requested = changed && ((cli.command == "review" && has(cli, "apply")) ||
+                    ((cli.command == "fill" || cli.command == "shorten") && !has(cli, "dry-run")))
+    let write = requested && patch.ok && certified(patch.check, patch.source)
+    let output = opt(cli, "output", patch.path)
+    if !file.is_empty() && digest(read(file)?) != hash { fail problem("proposal changed during review") }
+    if write { save_patch(patch, output)? }
+    if has(cli, "json") {
+        let info = preview(patch, write)
+        let body = if has(cli, "dry-run") { string(patch.source) } else { std.json.Value.Null }
+        put_line(merged(info, object([("text", body)])).encode())?
+    } else {
+        if changed { put_line(diff(patch.path, patch.original, patch.source))? }
+        if cli.command == "fill" {
+            for gap in elements(field(patch.info, "gaps"))? {
+                put_line("line ${count(gap, "line")}  ${text(gap, "declaration")}  ${text(gap, "status")}  ${text(gap, "proof")}")?
+            }
+        }
+        if patch.check.is_object() && !flag(patch.check, "verified") {
+            put_line(render_check(decode<Report>(patch.check)?, false))?
+        }
+        put_line(if write { "Wrote $output." } else if changed { "Preview only." } else { "Nothing changed." })?
+    }
+    if !patch.ok || (requested && !write) || (has(cli, "check") && changed) { 1 } else { 0 }
+}

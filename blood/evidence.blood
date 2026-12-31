@@ -1,0 +1,258 @@
+// One acceptance decision for generated proofs, edits and explicit file comparisons.
+namespace prover
+
+@derive(std.Json)
+priv struct Checker {
+    name: str, status: str, message: str = "", sha256: str = "",
+    independent: bool = false, config_sha256: str = "",
+}
+
+priv fn standard_axioms() -> Vec<str> { ["propext", "Classical.choice", "Quot.sound"] }
+
+priv fn verification_profile() -> str needs { std.sys.Env } fails { Problem } {
+    match env("PROVER_COMPARATOR").trim().lower() {
+        "" | "0" | "off" => if isolation_enabled() { "comparator" } else { "kernel" },
+        "1" | "required" => "comparator",
+        "lean4lean" => "lean4lean",
+        _ => fail problem("PROVER_COMPARATOR must be off, required or lean4lean"),
+    }
+}
+
+priv fn artifact_hash(path: str) -> str needs { std.sys.Fs } {
+    if (try absolute(path)) is .Ok(file) { return helper_hash(file) }
+    ""
+}
+
+priv fn environment_evidence(p: Project, reference: Project) -> VerificationInputs
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if p.managed != managed_revision(managed_bin(p.root))? ||
+       (reference.root != p.root && reference.managed != managed_revision(managed_bin(reference.root))?) {
+        fail problem("toolchain changed during verification")
+    }
+    let inputs = std.json.object()
+    let config = config_files(p.root)
+    let revision = selected_revisions(config)?
+    let imports = local_imports(p, reference, mut revision)?
+    for path in config {
+        inputs.push(std.path.file_name(path) ?? path.clone(), string(digest(read(path)?)))
+    }
+    let helper = if p.helper_dir.is_empty() { p.helper.clone() } else { "${p.helper_dir}/ProverTool.olean" }
+    let pin = (read("${p.root}/lean-toolchain") ?? "").trim()
+    let evidence = object([("lean", optional_string(pin)), ("lean_sha256", string(artifact_hash(p.lean))),
+            ("local_imports_sha256", string(imports)),
+            ("helper_sha256", string(artifact_hash(helper))), ("project_sha256", inputs.finish()),
+            ("options_sha256", string(digest(checkpoint_json(field(p.setup.meta, "options")))))])
+    VerificationInputs { evidence, revision: digest(revision) }
+}
+
+// Lean 4.33 accepts module prefixes. Require its verbose report for this
+// module alone. A lookup or launch failure gives no verdict on the proof.
+priv fn replay_kernel(p: Project, folder: str) -> Checker needs { Runtime } {
+    let path = "${parent(p.lean)}/leanchecker"
+    let hash = artifact_hash(path)
+    let result = Checker { name: "leanchecker", status: "unavailable", sha256: hash.clone() }
+    if hash.is_empty() {
+        result.message = "leanchecker is missing or unreadable next to the selected Lean executable"
+        return result
+    }
+    try {
+        let out = run_process(p.root, p.vars, path, ["--verbose", "ProverTarget"], p.timeout, folder)?
+        let reported = out.stdout.trim() == "replaying ProverTarget"
+        if artifact_hash(path) != hash {
+            result.message = "leanchecker changed during replay"
+        } else if succeeded(out) {
+            if reported && out.stderr.trim().is_empty() { result.status = "passed" }
+            else { result.message = "leanchecker did not confirm a clean replay of ProverTarget" }
+        } else if out.status is .Code { code: 1 } && reported &&
+                  out.stderr.lines().any({ line => line == "leanchecker found a problem in ProverTarget" }) {
+            result.status = "rejected"
+            result.message = "kernel replay failed: ${detail(out)}"
+        } else { result.message = "kernel replay could not finish: ${detail(out)}" }
+    } catch {
+        Problem { message } => {
+            result.status = if message.contains("timed out") { "timeout" } else { "unavailable" }
+            result.message = message.clone()
+        }
+    }
+    result
+}
+
+priv fn decide_verdict(mut report: Report, profile: str) {
+    report.verified = false
+    report.ok = false
+    report.verdict = "unverified"
+    if profile != "kernel" && profile != "comparator" && profile != "lean4lean" {
+        report.reason = "unsupported verification profile"
+        return
+    }
+    if !report.findings.is_empty() {
+        report.verdict = "rejected"
+        report.reason = report.findings[0].text.clone()
+        return
+    }
+    if !report.audit_ok { report.reason = "declaration audit did not finish"; return }
+    if report.theorems.any({ t => t.axioms.any({ a => !report.axioms.contains(a) }) }) {
+        report.reason = "theorem axioms disagree with the module audit"
+        return
+    }
+    let names = Set.new<str>()
+    for checker in report.checkers {
+        if checker.status != "passed" {
+            report.reason = if checker.message.is_empty() { "${checker.name}: ${checker.status}" } else { checker.message.clone() }
+            return
+        }
+        let supported = checker.name == "leanchecker" || checker.name == "bubblewrap" ||
+            (profile != "kernel" && (checker.name == "leanexport" || checker.name == "lake comparator")) ||
+            (profile == "lean4lean" && checker.name == "lean4lean")
+        if !supported || !names.insert(checker.name.clone()) || !valid_hex(checker.sha256,64) {
+            report.reason = "missing or ambiguous checker identity"
+            return
+        }
+        if (checker.name == "lake comparator" || checker.name == "bubblewrap") && !valid_hex(checker.config_sha256,64) {
+            report.reason = "missing checker configuration"
+            return
+        }
+    }
+    if report.replayed != .Some(true) || !report.checkers.any({ c => c.name == "leanchecker" && c.status == "passed" }) {
+        report.reason = "kernel replay is required"
+        return
+    }
+    if profile != "kernel" && (!names.contains("lake comparator") || !names.contains("leanexport")) {
+        report.reason = "Lake Comparator is required"
+        return
+    }
+    if profile == "lean4lean" && !report.checkers.any({ c => c.name == "lean4lean" && c.independent && c.status == "passed" }) {
+        report.reason = "independent replay with lean4lean is required"
+        return
+    }
+    if !report.target_matched { report.reason = "no reference statement supplied"; return }
+    if report.partial {
+        report.reason = "partial preview retains existing gaps"
+        report.ok = true
+        return
+    }
+    if report.scope == "declarations" && report.theorem_targets.is_empty() {
+        report.reason = "reference declarations matched and replayed. No theorem was specified"
+        report.ok = true
+        return
+    }
+    if report.scope == "file_snapshot" {
+        report.reason = "file snapshot replayed without a separate theorem specification"
+        report.ok = true
+        return
+    }
+    if report.scope != "theorem" || report.theorem_targets.is_empty() ||
+       !report.theorem_targets.all({ name => report.theorems.any({ t => t.name == name }) }) {
+        report.reason = "missing a theorem from the reference"
+        return
+    }
+    report.reason = "reference matched, axiom audit and required checks passed"
+    report.verified = true
+    report.verdict = "verified"
+    report.ok = true
+}
+
+// A successful declaration comparison can authorize a refactor or a
+// dependency review. It is not a positive answer to a theorem request.
+priv fn comparison_passed(report: Report) -> bool {
+    report.ok && report.audit_ok && report.target_matched && report.replayed == .Some(true) &&
+        !report.partial && report.findings.is_empty() &&
+        (report.verified || report.scope == "declarations" || report.scope == "file_snapshot")
+}
+
+priv fn declaration_hash(spec: Module) -> str {
+    let descriptions: Vec<str> = []
+    for c in spec.constants {
+        let value = if !open_definition(c) && (c.kind == "def" || c.kind == "opaque") && c.value is .Some(v) {
+            string(v.text)
+        } else { std.json.Value.Null }
+        let row = object([("name", string(c.name)), ("kind", string(c.kind)), ("private", boolean(c.hidden)),
+            ("type", string(c.signature.text)), ("levels", number(c.levels)), ("shape", string(c.shape)),
+            ("parts", encode(c.parts)), ("value", value), ("written", boolean(c.line.is_some()))])
+        descriptions.push(digest(row.encode()))
+    }
+    descriptions.sort()
+    digest(std.text.join(descriptions, ""))
+}
+
+// The identity deliberately excludes paths, timestamps, and diagnostic text.
+// This is a reproducible receipt, not a signature. Always recheck saved proofs.
+priv fn certificate(report: Report, candidate: str, reference: str, targets: Vec<str>,
+                    profile: str, environment: std.json.Value, artifact: str) -> std.json.Value {
+    let checks: Vec<std.json.Value> = []
+    for c in report.checkers {
+        checks.push(merged(encode(c), object([]), ["message"]))
+    }
+    let evidence = object([("schema", string("lean-prover/v1")), ("profile", string(profile)),
+            ("source_sha256", string(digest(candidate))), ("spec_sha256", optional_string(reference)),
+            ("targets", encode(targets)), ("declarations_sha256", optional_string(report.declarations_sha256)),
+            ("scope", string(report.scope)), ("theorem_targets", encode(report.theorem_targets)),
+            ("target_matched", boolean(report.target_matched)),
+            ("audit_ok", boolean(report.audit_ok)), ("partial", boolean(report.partial)),
+            ("allowed_axioms", encode(report.allowed_axioms)), ("axioms", encode(report.axioms)),
+            ("theorems", encode(report.theorems)), ("checkers", array(move checks)),
+            ("environment", environment.clone()), ("verdict", string(report.verdict))])
+    merged(evidence, object([("sha256", string(digest(checkpoint_json(evidence)))), ("olean_sha256", optional_string(artifact))]))
+}
+
+priv fn unavailable_report(path: str, source: str, spec: Option<str>, message: str)
+    -> Report needs { std.sys.Env } fails { Problem } {
+    let status = if message.contains("timed out") { "timeout" } else { "unavailable" }
+    let report = Report { file: path.clone(), receipt: object([]), reason: message.clone(),
+                          scope: if spec.is_some() { "theorem" } else { "file" } }
+    report.checkers.push(Checker { name: "Lean toolchain", status, message: message.clone() })
+    report.checkers.push(Checker { name: "leanchecker", status: "skipped" })
+    let hash = if spec is .Some(original) { digest(original) } else { "" }
+    report.certificate = certificate(report, source, hash, [], verification_profile()?, object([]), "")
+    report
+}
+
+priv fn distinct_entries(items: Vec<str>) -> bool {
+    let names = Set.new<str>()
+    for item in items {
+        if item.trim().is_empty() || !names.insert(item.clone()) { return false }
+    }
+    true
+}
+
+priv fn certified(check: std.json.Value, source: str) -> bool {
+    let cert = field(check, "certificate")
+    if !flag(check, "ok") || !flag(check, "replayed") || !flag(check, "target_matched") ||
+       !flag(check, "audit_ok") || field(check, "partial").as_bool() != .Some(false) || text(cert, "schema") != "lean-prover/v1" ||
+       !valid_hex(text(cert, "spec_sha256"),64) || text(cert, "source_sha256") != digest(source) { return false }
+    let profile = text(cert, "profile")
+    if profile != "kernel" && profile != "comparator" && profile != "lean4lean" { return false }
+    let .Ok(report) = (try decode<Report>(check)) else { return false }
+    let .Ok(targets) = (try decode<Vec<str>>(field(cert, "targets"))) else { return false }
+    let env = field(cert,"environment")
+    if !comparison_passed(report) || !valid_hex(report.declarations_sha256,64) || !valid_hex(text(cert,"olean_sha256"),64) ||
+       text(env,"lean") != lean_pin() || !valid_hex(text(field(env,"project_sha256"),"lean-toolchain"),64) ||
+       !valid_hex(text(env,"lean_sha256"),64) || !valid_hex(text(env,"helper_sha256"),64) ||
+       !valid_hex(text(env,"options_sha256"),64) || !field(env,"project_sha256").is_object() ||
+       (has_key(env, "local_imports_sha256") && !valid_hex(text(env, "local_imports_sha256"),64)) ||
+       !keys(field(env,"project_sha256")).all({ k => valid_hex(text(field(env,"project_sha256"),k),64) }) ||
+       !distinct_entries(targets) || !distinct_entries(report.allowed_axioms) || !distinct_entries(report.axioms) ||
+       report.allowed_axioms.contains("sorryAx") || report.axioms.any({ a => !report.allowed_axioms.contains(a) }) { return false }
+    let theorems = Set.new<str>()
+    for t in report.theorems {
+        if t.name.trim().is_empty() || !theorems.insert(t.name.clone()) || (t.line ?? 0) == 0 ||
+           !distinct_entries(t.axioms) || t.axioms.any({ a => !report.axioms.contains(a) }) { return false }
+    }
+    let expected = [name.clone() for name in targets if theorems.contains(name)]
+    expected.sort()
+    if report.theorem_targets != expected ||
+       (report.scope == "file_snapshot" && text(cert, "spec_sha256") != digest(source)) { return false }
+    decide_verdict(mut report, profile)
+    if !comparison_passed(report) || field(check, "verified").as_bool() != .Some(report.verified) ||
+       text(check, "verdict") != report.verdict { return false }
+    // Require consistency between the surrounding report and the saved evidence.
+    // A matching record still needs a fresh check before any external proof is used.
+    let rebuilt = certificate(report, source, text(cert, "spec_sha256"), targets, profile, field(cert, "environment"),
+                              text(cert, "olean_sha256"))
+    checkpoint_json(rebuilt) == checkpoint_json(cert)
+}
+
+// Declaration-only refactors may pass review. A proof claim needs a theorem from the reference.
+priv fn certified_theorem(check: std.json.Value, source: str) -> bool {
+    flag(check, "verified") && text(check, "scope") == "theorem" && certified(check, source)
+}

@@ -1,0 +1,102 @@
+namespace prover
+
+priv struct SequencePattern {
+    period: u64, forms: Vec<Vec<Monomial>> = [], formula: Option<SeriesFormula> = .None, modulus: u64 = 0,
+}
+
+// Fit a short polynomial by finite differences. The coefficients may
+// themselves contain symbols such as the initially unknown value of a 0.
+priv fn polynomial_pattern(samples: Vec<Vec<Monomial>>, kind: str) -> Vec<Monomial> fails { Problem } {
+    if samples.len() < 4 { fail problem("not enough sequence samples") }
+    let differences = samples.clone()
+    let result: Vec<Monomial> = []
+    let product = constant_poly(whole_q(1))
+    for i in 0..4 {
+        if differences.len() < 2 { fail problem("unconfirmed sequence pattern") }
+        let add = mul_poly(product, differences[0])?
+        result = add_poly(result, add, whole_q(1))?
+        let next: Vec<Vec<Monomial>> = []
+        for j in 1..differences.len() { next.push(add_poly(differences[j], differences[j-1], whole_q(-1))?) }
+        if next.all({ p => p.is_empty() }) {
+            if (kind == "ℕ" || kind == "ℤ") && result.any({ t => t.coeff.bottom != std.bigint.BigInt.one() ||
+                (kind == "ℕ" && t.coeff.top.is_neg()) }) { fail problem("formula requires a field") }
+            return result
+        }
+        differences = move next
+        product = mul_poly(product, add_poly(var_poly("?"), constant_poly(count_q(i)), whole_q(-1))?)?
+        product = add_poly([], product, div_q(whole_q(1), count_q(i+1))?)?
+    }
+    fail problem("non-polynomial sequence")
+}
+
+priv fn sequence_pattern(samples: Vec<Vec<Monomial>>, kind: str) -> SequencePattern fails { Problem } {
+    for period in 1..13 {
+        if period*4 > samples.len() { break }
+        let forms: Vec<Vec<Monomial>> = []
+        for i in 0..period {
+            let subsequence: Vec<Vec<Monomial>> = []
+            let j = i
+            while j < samples.len() { subsequence.push(samples[j].clone()); j += period }
+            let .Ok(p) = (try polynomial_pattern(subsequence, kind)) else { break }
+            forms.push(p.clone())
+        }
+        if forms.len() == period { return SequencePattern { period, forms } }
+    }
+    let numbers: Vec<Fraction> = []
+    for i in 0..std.num.min(16u64, samples.len()) { numbers.push(poly_constant(samples[i])?) }
+    let f = fit_formula(numbers)?
+    if kind == "ℕ" || kind == "ℤ" {
+        if !f.below.is_empty() || f.above.any({ b => b.weight.bottom != std.bigint.BigInt.one() ||
+            b.base.bottom != std.bigint.BigInt.one() || (kind == "ℕ" && (b.weight.top.is_neg() || b.base.top.is_neg())) }) {
+            fail problem("expected a whole sequence formula")
+        }
+    }
+    for i in numbers.len()..samples.len() {
+        if poly_constant(samples[i])? != formula_value(f, i)? { fail problem("inconsistent pattern") }
+    }
+    SequencePattern { period: 1, formula: .Some(f) }
+}
+
+priv fn sequence_value(pattern: SequencePattern, i: u64) -> Vec<Monomial> fails { Problem } {
+    if pattern.formula is .Some(f) { return constant_poly(formula_value(f, i)?) }
+    subst_poly(pattern.forms[i%pattern.period], "?", constant_poly(count_q(i/pattern.period)))?
+}
+
+priv fn sequence_text(pattern: SequencePattern, kind: str, i: u64, k: str) -> str fails { Problem } {
+    let offset = i/pattern.period
+    let index = if offset == 0 { k.clone() } else { "($k + $offset)" }
+    if pattern.formula is .Some(f) { return show_formula(f, index, kind) }
+    let counter = if kind == "ℕ" { k.clone() } else { "($k : $kind)" }
+    let value = add_poly(var_poly(counter), constant_poly(count_q(offset)), whole_q(1))?
+    show_poly(subst_poly(pattern.forms[i%pattern.period], "?", value)?)
+}
+
+priv fn remainder_pattern(seq: Recurrence, modulus: u64) -> SequencePattern fails { Problem } {
+    if modulus < 2 || modulus > 1000 || seq.start != 0 || seq.kind != "ℕ" { fail problem("unsupported remainders") }
+    let samples = sequence_terms(seq, 128, modulus)?
+    for p in 1..61 {
+        if samples.len() <= 2*p+seq.order { break }
+        if samples.slice(0, samples.len()-p) == samples.slice(p, samples.len()) {
+            return SequencePattern { period: p, forms: samples.slice(0, p), modulus }
+        }
+    }
+    fail problem("no repeating remainders")
+}
+
+test "sequence patterns extrapolate only after fitting every supplied value" {
+    try {
+        for (values, period, at, expected) in [
+            ([3u64,5,7,9,11,13,15,17],1u64,100u64,203u64), ([1,4,9,16,25,36,49,64],1,9,100),
+            ([0,5,1,5,2,5,3,5],2,20,10), ([3,7,15,31,63,127,255,511],1,8,1023)] {
+            let samples = [constant_poly(count_q(n)) for n in values]
+            let p = sequence_pattern(samples, "ℝ")?
+            assert p.period == period && as_natural(poly_constant(sequence_value(p, at)?)?)? == expected
+        }
+        let no = [constant_poly(count_q(x)) for x in [9u64,7,5,3,1,0,0,0]]
+        assert (try sequence_pattern(no, "ℕ")).is_err()
+        let rational: Vec<Vec<Monomial>> = []
+        for k in 0..9 { rational.push(constant_poly(div_q(whole_q(3), count_q(4*k+3))?)) }
+        let shape = sequence_pattern(rational, "ℝ")?
+        assert show_poly(sequence_value(shape, 6)?) == "1 / 9"
+    } catch { _ => assert false }
+}

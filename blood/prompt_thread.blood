@@ -1,0 +1,191 @@
+namespace prover
+
+priv struct ThreadLine { tone: str, body: str, user: bool = false, source: bool = false, prose: bool = false }
+
+priv struct ThreadCache { width: u64 = 0, lines: Vec<ThreadLine> = [], starts: Vec<u64> = [] }
+
+priv fn clear_thread(mut ui: Screen) {
+    ui.prompt.posts = []
+    ui.prompt.layout = ThreadCache {}
+    ui.prompt.change = ProofChange {}
+    ui.prompt.title = ""
+    ui.prompt.jump = 0
+    ui.prompt.offset = 0
+}
+
+// Completed messages are immutable. Rewrap them only after a width change,
+// appending each new post once instead of scanning the entire chat on every key.
+priv fn wrap_post(mut layout: ThreadCache, p: Post) {
+    layout.starts.push(layout.lines.len())
+    if !p.user { layout.lines.push(ThreadLine { tone: p.tone.clone(), body: p.heading.clone() }) }
+    let chat = p.heading.starts_with("Chat")
+    let lean = !chat && (p.body.starts_with("theorem ") || p.body.starts_with("lemma ") || p.body.starts_with("example "))
+    let code = false
+    let highlight = false
+    for raw in p.body.split("\n") {
+        if chat && raw.trim().starts_with("\x60\x60\x60") {
+            if !code {
+                let fence = raw.trim()
+                let lang = fence[3..fence.len()].trim()
+                highlight = lang.is_empty() || lang.lower() == "lean" || lang.lower() == "lean4"
+                let label = if lang.is_empty() { "Code" } else { lang.clone() }
+                layout.lines.push(ThreadLine { tone:"dim",body:"  $label" })
+            } else if p.note.is_empty() { layout.lines.push(ThreadLine { tone:"body",body:"" }) }
+            code = !code
+            continue
+        }
+        let source = lean || code && highlight
+        let tone = if p.user || code || lean { "prompt" } else if raw.starts_with("+") { "success" } else { "body" }
+        let line = raw.clone()
+        if chat && !code {
+            if raw.starts_with("# ") || raw.starts_with("## ") || raw.starts_with("### ") {
+                let i = raw.find(" ") ?? 0
+                line = raw[i+1..raw.len()].clone().replace("**","")
+                tone = "strong"
+            } else if raw.starts_with("- ") || raw.starts_with("* ") { line = "• ${raw[2..raw.len()]}" }
+        }
+        let prose = !code && chat && !raw.starts_with("    ")
+        for part in screen_lines(line,layout.width-10,prose) {
+            layout.lines.push(ThreadLine { tone:tone.clone(),body:part.clone(),user:p.user,source,prose:prose && tone=="body" })
+        }
+    }
+    if !p.note.is_empty() { layout.lines.push(ThreadLine { tone: "muted", body: p.note.clone() }) }
+    layout.lines.push(ThreadLine { tone:"body", body:"" })
+}
+
+priv fn draw_thread(mut frame: PromptCanvas, mut ui: Screen, t: Terminal, width: u64, bottom: u64) {
+    let title = if ui.prompt.title.is_empty() { "New session" } else { ui.prompt.title.clone() }
+    if !ui.prompt.posts.is_empty() && ui.prompt.posts[0].user &&
+       ui.prompt.posts[0].body.replace("\n"," ").starts_with(title) {
+        title = if ui.prompt.posts[0].heading.contains("Chat") { "Lean Prover   /   Chat" } else { "Lean Prover   /   Proof" }
+    }
+    let total = if t.runs == 0 { "Sessions" } else { "${t.solved}/${t.runs} verified" }
+    let size = std.text.str_width(total)
+    let start = if bottom >= 8 { 4u64 } else { 1u64 }
+    if start > 1 {
+        link_label(mut frame,ui,t,2,3,width-size-6,"bright","◆  $title","/sessions")
+        link_label(mut frame,ui,t,2,width-size-1,size,"muted",total,if t.runs == 0 { "/sessions" } else { "/evidence" })
+    }
+    let h = if bottom > start+1 { bottom-start-1 } else { bottom-std.num.min(bottom,start) }
+    if ui.prompt.layout.width != width { ui.prompt.layout = ThreadCache { width } }
+    for i in ui.prompt.layout.starts.len()..ui.prompt.posts.len() {
+        if hidden_post(ui.prompt.edit,ui.prompt.posts[i]) {
+            ui.prompt.layout.starts.push(ui.prompt.layout.lines.len())
+            continue
+        }
+        wrap_post(mut ui.prompt.layout,ui.prompt.posts[i])
+    }
+    let rows: Vec<ThreadLine> = []
+    if !ui.prompt.live.stream.body.is_empty() && !ui.prompt.live.stream.failed && !ui.stopping {
+        rows.push(ThreadLine { tone: "accent", body: "Chat  ·  streaming  ·  unverified" })
+        for line in screen_lines(excerpt(ui.prompt.live.stream.body,65536), width-10) {
+            rows.push(ThreadLine { tone: "body", body: line.clone() })
+        }
+    }
+    if !ui.active.is_empty() && !ui.probing && !ui.prompt.responding && !ui.stopping {
+        trace_preview(mut rows,ui.prompt.inspector,width)
+    }
+    if ui.prompt.edit.active && !ui.prompt.responding {
+        rows.push(ThreadLine { tone:"accent",body:"The next reply starts a new chat. The original stays available." })
+    }
+    let completed = ui.prompt.layout.lines.len()
+    let total = completed+rows.len()
+    ui.prompt.max_offset = total-std.num.min(h,total)
+    if ui.prompt.jump > 0 {
+        let target = ui.prompt.layout.starts.get(ui.prompt.jump-1) ?? 0
+        ui.prompt.offset = ui.prompt.max_offset-std.num.min(target, ui.prompt.max_offset)
+        ui.prompt.jump = 0
+    }
+    ui.prompt.offset = std.num.min(ui.prompt.max_offset, ui.prompt.offset)
+    let first = ui.prompt.max_offset-ui.prompt.offset
+    for i in 0..std.num.min(h,total-first) {
+        let pos = first+i
+        let row = if pos < completed { ui.prompt.layout.lines[pos].clone() } else { rows[pos-completed].clone() }
+        if row.user {
+            draw(mut frame, ui, t, start+i, 3, 1, "input", "┃")
+            draw(mut frame, ui, t, start+i, 4, width-5, "prompt", "  ${row.body}")
+            if row.source { paint_source(mut frame,ui,t,start+i,6,width-8,row.body) }
+        } else if row.tone == "prompt" {
+            draw(mut frame,ui,t,start+i,4,width-7,"prompt","  ${row.body}")
+            if row.source { paint_source(mut frame,ui,t,start+i,6,width-9,row.body) }
+        } else if row.prose {
+            draw_prose(mut frame,ui,t,start+i,4,width-7,row.body)
+        } else {
+            draw(mut frame,ui,t,start+i,4,width-7,row.tone,row.body)
+        }
+    }
+    if ui.prompt.max_offset > 0 && h > 1 {
+        let y = start+(h-1)*first/ui.prompt.max_offset
+        draw(mut frame, ui, t, y, width-1, 1, "border", "┃")
+    }
+}
+
+priv fn draw_sidebar(mut frame: PromptCanvas, ui: Screen, t: Terminal, x: u64, width: u64, usage: Budget) {
+    let lines: Vec<(str,str,str)> = []
+    let tokens = t.tokens+usage.input+usage.output
+    let calls = t.calls+usage.calls
+    let unit = if calls == 1 { "call" } else { "calls" }
+    let model = prompt_route(ui,t)
+    let inner = width-4
+    lines.push(("label","Session","/sessions"))
+    for line in screen_lines(model,inner,true) {
+        if lines.len() > 2 { break }
+        lines.push(("sidebar",line.clone(),"/models"))
+    }
+    if calls > 0 || tokens > 0 || ui.prompt.mode == "Chat" {
+        lines.push(("subtle","$tokens tokens  ·  $calls $unit","/status"))
+        let cost = terminal_cost(t,usage).trim()
+        if !cost.is_empty() && !cost.lower().contains("unknown") { lines.push(("subtle",cost,"/status")) }
+    }
+    lines.push(("sidebar","",""))
+    let (tone,badge) = checker_badge(ui)
+    let head = if tone == "success" { "solved" } else if tone == "error" { "failed" } else { "section" }
+    lines.push((head,badge,"/status"))
+    if !ui.prompt.inspector.history.is_empty() || t.runs > 0 {
+        lines.push(("sidebar","${t.solved} of ${t.runs} verified","/evidence"))
+        if !ui.prompt.current.is_empty() {
+            let kind = if ui.prompt.current == "verified" { "solved" } else { "failed" }
+            lines.push((kind,"Last  ·  ${ui.prompt.current}","/evidence"))
+        }
+        lines.push(("subtle","/trace     Proof steps","/trace"))
+        lines.push(("subtle","/evidence  Checker report","/evidence"))
+        if !ui.prompt.change.patch.is_empty() { lines.push(("subtle","/diff      Changes","/diff")) }
+    } else if no_lean(ui) { lines.push(("subtle","/status    Set up Lean","/status")) }
+    else { lines.push(("subtle","/status    Test checker","/status")) }
+    if !ui.active.is_empty() || !ui.queued.is_empty() {
+        lines.push(("sidebar","",""))
+        lines.push(("label","Queue  ·  ${ui.queued.len()} pending","/queue"))
+        for id in ui.active { lines.push(("section","›  $id","/trace")) }
+        for i in 0..std.num.min(ui.queued.len(),3) { lines.push(("subtle","·  ${text(ui.queued[i].problem,"id")}","/queue")) }
+    }
+    if ui.prompt.chat is .Some(chat) {
+        lines.push(("sidebar","",""))
+        lines.push(("label","Chat","/timeline"))
+        if ui.prompt.edit.active { lines.push(("sidebar","Fork  ·  ${chat_count(ui.prompt.edit.keep)} kept","/fork-chat")) }
+        else { lines.push(("sidebar",chat_count(chat.history.len()/2),"/timeline")) }
+        lines.push(("subtle","/fork-chat  Branch","/fork-chat"))
+        lines.push(("subtle","/transcript  Export","/transcript"))
+        if !text(chat.header,"parent").is_empty() { lines.push(("subtle","/parent    Parent chat","/parent")) }
+        else { lines.push(("subtle","ctrl+x u   Undo turn","/undo")) }
+    }
+    lines.push(("sidebar","",""))
+    lines.push(("label","Workspace","/files"))
+    lines.push(("sidebar",ui.prompt.dir.clone(),"/files"))
+    lines.push(("subtle","${t.problems.len()} problems","/browse"))
+    lines.push(("subtle",if t.opts.record { "Recording sessions" } else { "Recording off" },"/status"))
+    if !t.session.is_empty() && lines.len()+4 < ui.rows-5 {
+        lines.push(("sidebar","",""))
+        lines.push(("label","Proof session","/sessions"))
+        lines.push(("subtle",session_id(t.session),"/sessions"))
+    }
+    for i in 0..ui.rows-3 {
+        let y = i+1
+        draw(mut frame,ui,t,y,x,width,"sidebar","")
+        if i > 0 && i <= lines.len() && y < ui.rows-5 {
+            let (color,value,action) = lines[i-1]
+            draw(mut frame,ui,t,y,x+2,inner,color,value)
+            click_area(mut frame,y,x+2,inner,action)
+        }
+    }
+    link_label(mut frame,ui,t,ui.rows-4,x+2,inner,"subtle","ctrl+x b  hide sidebar","/sidebar")
+}

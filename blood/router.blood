@@ -1,0 +1,60 @@
+namespace prover
+
+priv fn route_details(opts: Options) -> std.json.Value {
+    if opts.route is .Some(r) {
+        return object([("model", string(r.model)), ("provider", public_route(r))])
+    }
+    object([("model", string("")), ("provider", std.json.Value.Null)])
+}
+
+priv fn tier_name(difficulty: str) -> str {
+    let result = ""
+    let space = false
+    for i in 0..difficulty.len() {
+        if std.text.is_ascii_alnum(difficulty.byte(i)) {
+            if space && !result.is_empty() { result.push("_") }
+            space = false
+            result.push(difficulty[i..i+1])
+        } else { space = true }
+    }
+    result.upper()
+}
+
+// An override can choose a model within the configured provider. Parallel
+// tasks get their own copy and share neither prices nor generation options.
+priv fn tier_settings(opts: Options, difficulty: str) -> Options needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let key = tier_name(difficulty)
+    if !opts.tiered || key.is_empty() || opts.max_steps == 0 || enabled("PROVER_NO_MODEL") { return opts.clone() }
+    let config = opts.clone()
+    let steps = std.num.parse_u64(env("PROVER_STEPS_$key").trim()) ?? 0
+    if steps > 0 && steps <= 10000 { config.max_steps = steps }
+    let model = env("PROVER_MODEL_$key").trim()
+    if !model.is_empty() {
+        if opts.route is .Some(r) {
+            let price = model_price(r.name, model, r.base)
+            config.route = .Some(Route { model: model.clone(), price, ..r.clone() })
+        } else {
+            let cli = parse_cli(["bench"])?
+            cli.options.insert("model", model.clone())
+            if opts.offline { cli.options.insert("offline", "") }
+            config.route = route(cli)?
+        }
+    }
+    if config.route is .Some(r) {
+        let temp = std.num.parse_f64(env("PROVER_TEMP_$key").trim()) ?? -1.0
+        if std.f64.is_finite(temp) && temp >= 0.0 {
+            config.route = .Some(Route { temperature: .Some(temp), ..r.clone() })
+        }
+    }
+    config
+}
+
+test "difficulty overrides use one environment suffix and expose only public origin information" {
+    assert tier_name(" very-hard / v2 ") == "VERY_HARD_V2"
+    let r = Route { name: "sample", model: "m", base: "https://example.org/custom/path", local: false,
+                    prefix: "", temperature: .Some(0.1) }
+    let opts = Options { route: .Some(r.clone()) }
+    assert text(field(route_details(opts), "provider"), "origin") == "https://example.org"
+    assert !route_details(opts).encode().contains("custom/path")
+    assert field(request_options(r, "off", 4096, .None), "temperature").as_f64() == .Some(0.1)
+}

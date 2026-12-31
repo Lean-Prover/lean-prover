@@ -1,0 +1,187 @@
+// The terminal thread owns the composer. Workers send read-only progress.
+// Only completed proof runs can contribute to the verified counter.
+namespace prover
+
+priv struct Post {
+    heading: str, body: str, tone: str = "accent", user: bool = false, note: str = "",
+    chat_turn: u64 = 0,
+}
+
+priv struct Choice {
+    title: str, value: str, hint: str = "", category: str = "", fill: bool = false, updated: i64 = 0,
+    pin: str = "",
+}
+
+priv struct Picker {
+    name: str = "", query: str = "", items: Vec<Choice> = [], selected: u64 = 0,
+    first_row: u64 = 0, first_item: u64 = 0, shown: u64 = 0, left: u64 = 0, width: u64 = 0,
+}
+
+priv struct Draft {
+    line: str = "", cursor: u64 = 0, mode: str = "Prove", anchor: Option<u64> = .None,
+}
+
+priv struct PromptState {
+    dir: str = "", mode: str = "Prove", sidebar: bool = true, posts: Vec<Post> = [],
+    picker: Picker = Picker {}, paused: Draft = Draft {}, stash: Vec<Draft> = [],
+    preview: Option<std.json.Value> = .None,
+    form: EndpointForm = EndpointForm {}, secret: Option<HiddenInput> = .None,
+    filtering: bool = false, filter: str = "", return_to_prompt: bool = false,
+    offset: u64 = 0, max_offset: u64 = 0, jump: u64 = 0, leader: u64 = 0, interrupt: u64 = 0,
+    completion: u64 = 0, dismissed: bool = false, clipboard: str = "", title: str = "",
+    choice_row: u64 = 0, choice_first: u64 = 0, choice_count: u64 = 0,
+    chat: Option<Conversation> = .None, chat_route: Option<Route> = .None,
+    edit: ChatEdit = ChatEdit {}, relative: Option<Conversation> = .None,
+    responding: bool = false, activity: str = "", current: str = "", detail: bool = false,
+    streaming: bool = false, live: StreamView = StreamView {},
+    previous: Vec<str> = [], layout: ThreadCache = ThreadCache {},
+    actions: Vec<ClickArea> = [], layer: str = "", selection: Option<u64> = .None,
+    visible_rows: u64 = 0, preferred: Option<u64> = .None, edits: DraftHistory = DraftHistory {},
+    change: ProofChange = ProofChange {}, review: DiffView = DiffView {},
+    file: FilePane = FilePane {},
+    inspector: Inspector = Inspector {},
+    visual_width: u64 = 0, cursor_top: u64 = 0, cursor_left: u64 = 0, first_wrap: u64 = 0,
+}
+
+priv fn current_draft(ui: Screen) -> Draft {
+    Draft { line:ui.line.clone(),cursor:ui.cursor,mode:ui.prompt.mode.clone(),anchor:ui.prompt.selection }
+}
+
+priv fn restore_draft(mut ui: Screen, draft: Draft) {
+    input_line(mut ui,draft.line)
+    ui.cursor = std.num.min(draft.cursor, draft.line.len())
+    ui.prompt.selection = draft.anchor
+    ui.prompt.mode = draft.mode.clone()
+    ui.prompt.completion = 0
+    ui.prompt.dismissed = false
+    ui.recall = ui.history.len()
+}
+
+priv fn prompt_switch(mut ui: Screen) {
+    if ui.compose {
+        ui.prompt.return_to_prompt = true
+        ui.prompt.paused = current_draft(ui)
+        edit_screen(mut ui, .Browse)
+        ui.compose = false
+    } else {
+        ui.compose = true
+        ui.prompt.return_to_prompt = false
+        let saved = std.mem.replace(mut ui.prompt.paused, Draft {})
+        restore_draft(mut ui, saved)
+        ui.notice = ""
+    }
+    ui.prompt.leader = 0
+    ui.prompt.interrupt = 0
+    ui.prompt.picker = Picker {}
+    ui.prompt.previous = []
+    screen_detail(mut ui)
+}
+
+priv fn remember_prompt(mut ui: Screen, line: str) {
+    if !line.is_empty() && (ui.history.is_empty() || ui.history[ui.history.len()-1] != line) {
+        if ui.history.len() >= 200 { ui.history.drop_front(1) }
+        ui.history.push(line.clone())
+    }
+    input_line(mut ui, "")
+    ui.recall = ui.history.len()
+    ui.saved = ""
+    ui.prompt.completion = 0
+    ui.prompt.dismissed = false
+    ui.prompt.offset = 0
+    ui.prompt.jump = 0
+}
+
+priv fn post(mut ui: Screen, heading: str, body: str, tone: str = "accent", user: bool = false,
+             note: str = "", use_title: bool = true, chat_turn: u64 = 0) {
+    let safe = screen_text(body).trim_end()
+    let content = if safe.len() <= 65536 { safe.clone() } else { "${excerpt(safe,65536)}\n[Long output shortened for display]" }
+    let title = cell_clip(screen_text(heading).replace("\n", " "), 160)
+    let bytes = content.len()
+    for item in ui.prompt.posts { bytes += item.body.len() }
+    while !ui.prompt.posts.is_empty() && (ui.prompt.posts.len() >= 160 || bytes > 1048576) {
+        bytes -= ui.prompt.posts[0].body.len()
+        ui.prompt.posts.drop_front(1)
+        ui.prompt.layout = ThreadCache {}
+    }
+    ui.prompt.posts.push(Post { heading: title, body: content, tone: tone.clone(), user, note: screen_text(note), chat_turn })
+    if use_title && ui.prompt.title.is_empty() && user {
+        ui.prompt.title = cell_clip(safe.split("\n").get(0) ?? "", 100)
+    }
+}
+
+priv fn prompt_result(mut ui: Screen, run: Run, id: str, state: str) {
+    let certified_proof = state == "verified"
+    let label_state = proof_label(run,state)
+    let heading = if certified_proof { "∎  Lean 4  ·  verified" } else { "Lean 4  ·  $label_state" }
+    let tone = if certified_proof { "success" } else if state == "error" || label_state == "rejected" { "error" } else { "warn" }
+    let result = run_text(run)
+    let body = if !run.error.is_empty() { run.error.clone() } else if (try result.split_once("\n")) is .Ok(p) {
+        p.after.trim()
+    } else { "No checked proof returned." }
+    let label = if id == "proof" { "" } else { "$id  ·  " }
+    let note = "${label}${run.budget.calls} calls  ·  ${run.budget.input + run.budget.output} tokens"
+    if run.budget.calls == 0 { note = "${label}Local   ·   ${std.text.fmt_f64_fixed(run.seconds,2)} s" }
+    if certified_proof {
+        // Fold only our own standard preamble. Keep the submitted declaration,
+        // the checker's record and the full source used by Copy intact.
+        body = body.strip_prefix(header()) ?? body.strip_prefix(std_header()) ?? body.clone()
+        note.push("  ·  /evidence for checker details")
+    }
+    post(mut ui, heading, body, tone, false, note)
+    ui.prompt.clipboard = if certified_proof { run.proof.clone() } else { screen_text(body) }
+    ui.prompt.current = label_state
+}
+
+priv fn shortcut_choices() -> Vec<Choice> {
+    let rows: Vec<Choice> = []
+    for (title,hint,value) in [
+        ("Switch Prove, Chat or Check","tab","/mode"),
+        ("Connect a provider or API key","f4","/connect"),
+        ("Load an editable example","f3","/example"),
+        ("Select a model","ctrl+o","/models"),
+        ("Find a command","ctrl+p","/commands"),
+        ("Check Lean setup","ctrl+x s","/status"),
+        ("Browse problems","ctrl+b","/browse"),
+        ("Insert a problem","@","/problems"),
+        ("Insert a Lean file","/files","/files"),
+        ("Review a whole Lean file","ctrl+x o","/open"),
+        ("Add a new line","ctrl+j",""),
+        ("Insert ∀, ℕ or →","\\forall, \\nat, \\to + tab",""),
+        ("Select text","shift + arrows",""),
+        ("Copy selected draft text","ctrl+c",""),
+        ("Undo or redo a draft edit","ctrl+z / ctrl+y",""),
+        ("Move by word","ctrl + ← →",""),
+        ("Delete previous word","ctrl+w",""),
+        ("Clear draft","ctrl+u",""),
+        ("Search input history","ctrl+r","/history"),
+        ("Stash a draft","/stash","/stash"),
+        ("Restore a draft","/stashes","/stashes"),
+        ("Edit externally","ctrl+x e","/editor"),
+        ("Select a saved session","ctrl+x l","/sessions"),
+        ("Start a new session","ctrl+x n",""),
+        ("Open pinned or recent","ctrl+x 1…9",""),
+        ("Pin in sessions or models","ctrl+f",""),
+        ("Cycle saved models","f2",""),
+        ("Search messages","ctrl+f","/find"),
+        ("Jump to a message","ctrl+x g","/timeline"),
+        ("Inspect proof steps","ctrl+x w","/trace"),
+        ("Read verification evidence","ctrl+x v","/evidence"),
+        ("Preview changes","ctrl+x d","/diff"),
+        ("Try the last tactic on a goal","ctrl+x i",""),
+        ("Save a fresh proof record","/certificate FILE",""),
+        ("Review queue","ctrl+x z","/queue"),
+        ("Fork a chat","ctrl+x k","/fork-chat"),
+        ("Undo or redo chat","ctrl+x u / r",""),
+        ("Export visible conversation","ctrl+x x","/transcript"),
+        ("Copy the last reply","ctrl+x y",""),
+        ("Select a theme","ctrl+t","/theme"),
+        ("Toggle sidebar","ctrl+x b","/sidebar"),
+        ("Scroll / return to latest","pgup, pgdn, end",""),
+        ("Interrupt current work","esc twice",""),
+        ("Redraw the screen","ctrl+l",""),
+        ("Quit","ctrl+d",""),
+    ] {
+        rows.push(Choice { title:title.clone(),value:value.clone(),hint:hint.clone() })
+    }
+    rows
+}

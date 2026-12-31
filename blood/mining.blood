@@ -1,0 +1,104 @@
+namespace prover
+
+priv fn version_tag(name: str) -> str {
+    for i in 0..name.len() {
+        if name.byte(i) != 118 { continue }
+        let at = i+1
+        let parts = 0u64
+        while parts < 3 {
+            let start = at
+            while at < name.len() && std.text.is_ascii_digit(name.byte(at)) { at += 1 }
+            if start == at { break }
+            parts += 1
+            if parts == 3 { return name[i..at].clone() }
+            if at == name.len() || name.byte(at) != 46 { break }
+            at += 1
+        }
+    }
+    ""
+}
+
+priv fn mined_record(row: std.json.Value) -> std.json.Value {
+    let name = text(row, "name")
+    if name.is_empty() { name = text(row, "declName") }
+    let kind = text(row, "kind")
+    if kind.is_empty() { kind = text(row, "declKind") }
+    if !kind.is_empty() && kind != "theorem" && kind != "lemma" && kind != "example" { return .Null }
+    let header = text(row, "signature").trim()
+    if header.is_empty() { header = text(row, "type").trim() }
+    let proof = text(row, "proof")
+    if proof.is_empty() { proof = text(row, "tactics") }
+    let script = dedent(proof)
+    if script.is_empty() || script == "prover_finish" || script == "prover_search" { return .Null }
+    if (try header.strip_suffix("by")) is .Ok(prefix) && prefix.trim_end().ends_with(":=") { header = prefix.trim_end() }
+    if (try header.strip_suffix(":=")) is .Ok(prefix) { header = prefix.trim_end() }
+    if header.is_empty() { return .Null }
+    object([("id", string("mined_$name")), ("difficulty", string("mined")),
+            ("statement", string("$header := by\n$script")), ("tactic", string(script))])
+}
+
+priv fn mine_corpus(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let root = if has(cli, "lean-dir") { absolute(opt(cli, "lean-dir"))? } else { bundled()? }
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${env("HOME")}/.local/share"
+    let binary = opt(cli, "binary", std.sys.Env.var_non_empty("PROVER_LEAN_EXTRACT") ?? "$data/prover/bin/lean_extract")
+    if !exists(binary) { fail problem("lean_extract not found at $binary") }
+    let pin = read("$root/lean-toolchain")?.trim()
+    let version = pin.strip_prefix("leanprover/lean4:") ?? pin.clone()
+    let tag = if version.starts_with("v") { version.clone() } else { "v$version" }
+    if version_tag(tag).is_empty() || tag.contains("/") || tag.contains("..") { fail problem("invalid Lean version") }
+    let binary_tag = version_tag(std.path.file_name(binary) ?? "")
+    if !binary_tag.is_empty() && binary_tag != tag {
+        fail problem("binary targets Lean ${binary_tag[1..binary_tag.len()]} but project pins $tag")
+    }
+    let elan = std.sys.Env.var_non_empty("ELAN_HOME") ?? "${env("HOME")}/.elan"
+    let library = "$elan/toolchains/leanprover--lean4---$tag/lib/lean"
+    if !exists(library) { fail problem("toolchain $tag not installed") }
+    let jobs = numeric(cli, "jobs", 4, 256)?
+    let seconds = numeric(cli, "timeout", 3600)?
+    let output = opt(cli, "out", "/tmp/prover-mined")
+    mkdir(output)?
+    let dir = absolute(output)?
+    let args: Vec<str> = ["--output", dir.clone(), "--jobs", "$jobs", "--source-root", root.clone()]
+    for name in repeated(cli, "modules") {
+        if name.starts_with("-") || !simple_query(name) { fail problem("invalid module name") }
+        args.append_move(["--modules", name.clone()])
+    }
+    let vars = child_environment()
+    let old = env("LD_LIBRARY_PATH")
+    vars.insert("LD_LIBRARY_PATH", if old.is_empty() { library.clone() } else { "$library:$old" })
+    let process = run_process(root, vars, absolute(binary)?, args, seconds)?
+    if !succeeded(process) { fail problem("lean_extract failed: ${process.stderr.trim()}") }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail problem("cannot list $dir") }
+    let paths = ["$dir/${file.name}" for file in entries if file.kind is .File && file.name.ends_with(".jsonl")]
+    paths.sort()
+    put_line("${paths.len()} extraction file(s): ${std.text.join(paths, ", ")}")?
+    if has(cli, "append-corpus") {
+        let corpus = corpus_location(root)
+        let rows: Vec<std.json.Value> = []
+        for file in paths {
+            distinct_paths(file, corpus)?
+            for line in read(file)?.lines() {
+                let .Ok(row) = (try parse(line)) else { continue }
+                let item = mined_record(row)
+                if !item.is_null() { rows.push(move item) }
+            }
+        }
+        mkdir(parent(corpus))?
+        may_read(parent(root), corpus)?
+        may_write(corpus)?
+        let added = append_corpus(corpus, rows)?
+        put_line("appended $added/${rows.len()} new rows to $corpus")?
+    }
+    0
+}
+
+test "extractor tags, proof filtering and indented tactic normalization" {
+    assert version_tag("lean_extract-v4.33.0-x86_64") == "v4.33.0"
+    assert version_tag("v4.3") == ""
+    let rec = parse(r#"{"declName":"p","declKind":"lemma","type":"lemma p : True :=  by ","tactics":"\n   first\n     | trivial\n "}"#)?
+    let row = mined_record(rec)
+    assert text(row, "id") == "mined_p"
+    assert text(row, "statement") == "lemma p : True := by\nfirst\n  | trivial"
+    assert mined_record(merged(rec, object([("kind", string("def"))]))).is_null()
+    assert mined_record(merged(rec, object([("proof", string("prover_finish"))]))).is_null()
+}

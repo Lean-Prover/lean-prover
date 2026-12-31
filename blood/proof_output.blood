@@ -1,0 +1,125 @@
+namespace prover
+
+priv struct ProofOutput { path: str, inode: u64, device: u64 }
+
+// Match Python's problem suffix so either implementation can recover reports.
+priv fn session_suffix(id: str) -> str {
+    let out = ""
+    let at = 0u64
+    let n = 0u64
+    let gap = false
+    while at < id.len() && n < 40 {
+        let ch = std.text.decode_char(id, at)
+        if std.text.is_alphanumeric(ch.c) || ch.c == 95 {
+            if !out.is_empty() || ch.c != 95 { out.push(id[at..at+ch.len]) }
+            n += 1
+            gap = false
+        } else if !gap {
+            if !out.is_empty() { out.push("_") }
+            n += 1
+            gap = true
+        }
+        at += ch.len
+    }
+    while out.ends_with("_") { out = out[0..out.len()-1].clone() }
+    out
+}
+
+priv fn begin_transcript(id: str = "proof") -> ProofOutput needs { Runtime } fails { Problem } {
+    let dir = sessions_dir()
+    mkdir(dir)?
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "").replace("-", "").replace("T", "-")
+    let (_, seed) = std.sys.Fs.temp_seed("session")
+    let suffix = session_suffix(id)
+    let path = "$dir/${stamp[0..15]}-$seed-${if suffix.is_empty() { "proof" } else { suffix }}.jsonl"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd)?
+        ProofOutput { path, inode: stat.inode, device: stat.dev }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot create proof session in $dir"),
+    }
+}
+
+priv fn write_tail(fd: std.os.Fd, offset: u64, data: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(data)
+    let pos = 0u64
+    while pos < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, offset+pos, bytes.view_range(pos, bytes.len()))?
+        if n == 0 { fail problem("short write to proof log") }
+        pos += n
+    }
+}
+
+// Keep completed events available during slow proof checks and model calls.
+// Reopen the same private inode and never follow a replacement symlink.
+priv fn append_transcript(output: ProofOutput, data: str) needs { std.sys.Fs } fails { Problem } {
+    try {
+        let fd = std.sys.Fs.open(output.path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is .File) || stat.inode != output.inode || stat.dev != output.device || stat.nlink != 1 {
+            fail problem("proof transcript was replaced")
+        }
+        write_tail(fd, stat.len, data)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot append to proof transcript"),
+        _ => ?
+    }
+}
+
+priv fn stamp_events(mut events: Vec<std.json.Value>) -> u64 needs { std.sys.Clock } {
+    let pos = events.len()
+    while pos > 0 && !has_key(events[pos-1], "t") { pos -= 1 }
+    let now = std.sys.Clock.wall().ns.to_f64()/1000000000.0
+    for i in pos..events.len() {
+        events[i] = merged(events[i], object([("t", std.json.Value.from_f64(now))]))
+    }
+    pos
+}
+
+priv fn publish_events(mut events: Vec<std.json.Value>, opts: Options, signals: RunSignals) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let pos = stamp_events(mut events)
+    if signals.trace.is_some() { send_trace(events,pos,signals) }
+    if pos == events.len() || (!opts.stream && opts.transcript.is_none()) { return }
+    let text = ""
+    for i in pos..events.len() { text.push("${events[i].encode()}\n") }
+    if opts.transcript is .Some(output) {
+        if (try append_transcript(output, text)).is_err() { std.sys.Stdio.eprintln("could not save proof events") }
+    }
+    if opts.stream { std.sys.Stdio.write_out_no_sigpipe(text) ?? () }
+}
+
+priv fn index_run(run: Run) needs { Runtime } {
+    if run.session.is_empty() { return }
+    if (try update_index(run.session, run.events)).is_err() {
+        std.sys.Stdio.eprintln("session saved, but the index could not be updated")
+    }
+}
+
+priv fn attempts_used(events: Vec<std.json.Value>, opts: Options) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let pass = 0u64
+    let totals = UsageTotals {}
+    for event in events {
+        let kind = text(event, "event")
+        if kind != "llm_response" && kind != "llm_error" && kind != "plan" && kind != "plan_helper" { continue }
+        let current = std.num.max(1u64, count(event, "pass"))
+        if current != pass && pass > 0 {
+            rows.push(attempt_row(opts, totals))
+            totals = UsageTotals {}
+        }
+        pass = current
+        add_usage(mut totals, event)
+    }
+    if pass > 0 { rows.push(attempt_row(opts, totals)) }
+    rows
+}
+
+priv fn attempt_row(opts: Options, totals: UsageTotals) -> std.json.Value {
+    merged(route_details(opts), object([("prompt_tokens", number(totals.input)), ("completion_tokens", number(totals.output)),
+        ("tokens", number(totals.tokens)), ("model_calls", number(totals.calls)), ("cost_usd", aggregate_price(totals)),
+        ("pricing_status", string(totals.status))]))
+}

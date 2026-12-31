@@ -1,0 +1,117 @@
+namespace prover
+
+priv fn fixture() -> Module fails { Problem } {
+    decode<Module>(parse(r#"{"constants":[
+        {"name":"goal","kind":"theorem","line":2,"levels":0,"parts":[],"shape":"",
+         "type":{"text":"x = 1","used":["x"]},"value":null,"hole":false,"axioms":["propext"]},
+        {"name":"x","kind":"def","line":null,"levels":0,"parts":[],"shape":"",
+         "type":{"text":"Nat","used":[]},"value":{"text":"1","used":["x"]},"hole":false,"axioms":[]}
+    ],"imports":["Init"],"axioms":["propext"]}"#)?)?
+}
+
+test "check traverses generated definitions and terminates on cycles" {
+    let original = fixture()?
+    let candidate = fixture()?
+    let findings: Vec<Finding> = []
+    compare_modules(original, candidate, mut findings)?
+    assert findings.is_empty()
+    candidate.constants[1].value = .Some(Expression { text: "2", used: [] })
+    compare_modules(original, candidate, mut findings)?
+    assert findings.len() == 1 && findings[0].kind == "statement" && findings[0].name == "x"
+    candidate.constants.clear()
+    compare_modules(original, candidate, mut findings)?
+    assert findings.len() == 2 && findings[1].kind == "missing"
+}
+
+test "a hole inside a definition does not open its entire value" {
+    let spec = fixture()?
+    let candidate = fixture()?
+    spec.constants[1].line = .Some(1)
+    candidate.constants[1].line = .Some(1)
+    spec.constants[1].hole = true
+    spec.constants[1].axioms = ["sorryAx"]
+    spec.constants[1].value = .Some(Expression { text: "Nat.succ <gap>", used: [] })
+    candidate.constants[1].value = .Some(Expression { text: "0", used: [] })
+    let findings: Vec<Finding> = []
+    compare_modules(spec, candidate, mut findings)?
+    assert findings.len() == 1 && findings[0].kind == "statement" && findings[0].name == "x"
+    let partial = comparator_config(spec, standard_axioms(), false)?
+    assert field(partial, "definition_names").encode() == "[]"
+    let original = declaration_hash(spec)
+    spec.constants[1].value = .Some(Expression { text: "2 + <gap>", used: [] })
+    assert declaration_hash(spec) != original
+}
+
+test "only a written whole value placeholder permits a new answer" {
+    let spec = fixture()?
+    let candidate = fixture()?
+    spec.constants[1].line = .Some(1)
+    spec.constants[1].hole = true
+    spec.constants[1].open_value = true
+    spec.constants[1].axioms = ["sorryAx"]
+    spec.constants[1].value = .Some(Expression { text: "<gap>", used: [] })
+    candidate.constants[1].line = .Some(1)
+    let findings: Vec<Finding> = []
+    compare_modules(spec, candidate, mut findings)?
+    assert findings.is_empty()
+    let cfg = comparator_config(spec, standard_axioms(), false)?
+    assert field(cfg, "definition_names").encode() == r#"["x"]"#
+    spec.constants[1].signature.text = "Int"
+    compare_modules(spec, candidate, mut findings)?
+    assert findings.len() == 1 && findings[0].kind == "statement"
+    spec.constants[1].signature.text = "Nat"
+    spec.constants[1].line = .None
+    findings.clear()
+    compare_modules(spec, candidate, mut findings)?
+    assert findings.len() == 1 && findings[0].name == "x"
+    spec.constants[1].line = .Some(1)
+    spec.constants[1].value = .None
+    findings.clear()
+    compare_modules(spec, candidate, mut findings)?
+    assert findings.len() == 1 && findings[0].name == "x"
+}
+
+test "audit distinguishes sorry, dependent theorems and hidden assumptions" {
+    let target = fixture()?
+    let report = Report { file: "Sample.lean", receipt: object([]) }
+    target.constants[0].axioms = ["sorryAx", "Classical.choice"]
+    target.axioms = ["sorryAx", "Lean.trustCompiler"]
+    audit(target, .None, mut report)?
+    assert report.findings.len() == 2
+    assert report.findings[0].kind == "unfinished"
+    assert report.findings[1].kind == "axiom"
+    target.constants[0].hole = true
+    report.findings.clear()
+    audit(target, .None, mut report)?
+    assert report.findings[0].kind == "gap"
+    assert field(encode(report), "replayed").is_null()
+}
+
+test "malformed module is never a successful audit" {
+    let result = try decode<Module>(object([]))
+    assert result.is_err()
+}
+
+test "a partial preview retains only gaps in the original declarations" {
+    let spec = fixture()?
+    spec.constants[0].hole = true
+    spec.constants[0].axioms = ["sorryAx"]
+    spec.axioms = ["sorryAx","unapproved"]
+    let candidate = spec.clone()
+    candidate.axioms = ["sorryAx"]
+    let report = Report { file:"partial.lean",receipt:object([]) }
+    audit(candidate,.Some(spec.clone()),mut report,true)?
+    assert report.findings.is_empty() && !report.allowed_axioms.contains("unapproved")
+    candidate.constants[0].axioms.push("unapproved")
+    audit(candidate,.Some(spec),mut report,true)?
+    assert report.findings[0].kind == "axiom"
+}
+
+test "a safe target cannot be accompanied by an unsafe definition" {
+    let target = fixture()?
+    target.constants[1].line = .Some(1)
+    target.constants[1].shape = "unsafe or partial"
+    let report = Report { file:"unsafe.lean",receipt:object([]) }
+    audit(target,.None,mut report)?
+    assert report.findings[0].kind == "unsafe"
+}

@@ -31,7 +31,7 @@ prover project Demo --fill --workers 2 --check-merged --max-model-calls 0 --offl
 prover review --project prover-project.json --dependents
 ```
 
-The preview leaves the source files intact. To approve the changes to this demo, append `--apply` to the review command, then run `lake build`. Use `prover tui --offline --no-model` for the terminal interface. For a coding agent, `prover connect mcp --offline` prints a launch configuration. The project and its build scripts must be trusted.
+The preview leaves the source files intact. To approve the changes to this demo, append `--apply` to the review command, then run `lake build`. Use `PROVER_OFFLINE=1 PROVER_NO_MODEL=1 prover` for the terminal interface. For a coding agent, `prover connect mcp --offline` prints a launch configuration. The project and its build scripts must be trusted.
 
 ## Use the other packages
 

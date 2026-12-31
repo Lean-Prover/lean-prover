@@ -1,0 +1,43 @@
+// The local dashboard only needs the public origin, API kind and an opaque
+// endpoint fingerprint. It never receives credentials or request headers.
+namespace prover
+
+priv fn require_endpoint(cli: Cli, r: Route) fails { Problem } {
+    if has(cli, "expect-endpoint") && opt(cli, "expect-endpoint") != endpoint_scope(r) {
+        fail problem("endpoint changed. Refresh the provider list")
+    }
+}
+
+priv fn local_status() -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let store = config_object("${configuration()}/models.json")?
+    let active = text(store, "active")
+    let profiles = elements(store.get("profiles") ?? array([]))?
+    let saved = std.json.Value.Null
+    let routes: Vec<std.json.Value> = []
+    let rows: Vec<std.json.Value> = []
+    let rules = saved_routes()?
+    for r in local_candidates()? {
+        let row = merged(public_route(r), object([("scope", string(endpoint_scope(r)))]))
+        rows.push(row.clone())
+        if !active.is_empty() && profiles.any({ p => text(p, "name") == active && text(p, "provider") == r.name }) {
+            saved = object([("provider", string(r.name)), ("model", string(active))])
+        }
+        for rule in rules { if text(rule, "provider") == r.name { routes.push(rule.clone()) } }
+    }
+    object([("format", string("lean-prover-local/v1")), ("providers", array(move rows)),
+            ("active", saved), ("routes", array(move routes)), ("tasks", encode(route_tasks()))])
+}
+
+priv fn provider_status(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let status = local_status()?
+    if has(cli, "json") { put_line(status.encode())?; return 0 }
+    let active = field(status, "active")
+    if active.is_object() { put_line("Local default  ${text(active, "provider")}  ${text(active, "model")}")? }
+    else { put_line("No local model saved as default.")? }
+    for r in elements(field(status, "providers"))? { put_line("${text(r, "name")}  ${text(r, "origin")}")? }
+    for row in elements(field(status, "routes"))? {
+        let status = if flag(row, "current") { "" } else { "  review required" }
+        put_line("${text(row, "task")}  ${text(row, "provider")}  ${text(row, "model")}$status")?
+    }
+    0
+}

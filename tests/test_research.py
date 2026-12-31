@@ -49,12 +49,33 @@ def test_revisions_propagate_and_no_changes_on_plan():
     assert run("--plan") == 0 and not Path("prover-project.json").exists()
 
 
-def test_resume_rechecks_cached_proofs(monkeypatch):
+@pytest.fixture
+def proof_reply(scripted_audit):
+    from agent import mcp, prover_loop, validate
+
+    def answer(name, args):
+        statement = args["statement"]
+        if name == "validate_proof":
+            proof = args["lean_code"]
+            report = scripted_audit(statement, validate.validation_source(proof))
+            return {"ok": True, "result": {"ok": True, "verified": True, "check": report,
+                                          "statement_sha256": research.digest(statement),
+                                          "input_sha256": research.digest(proof)}}
+        assert name == "prove_theorem"
+        proof = statement + " := by\n  trivial"
+        check = scripted_audit(statement, proof)
+        run = prover_loop.Result(statement, True, 0, 0.1, proof=proof, check=check)
+        return {"ok": True, "result": mcp._result_json(run, statement)}
+
+    return answer
+
+
+def test_resume_rechecks_cached_proofs(monkeypatch, proof_reply):
     calls = []
 
     def call(name, args, **kw):
         calls.append(name)
-        return {"ok": True, "result": {"ok": True, "outcome": "verified", "proof": "by trivial"}}
+        return proof_reply(name, args)
 
     monkeypatch.setattr(sdk, "call", call)
     plan(B, A)
@@ -94,14 +115,17 @@ def test_splits_separate_projects_and_duplicate_statements():
         research.tasks_for(plan({**A, "split": "evaluation"}, {**A, "id": "more", "split": "train"}))
 
 
-def test_trace_export_requires_explicit_split_and_replay(monkeypatch):
+def test_trace_export_requires_explicit_split_and_replay(monkeypatch, scripted_report):
     Path("A.lean").write_text("theorem a : True := by trivial")
     proof = {"name": "a", "finished": True, "rows": [{"goals": ["True"]}, {"goals": [], "line": 1, "code": "trivial"}]}
 
     def call(name, args, **kw):
         if name == "proof_steps":
             return {"ok": True, "result": {"proofs": [proof]}}
-        return {"ok": True, "result": {"ok": True, "replayed": True, "receipt": {"lean": "4", "packages": {}}}}
+        assert name == "review_patch"
+        check = scripted_report(research.digest(args["source"]), args["base_sha256"], "a")
+        check.receipt = {"lean": "4", "packages": {}}
+        return {"ok": True, "result": {"ok": True, "check": check.as_dict()}}
 
     monkeypatch.setattr(sdk, "call", call)
     plan({"id": "a", "path": "A.lean"})
@@ -148,7 +172,7 @@ def test_paused_then_cancel_one_and_resume(monkeypatch):
         run("--resume", *options)
 
 
-def test_resume_rechecks_file_candidate(monkeypatch):
+def test_resume_rechecks_file_candidate(monkeypatch, scripted_report):
     Path("A.lean").write_text("theorem a : True := by sorry")
     plan({"id": "a", "path": "A.lean"})
     calls = []
@@ -157,7 +181,8 @@ def test_resume_rechecks_file_candidate(monkeypatch):
         calls.append(name)
         if name == "fill_gaps":
             return {"ok": True, "result": {"source": "theorem a : True := by trivial"}}
-        return {"ok": True, "result": {**args, "ok": True, "check": {"ok": True}}}
+        report = scripted_report(research.digest(args["source"]), args["base_sha256"], "a").as_dict()
+        return {"ok": True, "result": {**args, "ok": True, "check": report}}
 
     monkeypatch.setattr(sdk, "call", call)
     assert run("--fill") == 0
@@ -166,13 +191,13 @@ def test_resume_rechecks_file_candidate(monkeypatch):
     assert read()[0]["resumed"]
 
 
-def test_pausing_a_resume_keeps_saved_text_for_fresh_review(monkeypatch):
+def test_pausing_a_resume_keeps_saved_text_for_fresh_review(monkeypatch, proof_reply):
     plan(A)
     calls = []
 
     def respond(name, args, **kw):
         calls.append(name)
-        return {"ok": True, "result": {"outcome": "verified", "proof": "by trivial", "ok": True}}
+        return proof_reply(name, args)
 
     monkeypatch.setattr(sdk, "call", respond)
     assert run() == 0
@@ -192,7 +217,8 @@ def test_model_fill_requires_explicit_use_and_reports_metering(monkeypatch):
             assert args["use_model"]
             return {"ok": True, "result": {"model_calls": 2, "cost_usd": None, "tokens": 9,
                                           "pricing_status": "unknown_price"}}
-        return {"ok": True, "result": {"ok": False}}
+        assert name == "review_patch"
+        return {"ok": True, "result": {"ok": False, "check": {"ok": False}}}
 
     monkeypatch.setattr(sdk, "call", call)
     monkeypatch.setenv("PROVER_NO_MODEL", "1")
@@ -204,7 +230,7 @@ def test_model_fill_requires_explicit_use_and_reports_metering(monkeypatch):
     assert (doc["model_calls"], doc["total_tokens"], doc["total_cost_usd"]) == (2, 9, None)
 
 
-def test_evaluation_suppresses_retrieval_growth_and_resume_per_worker(monkeypatch):
+def test_evaluation_suppresses_retrieval_growth_and_resume_per_worker(monkeypatch, proof_reply):
     from agent import retrieval
 
     monkeypatch.setenv("PROVER_EMBED", "1")
@@ -219,7 +245,7 @@ def test_evaluation_suppresses_retrieval_growth_and_resume_per_worker(monkeypatc
             assert not retrieval.corpus_append(Path.cwd(), A["statement"], "trivial")
         else:
             assert retrieval.enabled()
-        return {"ok": True, "result": {"ok": True, "outcome": "verified", "proof": "by trivial"}}
+        return proof_reply(name, args)
 
     monkeypatch.setattr(sdk, "call", call)
     plan({**A, "split": "evaluation"}, {**B, "depends_on": []})
@@ -229,7 +255,7 @@ def test_evaluation_suppresses_retrieval_growth_and_resume_per_worker(monkeypatc
     assert json.loads(Path("prover-project.json").read_text())["evaluation"]["outcomes"] == {"a": "verified"}
 
 
-def test_decompose_and_require_parent_replay(monkeypatch):
+def test_decompose_and_require_parent_replay(monkeypatch, proof_reply):
     statement = "theorem joint (n : Nat) : n = n ∧ n + 0 = n ∧ True"
     plan({**A, "statement": statement}, B)
     allow = False
@@ -237,11 +263,11 @@ def test_decompose_and_require_parent_replay(monkeypatch):
     def call(name, args, **kw):
         if name == "prove_theorem":
             assert args["statement"] != statement
-            return {"ok": True, "result": {"outcome": "verified", "proof": args["statement"] + " := by\n  trivial"}}
+            return proof_reply(name, args)
         assert name == "validate_proof"
         assert args["statement"] == statement and args["lean_code"].count("constructor") == 2
         assert "_part" not in args["lean_code"]
-        return {"ok": allow, "result": {"ok": allow}}
+        return proof_reply(name, args) if allow else {"ok": True, "result": {"ok": True}}
 
     monkeypatch.setattr(sdk, "call", call)
     assert run("--decompose") == 1
@@ -272,3 +298,47 @@ def test_merge_conflict_prevents_complete_status(monkeypatch):
     assert run("--fill", "--check-merged") == 1
     result = json.loads(Path("prover-project.json").read_text())
     assert not result["complete"] and result["merged"]["error"] == "modified importer"
+
+def test_diagnostic_success_is_not_a_verified_project(monkeypatch):
+    Path("A.lean").write_text("theorem a : True := trivial")
+    plan({"id": "a", "path": "A.lean"})
+    monkeypatch.setattr(sdk, "call", lambda *a, **k: {
+        "ok": True, "result": {"check": {"ok": True, "replayed": True, "findings": []}}})
+    assert run() == 1
+    assert read()[0]["status"] == "unresolved"
+
+
+@pytest.mark.parametrize("drift", ["statement", "proof", "check", "reference_sha256", "verified", "targets", "refutation"])
+def test_reported_project_outcome_needs_the_exact_receipt(monkeypatch, proof_reply, drift):
+    plan(A, B)
+
+    def call(name, args, **kw):
+        reply = proof_reply(name, args)
+        result = reply["result"]
+        if drift == "targets":
+            result["check"]["targets"] = ["wrong"]
+        elif drift == "refutation":
+            result.update(outcome="refuted", proved=False, verified=False, proof="", refutation_check={"lean": "hint"})
+        else:
+            result.pop(drift)
+        return reply
+
+    monkeypatch.setattr(sdk, "call", call)
+    assert run() == 1
+    assert [item["status"] for item in read()] == ["unresolved", "blocked"]
+
+
+def test_resume_does_not_promote_a_diagnostic(monkeypatch, proof_reply):
+    plan(A)
+    calls = []
+
+    def call(name, args, **kw):
+        calls.append(name)
+        if name == "validate_proof":
+            return {"ok": True, "result": {"ok": True, "verified": True}}
+        return proof_reply(name, args)
+
+    monkeypatch.setattr(sdk, "call", call)
+    assert run() == run("--resume") == 0
+    assert calls == ["prove_theorem", "validate_proof", "prove_theorem"]
+    assert not read()[0].get("resumed") and read()[0]["check"]["replayed"]

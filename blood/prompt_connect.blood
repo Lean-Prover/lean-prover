@@ -1,0 +1,179 @@
+namespace prover
+
+priv struct EndpointForm {
+    step: u64 = 0, name: str = "", url: str = "", kind: u64 = 0, scope: str = "",
+}
+
+priv fn api_formats() -> Vec<str> { ["openai", "anthropic", "responses"] }
+
+priv fn edit_connection(mut ui: Screen, mut t: Terminal, key: Key, code: str) needs { Runtime } fails { Problem } {
+    let step = ui.prompt.form.step
+    if code == "Escape" || code == "Ctrl-C" {
+        ui.prompt.form = EndpointForm {}
+        input_line(mut ui,"")
+        show_provider_rows(mut ui)
+        return
+    }
+    ui.notice = ""
+    if code == "Ctrl-B" && step >= 2 && step <= 4 {
+        ui.prompt.form.step -= 1
+        let previous = if step == 2 { ui.prompt.form.name.clone() }
+                       else if step == 3 { ui.prompt.form.url.clone() } else { "" }
+        input_line(mut ui,previous)
+        return
+    }
+    if step == 3 && (code == "Tab" || code == "Down" || code == "Right" || code == "Up" || code == "Left" || code == "Shift-Tab") {
+        let reverse = code == "Up" || code == "Left" || code == "Shift-Tab"
+        ui.prompt.form.kind = (ui.prompt.form.kind+if reverse { 2u64 } else { 1u64 })%3
+        return
+    }
+    if code != "Enter" {
+        if step <= 2 || step == 5 {
+            if key.name == "Paste" && (key.value.trim().contains("\n") || key.value.len() > 2048) {
+                fail problem("paste one line, up to 2048 bytes")
+            }
+            if (key.name == "Text" || key.name == "Paste") && ui.line.len()+key.value.len() > 2048 {
+                fail problem("field too long")
+            }
+            if key.name == "Paste" { insert_at_cursor(mut ui,key.value.trim()) }
+            else { edit_key(mut ui,key) }
+        }
+        return
+    }
+    let value = ui.line.trim()
+    if step == 5 {
+        if t.disabled { fail problem("model access is disabled at launch") }
+        if (try provider_model(value)).is_err() { fail problem("enter one model ID without spaces") }
+        let form = ui.prompt.form.clone()
+        let r = provider_route(form.name,value,t.opts.offline)?
+        check_picker_endpoint(ui,r)?
+        if form.scope != endpoint_scope(r) { fail problem("provider changed. Reopen the model form") }
+        activate_provider(form.name,value)?
+        t.opts.route = .Some(Route { thinking:t.thinking.clone(),..r.clone() })
+        t.explicit_route = true
+        ui.prompt.form = EndpointForm {}
+        ui.focus = .Browse
+        screen_detail(mut ui)
+        let saved = std.mem.replace(mut ui.prompt.paused,Draft {})
+        restore_draft(mut ui,saved)
+        prompt_route_changed(mut ui,mut t,true)?
+        ui.notice = "Selected $value on ${form.name}   ·   No request sent"
+        return
+    }
+    if step == 1 {
+        provider_identifier(value)?
+        if presets().contains(value) || provider_names()?.contains(value) { fail problem("choose an unused endpoint name") }
+        ui.prompt.form.name = value.clone()
+        ui.prompt.form.step = 2
+    } else if step == 2 {
+        let kind = endpoint_kind("",value)?
+        let _ = normalized_base(value,kind,t.opts.offline)?
+        ui.prompt.form.kind = match kind { "anthropic" => 1, "openai_responses" => 2, _ => 0 }
+        ui.prompt.form.url = value.clone()
+        ui.prompt.form.step = 3
+    } else {
+        let form = ui.prompt.form.clone()
+        let kind = api_formats()[form.kind]
+        let cli = parse_cli(["providers", "add", form.name.clone(), "--kind", kind.clone(), "--url", form.url.clone()])?
+        let entry = endpoint_entry(cli,t.opts.offline)?
+        if step == 3 {
+            let _ = provider_route(form.name,"",t.opts.offline,entry)?
+            ui.prompt.form.step = 4
+        } else {
+            save_endpoint(entry)?
+            ui.provider = form.name.clone()
+            ui.prompt.form = EndpointForm {}
+            screen_providers(mut ui,t)?
+            ui.notice = "Saved ${form.name}. Press s for a key, Enter to list models, or i for an ID."
+        }
+    }
+    input_line(mut ui,"")
+}
+
+priv fn draw_connection(mut frame: PromptCanvas, ui: Screen, t: Terminal) {
+    let box = ui.prompt.form
+    let width = std.num.min(if ui.cols < 46 { ui.cols } else { ui.cols-4 },74u64)
+    let inner = width-4
+    let h = std.num.min(if ui.rows > 14 { ui.rows-2 } else { ui.rows },13u64)
+    let top = (ui.rows-h)/2+1
+    let left = (ui.cols-width)/2+1
+    let x = left+2
+    let manual = box.step == 5
+    let edit = box.step <= 2 || manual
+    for i in 0..h { draw(mut frame,ui,t,top+i,left,width,"sidebar","") }
+    let y = if h >= 11 { top+1 } else { top }
+    let title = if manual { "Choose a model   /   ${provider_name(box.name)}" }
+                else { "Connect provider   ${box.step} / 4" }
+    draw(mut frame,ui,t,y,x,inner-5,"label",title)
+    link_label(mut frame,ui,t,y,x+inner-3,3,"subtle","esc","Escape")
+    if h >= 12 && !manual {
+        let w = inner/4
+        for i in 0..4u64 { draw(mut frame,ui,t,y+1,x+i*w,w-1,if i < box.step { "section" } else { "rail" },"━".repeat(w-1)) }
+    }
+    let start = if h >= 12 { y+3 } else { y+2 }
+    let field = match box.step {
+        1 => "Endpoint name", 2 => "API base URL   /   ${box.name}", 3 => "API format",
+        4 => "Save this endpoint?", _ => "Model ID",
+    }
+    draw(mut frame,ui,t,start,x,inner,"section",field)
+    let line = if manual { "Type the exact model ID" } else if box.step == 1 { "e.g. local-llm" }
+               else if t.opts.offline { "http://127.0.0.1:8000/v1" } else { "https://example.org/v1" }
+    if edit {
+        let (value,offset) = screen_input(ui,inner-2)
+        let tone = if ui.line.is_empty() { "dim" } else { "prompt" }
+        if !ui.line.is_empty() { line = value.clone() }
+        draw(mut frame,ui,t,start+1,x,inner,tone," $line")
+        frame.cursor.push("\x1b[${start+1};${x+1+offset}H\x1b[?25h")
+        if manual { draw(mut frame,ui,t,start+2,x,inner,"subtle",box.url) }
+    } else {
+        let kind = ["OpenAI Chat Completions","Anthropic Messages","OpenAI Responses"][box.kind].clone()
+        if box.step == 3 {
+            draw(mut frame,ui,t,start+1,x,inner,"selected"," ‹  $kind")
+            draw(mut frame,ui,t,start+1,x+inner-2,2,"selected","›")
+            click_area(mut frame,start+1,x,inner/2,"Left")
+            click_area(mut frame,start+1,x+inner/2,inner-inner/2,"Right")
+        } else { draw(mut frame,ui,t,start+1,x,inner,"prompt"," ${box.name}  ·  $kind") }
+        draw(mut frame,ui,t,start+2,x,inner,"subtle",box.url)
+    }
+    let hint = match box.step {
+        1 => "Use letters, numbers, dots, hyphens or underscores.",
+        2 => if t.opts.offline { "Use a loopback address. Add the API key separately." }
+             else { "Use local HTTP or HTTPS. Add the API key separately." },
+        3 => "Use ← and → to choose the format your server expects.",
+        4 => "Saves the endpoint locally. No requests are sent.",
+        _ => "Saves this model as the default without sending a request.",
+    }
+    let keys = if manual { "enter use model" } else if box.step == 4 { "enter save" } else { "enter next" }
+    if box.step > 1 && !manual && inner >= 46 { keys.push("    ctrl+b previous") }
+    keys.push("    esc cancel")
+    let footer = top+h-if h >= 11 { 2u64 } else { 1u64 }
+    let info = if h >= 12 { footer-3 } else { footer-2 }
+    let lines = screen_lines(if !ui.notice.is_empty() { ui.notice.clone() } else { hint.clone() },inner,true)
+    for i in 0..std.num.min(lines.len(),footer-info) {
+        draw(mut frame,ui,t,info+i,x,inner,if ui.notice.starts_with("Error:") { "failed" } else { "subtle" },lines[i])
+    }
+    draw(mut frame,ui,t,footer,x,inner,"section",keys)
+}
+
+priv fn matching_providers(ui: Screen) -> Vec<u64> {
+    let filter = ui.prompt.filter.lower()
+    [i for i in 0..ui.provider_rows.len() if filter.is_empty() || ui.provider_rows[i].lower().contains(filter)]
+}
+
+priv fn provider_search(mut ui: Screen, key: Key, code: str) {
+    if code == "Escape" || code == "Ctrl-C" {
+        ui.prompt.filtering = false
+        ui.prompt.filter = ""
+        show_provider_rows(mut ui)
+        return
+    }
+    if code == "Enter" {
+        ui.prompt.filtering = false
+        if matching_providers(ui).is_empty() { ui.prompt.filter = "" }
+    } else if code == "Up" || code == "Down" { move_provider(mut ui,code) }
+    else {
+        ui.prompt.filter = search_input(ui.prompt.filter,key)
+        ui.profile = matching_providers(ui).get(0) ?? 0
+    }
+    show_provider_rows(mut ui)
+}

@@ -1,0 +1,293 @@
+namespace prover
+
+priv fn inline_check(value: str) -> (str, str) fails { Problem } {
+    let statement = value.trim()
+    if statement.starts_with("example ") { statement = "theorem prover_example ${statement[8..statement.len()]}" }
+    if !statement.starts_with("theorem ") && !statement.starts_with("lemma ") {
+        fail problem("paste one theorem, lemma or example with a := by proof")
+    }
+    if [w.start for w in tokens(statement) if proof_declaration(w)].len() != 1 {
+        fail problem("check one declaration at a time")
+    }
+    let sig = signature(statement)?
+    let prefix = sig.strip_suffix(" := by") ?? fail problem("expected a Lean statement")
+    let rest = statement.strip_prefix(prefix) ?? fail problem("read the statement before checking")
+    let assignment = rest.trim().strip_prefix(":=") ?? fail problem("add a := by proof or switch to Prove")
+    let body = assignment.trim()
+    if !body.starts_with("by ") && !body.starts_with("by\n") { fail problem("expected a := by proof") }
+    let tactic = dedent_tactics(body[2..body.len()])
+    if tactic.is_empty() { fail problem("add a proof after by") }
+    (sig, tactic)
+}
+
+priv fn set_prompt_mode(mut ui: Screen, t: Terminal, mode: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if mode == "Chat" { ui.prompt.chat_route = chat_target(t)? }
+    else if mode != "Prove" && mode != "Check" { fail problem("choose Prove, Chat or Check") }
+    ui.prompt.mode = mode.clone()
+    ui.notice = ""
+}
+
+priv fn prompt_cycle(mut ui: Screen, t: Terminal, reverse: bool) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let mode = match ui.prompt.mode {
+        "Chat" => if reverse { "Prove" } else { "Check" },
+        "Check" => if reverse { "Chat" } else { "Prove" },
+        _ => if reverse { "Check" } else { "Chat" },
+    }
+    set_prompt_mode(mut ui,t,mode)?
+}
+
+priv fn submit_text(mut ui: Screen, t: Terminal, value: str, mode: str) needs { Runtime } fails { Problem } {
+    let s = clean_text(value)?
+    if s.is_empty() { fail problem("enter a goal or question") }
+    if mode == "Chat" { prepare_prompt_chat(mut ui,t,s)? }
+    else {
+        let opts = t.opts.clone()
+        let statement = s.clone()
+        if mode == "Check" {
+            let (_, tactic) = inline_check(s)?
+            opts.route = .None
+            opts.tactic = tactic.clone()
+            opts.tiered = false
+            if s.starts_with("example ") { statement = "theorem prover_example ${s[8..s.len()]}" }
+        } else if (try signature(s)).is_err() { statement = signature(s, true)? }
+        let row = object([("id",string("proof")),("statement",string(statement))])
+        enqueue_proof(mut ui, row, opts, mode)
+    }
+    // A chat title belongs to the first completed exchange.
+    post(mut ui, "You  ·  $mode", s, "body", true, "", mode != "Chat")
+    ui.prompt.offset = 0
+}
+
+priv fn copy_answer(mut ui: Screen) needs { std.sys.Stdio } fails { Problem } {
+    let value = ui.prompt.clipboard.clone()
+    terminal_copy(mut ui,value)?
+}
+
+priv fn terminal_copy(mut ui: Screen, value: str) needs { std.sys.Stdio } fails { Problem } {
+    let content = std.text.into_bytes(value.clone())
+    if content.is_empty() { fail problem("no answer to copy") }
+    if content.len() > 100000 { fail problem("reply too large for terminal clipboard") }
+    let encoded = std.enc.base64_str(content.view_of(), .Standard)
+    if (try std.sys.Stdio.write_out("\x1b]52;c;$encoded\x07")).is_err() { fail problem("terminal clipboard failed") }
+    ui.notice = "Sent clipboard request to the terminal"
+}
+
+priv fn stash_prompt(mut ui: Screen) fails { Problem } {
+    if ui.line.trim().is_empty() { fail problem("write a prompt first. Use Ctrl-P then Stash") }
+    if ui.prompt.stash.len() == 20 { fail problem("restore a draft first. 20 stashed prompts") }
+    ui.prompt.stash.push(current_draft(ui))
+    input_line(mut ui, "")
+    ui.notice = "Prompt stashed. Use /stashes to restore it"
+}
+
+priv fn prompt_manager(mut ui: Screen, t: Terminal, name: str) needs { Runtime } fails { Problem } {
+    let saved = current_draft(ui)
+    if name == "/profiles" { screen_profiles(mut ui,true)? }
+    else {
+        screen_providers(mut ui,t)?
+        if name == "/detect" {
+            // Detect is also available via d inside the provider dialog.
+            if t.disabled { ui.focus = .Browse; fail problem("model access is disabled at launch") }
+        }
+    }
+    ui.prompt.paused = saved
+    input_line(mut ui,"")
+}
+
+priv fn prompt_route_changed(mut ui: Screen, mut t: Terminal, explicit: bool) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if explicit { t.explicit_route = true }
+    ui.prompt.chat_route = chat_target(t)?
+}
+
+priv fn prompt_command(mut ui: Screen, mut t: Terminal, input: str) needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let (verb,args) = split_arg(input)
+    let name = canonical_command(verb)
+    if name == "/open" {
+        if args.is_empty() { return open_picker(mut ui,t,"Open Lean file")? }
+        return open_source(mut ui,args)?
+    }
+    if name == "/transcript" {
+        if args.is_empty() { return open_picker(mut ui,t,"Export conversation")? }
+        return save_transcript(mut ui,args)?
+    }
+    if name == "/name" && ui.prompt.mode == "Chat" { return rename_chat(mut ui,args)? }
+    if name == "/fork-chat" || (name == "/fork" && ui.prompt.mode == "Chat" && ui.prompt.chat.is_some()) {
+        if args.is_empty() { return open_picker(mut ui,t,"Fork chat")? }
+        return change_chat(mut ui,t,"fork",args)?
+    }
+    if args.is_empty() {
+        let picker = match name {
+            "/commands" => "Commands", "/sessions" => "Sessions", "/models" => "Models",
+            "/theme" | "/themes" => "Themes", "/thinking" => "Thinking", "/queue" => "Queue",
+            "/timeline" => "Timeline", "/find" => "Find", "/stashes" => "Stashed prompts",
+            "/history" => "History", "/mode" => "Mode", "/files" => "Lean files", "/problems" => "Problems",
+            _ => "",
+        }
+        if !picker.is_empty() { return open_picker(mut ui,t,picker)? }
+        match name {
+            "/browse" => { prompt_switch(mut ui); return },
+            "/example" => return sample_draft(mut ui)?,
+            "/profiles" | "/connect" | "/providers" | "/detect" => {
+                prompt_manager(mut ui,t,name)?
+                if name == "/detect" { provider_key_event(mut ui,mut t,"d")? }
+                return
+            },
+            "/chat" => return set_prompt_mode(mut ui,t,"Chat")?,
+            "/copy" => return copy_answer(mut ui)?,
+            "/diff" => return open_diff(mut ui)?,
+            "/undo" | "/redo" => return change_chat(mut ui,t,name[1..name.len()])?,
+            "/parent" | "/child" => return relative_chat(mut ui,t,name=="/parent")?,
+            "/status" => { inspect_tab(mut ui.prompt.inspector,"Status"); return },
+            "/trace" => { inspect_tab(mut ui.prompt.inspector,"Trace"); return },
+            "/evidence" => { inspect_tab(mut ui.prompt.inspector,"Evidence"); return },
+            "/verify" => return start_checker_test(mut ui)?,
+            "/editor" => { ui.external = "/editor"; return },
+            "/explain" => {
+                if ui.prompt.clipboard.is_empty() { fail problem("no answer to explain") }
+                set_prompt_mode(mut ui,t,"Chat")?
+                if !ui.line.is_empty() { stash_prompt(mut ui)? }
+                let body = excerpt(ui.prompt.clipboard,63000)
+                input_line(mut ui,"Explain this Lean result and how to check it.\n\n$body")
+                ui.notice = "Review this draft before sending it to your model"
+                return
+            },
+            "/stash" => return stash_prompt(mut ui)?,
+            "/clear" => { clear_thread(mut ui); ui.prompt.offset = 0; ui.notice = ""; return },
+            "/details" => {
+                ui.prompt.detail = !ui.prompt.detail
+                ui.notice = if ui.prompt.detail { "Show steps for upcoming proofs" } else { "Hide proof steps" }
+                return
+            },
+            "/sidebar" => {
+                save_preference("hide_sidebar", boolean(ui.prompt.sidebar))?
+                ui.prompt.sidebar = !ui.prompt.sidebar
+                ui.notice = if ui.prompt.sidebar { "Sidebar enabled for conversations at 112 columns" } else { "Sidebar hidden" }
+                return
+            },
+            "/routes" => return prompt_command(mut ui, mut t, "/providers routes")?,
+            "/help" | "/hotkeys" => {
+                return open_picker(mut ui,t,"Shortcuts")?
+            },
+            _ => {},
+        }
+    }
+    if name == "/doctor" && args == "--verify" { return start_checker_test(mut ui)? }
+    if name == "/certificate" { return export_last_proof(mut ui,args)? }
+    if name == "/stream" {
+        ui.prompt.streaming = match args {
+            "on" => true, "off" => false, "" => !ui.prompt.streaming,
+            _ => fail problem("use /stream on or /stream off"),
+        }
+        ui.notice = if ui.prompt.streaming { "Live text on for upcoming HTTP chat requests" } else { "Live text off" }
+        return
+    }
+    if name == "/find" { return open_picker(mut ui,t,"Find",args)? }
+    if name == "/try" { return propose_tactics(mut ui,args)? }
+    if name == "/chat" || (name == "/prove" && !args.is_empty()) {
+        return submit_text(mut ui,t,args,if name == "/chat" { "Chat" } else { "Prove" })?
+    }
+    if name == "/mode" { return set_prompt_mode(mut ui,t,prompt_mode(args)?)? }
+    if name == "/resume" {
+        if args.is_empty() { return open_picker(mut ui,t,"Sessions")? }
+        return named_prompt(mut ui,mut t,args)?
+    }
+    screen_detail(mut ui)
+    let before = ui.queued.len()
+    screen_command(mut ui,mut t,input)?
+    if name == "/new" {
+        ui.notice = "New session"
+        return
+    }
+    if name == "/name" && !args.is_empty() { ui.prompt.title = args.clone() }
+    if (name == "/model" && !args.is_empty()) || name == "/models" ||
+       (name == "/providers" && (args.starts_with("use ") || args.starts_with("add ")) && args.contains("--model")) {
+        prompt_route_changed(mut ui,mut t,true)?
+    } else if name == "/thinking" || name == "/providers" {
+        prompt_route_changed(mut ui,mut t,false)?
+    }
+    if ui.queued.len() > before {
+        let value = if ui.queued.len() == before+1 { text(ui.queued[before].problem,"statement") } else { input.clone() }
+        post(mut ui,"You",value,"body",true)
+    }
+    if !ui.title.is_empty() && ui.focus == .Browse {
+        let title = ui.title.clone()
+        let result = ui.detail.clone()
+        if name == "/fill" || name == "/review" {
+            ui.prompt.change = ProofChange {}
+            if result.starts_with("--- ") && result.contains("\n+++ ") && result.len() <= 524288 {
+                ui.prompt.change = ProofChange { label:"Patch preview",patch:result.clone() }
+            }
+        }
+        if name == "/theme" || name == "/thinking" || name == "/model" || name == "/models" {
+            ui.notice = result.replace("\n"," ")
+        } else {
+            post(mut ui,title,result)
+            ui.prompt.jump = ui.prompt.posts.len()
+        }
+        screen_detail(mut ui)
+    }
+}
+
+priv fn prompt_submit(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let raw = ui.line.trim()
+    if raw.is_empty() {
+        if !ui.line.is_empty() { return }
+        if ui.prompt.mode == "Chat" && !t.disabled && chat_target(t)?.is_none() { return open_picker(mut ui,t,"Models")? }
+        if ui.prompt.mode != "Chat" && no_lean(ui) && ui.prompt.inspector.setup.lake.is_empty() {
+            inspect_tab(mut ui.prompt.inspector,"Status")
+            return
+        }
+        if ui.prompt.posts.is_empty() { sample_draft(mut ui)? }
+        return
+    }
+    if raw.starts_with("/providers ") && (raw.contains("--key ") || raw.contains("--key=")) {
+        input_line(mut ui,"")
+        fail problem("use /providers key NAME for hidden entry")
+    }
+    // Keep a blocked draft in the editor. Opening setup neither queues a
+    // failed run nor sends the text to a provider or an extension.
+    let is_text = !raw.starts_with("/") || raw.starts_with("/-")
+    let prove = (is_text && ui.prompt.mode != "Chat") || raw.starts_with("/prove ")
+    let chat = (is_text && ui.prompt.mode == "Chat") || raw.starts_with("/chat ")
+    if prove && no_lean(ui) && ui.prompt.inspector.setup.lake.is_empty() {
+        inspect_tab(mut ui.prompt.inspector,"Status")
+        if no_lean(ui) && ui.prompt.inspector.setup.lake.is_empty() {
+            ui.prompt.inspector.message = "Draft kept   ·   Esc to edit   ·   v to retest"
+            return
+        }
+        ui.prompt.inspector.tab = ""
+    }
+    if chat && !t.disabled && chat_target(t)?.is_none() {
+        open_picker(mut ui,t,"Models")?
+        ui.notice = "Choose a model. Your question stays in the editor."
+        return
+    }
+    let next = if hooks.is_empty() { raw.clone() } else { hooked_prompt(mut hooks[0],mut ui,raw)? }
+    let saved = current_draft(ui)
+    let is_command = next.starts_with("/") && !next.starts_with("/-")
+    input_line(mut ui,"")
+    ui.notice = ""
+    ui.prompt.offset = 0
+    ui.prompt.jump = 0
+    try {
+        if next.is_empty() {
+            if !ui.detail.is_empty() {
+                let detail = ui.detail.clone()
+                post(mut ui,"Extensions",detail)
+                screen_detail(mut ui)
+            }
+        } else if is_command { prompt_command(mut ui,mut t,next)? }
+        else { submit_text(mut ui,t,next,saved.mode)? }
+    } catch {
+        Problem { message } => {
+            if ui.focus == .Browse { restore_draft(mut ui,saved) }
+            fail problem(message)
+        },
+    }
+    let jump = ui.prompt.jump
+    let draft = current_draft(ui)
+    remember_prompt(mut ui,raw)
+    if !draft.line.is_empty() { restore_draft(mut ui,draft) }
+    ui.prompt.jump = jump
+}

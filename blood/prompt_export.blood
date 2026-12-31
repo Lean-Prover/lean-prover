@@ -1,0 +1,78 @@
+// A snapshot of visible terminal messages. Deliberately omit hidden turns,
+// drafts, provider configuration, worker state and nested raw proof records.
+namespace prover
+
+priv fn transcript_choices(ui: Screen) -> Vec<Choice> fails { Problem } {
+    if !ui.prompt.posts.any({ row => !hidden_post(ui.prompt.edit,row) }) { fail problem("nothing in this thread to export") }
+    [
+        Choice { title:"Save Markdown",value:"lean-session.md",hint:"Choose a path" },
+        Choice { title:"Save JSON",value:"lean-session.json",hint:"Choose a path" },
+        Choice { title:"Copy Markdown",value:"copy-md",hint:"Terminal clipboard" },
+        Choice { title:"Copy JSON",value:"copy-json",hint:"Terminal clipboard" },
+    ]
+}
+
+priv fn visible_transcript(ui: Screen, json: bool) -> str fails { Problem } {
+    let messages: Vec<std.json.Value> = []
+    let markdown = "# Lean Prover conversation\n\nRecorded screen text only. Recheck any proof with Lean.\n\n"
+    let n = 0u64
+    for item in ui.prompt.posts {
+        if hidden_post(ui.prompt.edit,item) { continue }
+        n += 1
+        let role = if item.user { "user" } else { "prover" }
+        if json {
+            messages.push(object([("role",string(role)),("heading",string(item.heading)),
+                                  ("text",string(item.body)),("note",string(item.note))]))
+        } else {
+            // Indentation keeps even fenced source, HTML and headings inert.
+            let label = if item.user { "You" } else { "Prover" }
+            markdown.push("## $n. $label\n\n")
+            if !item.user { markdown.push("    ${item.heading}\n\n") }
+            markdown.push("    ${item.body.replace("\n","\n    ")}\n\n")
+            if !item.note.is_empty() { markdown.push("    ${item.note.replace("\n","\n    ")}\n\n") }
+        }
+    }
+    if n == 0 { fail problem("nothing in this thread to export") }
+    if !json { return markdown }
+    let report = object([("format",string("lean-prover-visible-thread/v1")),("authoritative",boolean(false)),
+                         ("messages",array(move messages))])
+    "${report.encode()}\n"
+}
+
+priv fn save_transcript(mut ui: Screen, arg: str) needs { Runtime } fails { Problem } {
+    let path = clean_text(arg)?
+    let json = path.ends_with(".json")
+    if !json && !path.ends_with(".md") && !path.ends_with(".markdown") {
+        fail problem("choose a new .md or .json file for this conversation")
+    }
+    let data = visible_transcript(ui,json)?
+    may_write(path)?
+    create_private(path,data)?
+    ui.notice = "Saved visible conversation  ·  $path"
+}
+
+priv fn transcript_action(mut ui: Screen, action: str) needs { std.sys.Stdio } fails { Problem } {
+    if action == "copy-json" || action == "copy-md" {
+        let content = visible_transcript(ui,action=="copy-json")?
+        return terminal_copy(mut ui,content)?
+    }
+    if !ui.line.trim().is_empty() { stash_prompt(mut ui)? }
+    input_line(mut ui,"/transcript $action")
+    ui.notice = "Review the file name. Enter saves visible messages to a new private file."
+}
+
+priv fn rename_chat(mut ui: Screen, title: str) needs { Runtime } fails { Problem } {
+    chat_idle(ui)?
+    if ui.prompt.edit.active { fail problem("send the fork draft or redo before renaming") }
+    let .Some(chat) = ui.prompt.chat.clone() else { fail problem("open a chat first") }
+    let label = clean_text(title)?.trim()
+    if label.is_empty() || label.contains("\n") || label.len() > 256 {
+        fail problem("use /name TITLE with a single line up to 256 bytes")
+    }
+    let saved = chat.record && !chat.previous.is_empty()
+    if saved { save_preference("chat_titles",string(label),chat.name)? }
+    chat.header = merged(chat.header,object([("title",string(label))]))
+    ui.prompt.chat = .Some(move chat)
+    ui.prompt.title = label
+    ui.notice = if saved { "Renamed chat" } else { "Renamed chat in memory" }
+}

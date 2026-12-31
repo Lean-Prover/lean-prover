@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .lean import busy, child_env, kill_group, run_group, sandbox_cmd, strict_sandbox
+from .proofkit.modules import Signal, signal
+from .proofkit.toolchain import layout_files, managed_bin, read_pin
 
 TOOL = Path(__file__).resolve().parent / "leantools" / "ProverTool.lean"
 _LAKEFILES = ("lakefile.toml", "lakefile.lean")
@@ -157,15 +159,33 @@ def find_root(path: Path) -> Path:
     return bundled_root()
 
 
-def _configuration(root: Path) -> tuple:
+@dataclass(frozen=True)
+class _ToolchainState:
+    selection: tuple[str | None, ...]
+    private: Path | None
+    runtime: tuple[Signal, ...]
+
+
+def _toolchain_state(root: Path) -> _ToolchainState:
+    """In-memory observations for Lake and in-flight verification."""
+    selection = tuple(os.getenv(key) for key in (
+        "PATH", "HOME", "ELAN_HOME", "ELAN_TOOLCHAIN", "LEAN", "LEAN_PATH", "LEAN_SRC_PATH",
+        "LEAN_SYSROOT", "LAKE", "LAKE_HOME", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PROVER_CONFIG_DIR",
+    ))
+    private = None if strict_sandbox() else managed_bin(read_pin(root))
+    inputs = (*layout_files(private), private.parent / "PROVER-ARCHIVE") if private else ()
+    return _ToolchainState(selection, private, tuple(signal(path) for path in inputs))
+
+
+def _configuration(root: Path) -> tuple[_ToolchainState, tuple]:
     state = []
     for name in (*_LAKEFILES, "lake-manifest.json", "lean-toolchain"):
         try:
             info = (root / name).stat()
-            state.append((name, info.st_ino, info.st_size, info.st_mtime_ns))
+            state.append((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         except FileNotFoundError:
             pass
-    return tuple(state)
+    return _toolchain_state(root), tuple(state)
 
 
 def build_state(root: Path) -> tuple:
@@ -175,10 +195,11 @@ def build_state(root: Path) -> tuple:
     for directory, inner, files in os.walk(base):
         inner.sort()
         for name in sorted(files):
-            if name.endswith((".olean", ".olean.private", ".olean.server")):
+            if name.endswith((".olean", ".olean.private", ".olean.server", ".ir")):
                 path = Path(directory, name)
                 stat = path.stat()
-                artifacts.update(str((path, stat.st_ino, stat.st_size, stat.st_mtime_ns)).encode())
+                identity = (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                artifacts.update(str(identity).encode())
     with _lock:
         generation = _generations.get(root, 0)
     return generation, _configuration(root), artifacts.digest()
@@ -220,9 +241,9 @@ def open_project(path: Path) -> Project:
     if (worker := _worker_setup.get()) and worker[0] == path.resolve():
         return worker[1]
     root = find_root(path)
-    stamp = _configuration(root)
+    tools, files = _configuration(root)
     with _lock:
-        key = (root, stamp, strict_sandbox(), _generations.get(root, 0))
+        key = (root, tools, files, strict_sandbox(), _generations.get(root, 0))
         if key in _projects:
             return _projects[key]
     if not root.is_dir():
@@ -233,6 +254,10 @@ def open_project(path: Path) -> Project:
         if "failed to launch" in err:
             raise LeanToolError("`lake` was not found: install Lean from https://lean-lang.org/install/")
         raise LeanToolError(f"Lake could not open the project in {root}:\n{err.strip()[-1500:]}")
+    if _toolchain_state(root) != tools:
+        raise LeanToolError("toolchain changed while opening the project, retry")
+    if tools.private and Path(env["LEAN"]) != tools.private / "lean":
+        raise LeanToolError("Lake selected a different compiler from the managed installation")
     project = Project(root, child_env({**os.environ, **env}), env["LEAN"])
     with _lock:
         if _generations.get(root, 0) != key[-1]:
@@ -253,7 +278,7 @@ def file_setup(project: Project, path: Path) -> dict:
         return dict(PLAIN_SETUP)
     code, out, err = run_group(["lake", "setup-file", str(path.resolve()), "--no-build"], project.root, 300)
     for line in out.splitlines():
-        if line.startswith("{"):
+        if code == 0 and line.startswith("{"):
             try:
                 return json.loads(line)
             except json.JSONDecodeError:
@@ -308,7 +333,7 @@ def compile_file(project: Project, source: Path, setup: dict, module: str, out_d
     if code != 0 and not any(m["severity"] == "error" for m in messages):
         messages.append({"severity": "error", "line": 0, "col": 0,
                          "text": (err or out).strip()[-1500:] or f"Lean stopped with exit code {code}"})
-    return Compiled(code == 0, messages)
+    return Compiled(code == 0 and not any(m["severity"] == "error" for m in messages), messages)
 
 
 def _cache_dir() -> Path:
@@ -331,8 +356,12 @@ def file_lock(path: Path) -> Iterator[None]:
 
 
 def _tool_dir(project: Project) -> Path:
-    """Compile the helper once per Lean version; later runs load it at once."""
-    stamp = hashlib.sha256(TOOL.read_bytes() + project.lean.encode()).hexdigest()[:20]
+    """Separate compiled helpers and resident processes when a runtime changes."""
+    compiler = Path(project.lean).resolve()
+    inputs = (compiler, *layout_files(compiler.parent))
+    runtime = [(str(path), signal(path)) for path in dict.fromkeys(inputs)]
+    identity = json.dumps([project.lean, read_pin(project.root), runtime]).encode()
+    stamp = hashlib.sha256(TOOL.read_bytes() + identity).hexdigest()[:20]
     # Strict workers cannot access the user's cache or write artifacts to it.
     local = project.root / ".lake" / "prover" / stamp
     if not strict_sandbox():
@@ -598,6 +627,8 @@ def call(project: Project, request: dict, workdir: Path, timeout: float,
         if late := re.search(r"timeout after (\d+)", detail):
             raise LeanTimeout(f"Lean did not answer within {late[1]} s") from None
         raise LeanCrash(f"Lean stopped before answering: {detail}") from None
+    if code and request["command"] == "inspect":
+        raise LeanCrash(f"Lean inspection failed with exit code {code}")
     if "error" in answer:
         raise LeanToolError(_plain(str(answer["error"]), project.root))
     for m in answer.get("messages") or []:

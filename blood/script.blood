@@ -1,0 +1,161 @@
+// This evaluator has no effects. A tool request transfers control back to the broker.
+// Replaying the pure prefix with saved responses gives deterministic, at-most-once calls.
+namespace prover
+
+priv struct NeedTool { name: str, args: std.json.Value }
+priv struct Evaluation { vars: Map<str, std.json.Value>, remaining: u64 = 2048, call: u64 = 0, bytes: u64 = 0 }
+
+priv fn truth(value: std.json.Value) -> bool {
+    if value.is_null() { return false }
+    if value.as_bool() is .Some(b) { return b }
+    if value.as_f64() is .Some(n) { return n != 0.0 }
+    if value.as_str_view() is .Some(s) { return !s.is_empty() }
+    value.len() > 0
+}
+
+priv fn script_size(value: std.json.Value) -> u64 fails { Problem } {
+    let size = value.encode().len()
+    if size > 1000000 { fail problem("script value exceeds 1 MB") }
+    size
+}
+
+priv fn index_value(value: std.json.Value, key: std.json.Value) -> std.json.Value fails { Problem } {
+    if value.is_array() && key.as_u64() is .Some(i) {
+        if value.at_view(i) is .Some(v) { return v.to_owned() }
+    }
+    if value.is_object() && key.as_str_view() is .Some(s) {
+        if value.get_view(s) is .Some(v) { return v.to_owned() }
+    }
+    fail problem("invalid script field or index")
+}
+
+priv fn script_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    if left is .Object { keys, values } && right is .Object { keys: other, values: rhs } {
+        if keys.len() != other.len() { return false }
+        let offsets = Map.new<str, u64>()
+        for i in 0..other.len() { offsets.insert(other.get(i).clone(), i) }
+        for i in 0..keys.len() {
+            let .Some(j) = offsets.lookup(keys.get(i)) else { return false }
+            if !script_equal(values.get(i), rhs.get(j)) { return false }
+        }
+        return true
+    }
+    if left is .List { items } && right is .List { items: rhs } {
+        if items.len() != rhs.len() { return false }
+        for i in 0..items.len() {
+            if !script_equal(items.get(i), rhs.get(i)) { return false }
+        }
+        return true
+    }
+    left.encode() == right.encode()
+}
+
+priv fn evaluate(nodes: Vec<ExprNode>, id: u64, previous: Vec<std.json.Value>, mut state: Evaluation, depth: u64)
+    -> std.json.Value fails { Problem, NeedTool } {
+    if state.remaining == 0 || depth > 32 { fail problem("script too complex") }
+    state.remaining -= 1
+    let node = nodes[id]
+    let kids = node.kids
+    let name = node.label
+    let next = depth+1
+    if node.op == "value" { return node.value.clone() }
+    if node.op == "name" {
+        let .Some(value) = state.vars.lookup(name) else { fail problem("unknown variable $name") }
+        return value.clone()
+    }
+    if node.op == "list" || node.op == "dict" || node.op == "each" {
+        let size = 2u64
+        let values: Vec<std.json.Value> = []
+        let obj = std.json.object()
+        let seen = Set.new<str>()
+        if node.op == "each" {
+            if state.vars.contains(name) { fail problem("expected a fresh loop variable") }
+            let items = evaluate(nodes, kids[1], previous, mut state, next)?
+            if !items.is_array() || items.len() > 100 { fail problem("expected at most 100 items") }
+            for item in elements(items)? {
+                state.vars.insert(name.clone(), item.clone())
+                let include = for i in 2..kids.len() {
+                    if !truth(evaluate(nodes, kids[i], previous, mut state, next)?) { break false }
+                } else { true }
+                if include {
+                    let value = evaluate(nodes, kids[0], previous, mut state, next)?
+                    size += script_size(value)? + 1
+                    if size > 1000000 { fail problem("comprehension result too large") }
+                    values.push(move value)
+                }
+                let _ = state.vars.remove(name)
+            }
+        } else {
+            let i = 0u64
+            while i < kids.len() {
+                let first = evaluate(nodes, kids[i], previous, mut state, next)?
+                size += script_size(first)? + 1
+                i += 1
+                if node.op == "dict" {
+                    let .Some(key) = first.as_str() else { fail problem("expected a string key") }
+                    if !seen.insert(key.clone()) { fail problem("duplicate script key $key") }
+                    let value = evaluate(nodes, kids[i], previous, mut state, next)?
+                    i += 1
+                    size += script_size(value)? + 1
+                    obj.push(key, value)
+                } else { values.push(move first) }
+                if size > 1000000 { fail problem("script value too large") }
+            }
+        }
+        if node.op == "dict" { return obj.finish() }
+        return array(move values)
+    }
+    let first = evaluate(nodes, kids[0], previous, mut state, next)?
+    if node.op == "assign" {
+        if state.vars.get_view(name) is .Some(old) { state.bytes -= script_size(old)? }
+        state.bytes += script_size(first)?
+        if state.bytes > 1000000 { fail problem("script variables too large") }
+        state.vars.insert(name.clone(), move first)
+        return .Null
+    }
+    if node.op == "if" {
+        let branch = if truth(first) { kids[1] } else { kids[2] }
+        return evaluate(nodes, branch, previous, mut state, next)?
+    }
+    if node.op == "search" {
+        let .Some(query) = first.as_str() else { fail problem("expected a search string") }
+        return array([definition(t) for t in catalog() if "${t.name} ${t.description}".lower().contains(query.lower())])
+    }
+    let second = evaluate(nodes, kids[1], previous, mut state, next)?
+    match node.op {
+        "index" => index_value(first, second)?,
+        "==" => boolean(script_equal(first, second)),
+        "!=" => boolean(!script_equal(first, second)),
+        "tool" => {
+            if !first.is_str() || !second.is_object() { fail problem("tool expects a name and argument object") }
+            if state.call >= 16 { fail problem("script tool call limit reached") }
+            let i = state.call
+            state.call += 1
+            if i >= previous.len() { fail NeedTool { name: first.as_str() ?? "", args: second } }
+            previous[i].clone()
+        },
+        _ => fail problem("unsupported script expression"),
+    }
+}
+
+priv fn evaluate_script(program: Program, previous: Vec<std.json.Value>) -> std.json.Value fails { Problem, NeedTool } {
+    let state = Evaluation { vars: Map.new<str, std.json.Value>() }
+    let value = std.json.Value.Null
+    for id in program.lines { value = evaluate(program.nodes, id, previous, mut state, 0)? }
+    let _ = script_size(value)?
+    value
+}
+
+test "code mode interprets literal data, filters and only evaluates the chosen branch" {
+    let program = parse_script(r#"rows = tool('problems', {})['problems']
+[row["id"] if row["active"] else "skip" for row in rows if row['id'] != 'c']"#)?
+    let prior = parse(r#"{"problems":[{"id":"a","active":true},{"id":"b","active":false},{"id":"c"}]}"#)?
+    assert evaluate_script(program, [prior])?.encode() == r#"["a","skip"]"#
+    assert evaluate_script(parse_script("1 if True else bad")?, [])?.as_u64() == .Some(1)
+    assert (try parse_script("import os")).is_err()
+    assert (try parse_script("foo(1)")).is_err()
+    assert (try parse_script("x = 1")).is_err()
+    assert (try parse_script("tool(")).is_err()
+    let shadow: Option<std.json.Value> = try evaluate_script(parse_script("x = 1\n[x for x in [2]]")?, [])
+    assert shadow.is_none()
+}

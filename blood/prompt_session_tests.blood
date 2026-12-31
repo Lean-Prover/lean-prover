@@ -1,0 +1,197 @@
+namespace prover
+
+test "startup modes prefill a draft without sending it and recorded results stay outside live counts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_SESSIONS_DIR",dir.path()),("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let t = prompt_test_terminal()
+            let ui = prompt_test_screen()
+            start_prompt(mut ui,mut t,parse_cli(["tui","--mode","check","--prompt","theorem t : True := by trivial"])?)?
+            assert ui.prompt.mode == "Check" && ui.line.contains("trivial") && ui.queued.is_empty()
+            assert (try start_prompt(mut ui,mut t,parse_cli(["tui","--continue","--session-id","test"])?)).is_err()
+            let history = r#"{"event":"start","statement":"theorem a : True","problem_id":"a"}
+{"event":"result","outcome":"verified","proved":true,"proof":"untrusted text"}
+"#
+            save("${dir.path()}/test.jsonl",history)?
+            let sessions = session_choices()?
+            assert sessions.len() == 1 && sessions[0].title == "theorem a : True"
+            start_prompt(mut ui,mut t,parse_cli(["tui","--continue"])?)?
+            assert t.history.len() == 2 && t.solved == 0 && t.runs == 0 && t.calls == 0
+            assert ui.prompt.posts.len() == 2 && ui.prompt.posts[1].heading.contains("not rechecked")
+            assert ui.prompt.posts[1].body.contains("unverified record")
+            assert ui.prompt.inspector.history[0].state == "saved"
+            assert ui.prompt.inspector.record.is_null()
+            inspect_tab(mut ui.prompt.inspector,"Evidence")
+            assert screen_frame(mut ui,t).contains("Saved  ·  not rechecked")
+            assert (try export_last_proof(mut ui,"${dir.path()}/forged.json")).is_err()
+            assert !exists("${dir.path()}/forged.json")
+            assert (try named_prompt(mut ui,mut t,"../test")).is_err()
+            assert (try named_prompt(mut ui,mut t,"missing")).is_err()
+        }
+    }
+}
+
+test "hidden entry stays out of drafts, frames and history and requires an explicit save" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = prompt_test_terminal()
+            prompt_press(mut ui,mut t,"original\x18ps\x1b[200~private-sample\n\x1b[201~")?
+            let frame = screen_frame(mut ui,t)
+            assert ui.prompt.secret.is_some() && frame.contains("Key entered") && !frame.contains("private-sample")
+            assert ui.line.is_empty() && ui.history.is_empty() && !exists(key_file())
+            prompt_press(mut ui,mut t,"\x1bq")?
+            assert ui.line == "original" && ui.prompt.secret.is_none() && !exists(key_file())
+            prompt_press(mut ui,mut t,"\x15/providers key ollama\rnot valid\r")?
+            assert ui.prompt.secret is .Some(entry) && entry.invalid && !exists(key_file())
+            prompt_press(mut ui,mut t,"\x15private-sample\r")?
+            assert ui.prompt.secret.is_none() && ui.notice.contains("key saved")
+            assert !screen_frame(mut ui,t).contains("private-sample") && !ui.history.contains("private-sample")
+            assert key_for_endpoint(provider_route("ollama","",true)?)? == "private-sample"
+        }
+    }
+}
+
+test "provider setup requires a review and saves no secrets or requests during setup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let t = prompt_test_terminal()
+            let ui = prompt_test_screen()
+            prompt_press(mut ui,mut t,"/connect\raadvisor\r")?
+            assert ui.prompt.form.step == 2
+            assert (try prompt_press(mut ui,mut t,"https://example.org/v1\r")).is_err()
+            assert ui.prompt.form.step == 2 && !exists(provider_path())
+            prompt_press(mut ui,mut t,"\x15http://127.0.0.1:9400/v1\r\t\r")?
+            assert ui.prompt.form.step == 4 && !exists(provider_path())
+            prompt_press(mut ui,mut t,"\r")?
+            assert ui.provider == "advisor" && ui.focus == .Providers && !ui.probing
+            assert wire_name(provider_route("advisor","",true)?) == "anthropic"
+            assert !exists(key_file()) && !ui.history.contains("http://127.0.0.1:9400/v1")
+            prompt_press(mut ui,mut t,"/advisor\r\r")?
+            assert ui.probing && ui.probe is .Some(p) && p.action == "models"
+            assert !ui.confirm_test && ui.active.is_empty()
+            finish_probe(mut ui,ProbeReply { action:"models", provider:"advisor",scope_id:"changed",models:["sample"] })
+            assert (try prompt_press(mut ui,mut t,"\r")).is_err()
+            assert t.opts.route.is_none()
+            prompt_press(mut ui,mut t,"tn")?
+            assert !ui.confirm_test && !ui.probing
+        }
+    }
+}
+
+test "pinned profiles and sessions sort first and F2 changes only the current route" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path()),("PROVER_SESSIONS_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let t = prompt_test_terminal()
+            let ui = prompt_test_screen()
+            let path = "${dir.path()}/models.json"
+            let profiles = r#"{"profiles":[{"name":"box1","provider":"ollama"},{"name":"box2","provider":"ollama"}]}"#
+            save(path,profiles)?
+            prompt_press(mut ui,mut t,"draft\x18m\x1b[B\x06")?
+            assert ui.prompt.picker.selected == 0 && ui.prompt.picker.items[0].pin == "box2"
+            assert pin_ids("Models").contains("box2") && t.opts.route.is_none()
+            prompt_press(mut ui,mut t,"\x1b\x1bOQ")?
+            assert ui.line == "draft" && t.opts.route is .Some(r) && r.model == "box2"
+            prompt_press(mut ui,mut t,"\x1b[1;2Q")?
+            assert t.opts.route is .Some(next) && next.model == "box1" && read(path)? == profiles
+            prompt_press(mut ui,mut t,"\x18m\x06")?
+            assert pin_ids("Models").is_empty() && ui.prompt.picker.items[0].pin == "box1"
+            prompt_press(mut ui,mut t,"\x01")?
+            assert ui.focus == .Providers
+            prompt_press(mut ui,mut t,"q")?
+            assert ui.line == "draft"
+            for id in ["first","second"] {
+                save("${dir.path()}/$id.jsonl","{\"event\":\"start\",\"statement\":\"theorem $id : True\"}\n")?
+            }
+            prompt_press(mut ui,mut t,"\x18l\x1b[B")?
+            let selected = ui.prompt.picker.items[1].value.clone()
+            prompt_press(mut ui,mut t,"\x06")?
+            assert ui.prompt.picker.selected == 0 && ui.prompt.picker.items[0].value == selected
+            prompt_press(mut ui,mut t,"\x1b\x181")?
+            assert t.session.ends_with("/$selected.jsonl") && ui.line == "draft" && ui.queued.is_empty()
+        }
+    }
+}
+
+test "cancelling a new chat cannot seed the title, endpoint or history of the next session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars),std.sys.Stdio.Capture } {
+            let ui = prompt_test_screen()
+            let t = prompt_test_terminal()
+            t.opts.record = true
+            t.opts.route = .Some(provider_route("ollama","local",true)?)
+            submit_text(mut ui,t,"dropped before dispatch","Chat")?
+            screen_stop(mut ui)
+            assert ui.prompt.chat.is_none() && ui.queued.is_empty() && ui.prompt.title.is_empty()
+            submit_text(mut ui,t,"interrupted after dispatch","Chat")?
+            let batch = screen_batch(mut ui,t)
+            assert batch.chat.is_some() && ui.prompt.chat.is_none()
+            finish_prompt_chat(mut ui,mut t,ChatReply { error:"cancelled" })
+            assert ui.prompt.chat.is_none() && ui.prompt.title.is_empty()
+            assert prompt_chats()?.is_empty()
+
+            t.opts.route = .Some(provider_route("vllm","other",true)?)
+            submit_text(mut ui,t,"completed question","Chat")?
+            let next = screen_batch(mut ui,t)
+            let .Some(initial) = next.chat else { fail problem("missing chat") }
+            let chat = initial.clone()
+            remember_user(mut chat,"completed question")
+            remember_chat(mut chat,chat_message("assistant","completed reply"))
+            store_prompt_chat(mut chat)?
+            finish_prompt_chat(mut ui,mut t,ChatReply { answer:"completed reply",chat:.Some(chat.clone()) })
+            let saved = read(chat.path)?
+            assert !saved.contains("dispatch") && saved.contains("completed question")
+            assert ui.prompt.title == "completed question" && prompt_chats()?[0].title == ui.prompt.title
+
+            submit_text(mut ui,t,"failed followup","Chat")?
+            let _ = screen_batch(mut ui,t)
+            finish_prompt_chat(mut ui,mut t,ChatReply { error:"connection closed" })
+            let .Some(prior) = ui.prompt.chat else { fail problem("lost completed chat") }
+            assert prior.history.len() == 2 && read(chat.path)? == saved
+        }
+    }
+}
+
+test "restored chat content is bound to its original endpoint and project" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars),std.sys.Stdio.Capture } {
+            let t = prompt_test_terminal()
+            t.opts.record = true
+            t.opts.route = .Some(provider_route("ollama","local",true)?)
+            let ui = prompt_test_screen()
+            prepare_prompt_chat(mut ui,t,"how does simp work?")?
+            let .Some(initial) = ui.queued[0].chat else { fail problem("no chat") }
+            let chat = initial.clone()
+            remember_user(mut chat,"how does simp work?")
+            remember_chat(mut chat,chat_message("assistant","It simplifies goals."))
+            store_prompt_chat(mut chat)?
+            let items = prompt_chats()?
+            assert items.len() == 1 && items[0].category == "Chat"
+            let another = prompt_test_screen()
+            named_prompt(mut another,mut t,items[0].value)?
+            assert another.prompt.posts.len() == 2 && another.prompt.clipboard == "It simplifies goals."
+            t.opts.route = .Some(provider_route("vllm","other",true)?)
+            assert (try prepare_prompt_chat(mut another,t,"continue")).is_err()
+            assert another.queued.is_empty()
+            let malformed = Conversation { path: "unrelated", name:"x",root:"another-project", header:.Null }
+            assert (try restore_chat(mut malformed,read(chat.path)?)).is_err()
+        }
+    }
+}

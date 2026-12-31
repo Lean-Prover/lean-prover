@@ -1,0 +1,132 @@
+namespace prover
+
+priv fn provider_name(value: str) -> str {
+    match value {
+        "openai" => "OpenAI", "anthropic" => "Anthropic", "responses" => "OpenAI Responses",
+        "ollama" => "Ollama", "vllm" => "vLLM", "lmstudio" => "LM Studio",
+        "openrouter" => "OpenRouter", "qwen-local" => "Qwen local", "particle" => "Particle",
+        _ => value.clone(),
+    }
+}
+
+priv fn draw_provider_row(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64, index: u64) {
+    let current = ui.profile == index
+    let selected = if current { "selected" } else { "sidebar" }
+    let hint = if current { "selected" } else { "subtle" }
+    let mark = if current { "› " } else { "  " }
+    let id = ui.profiles[index]
+    let active = t.opts.route is .Some(r) && if ui.focus == .Discovered { r.name == ui.provider && r.model == id } else { r.name == id }
+    let suffix = if active { "  *" } else { "" }
+    let raw = ui.provider_rows[index]
+    let parts = raw.split_whitespace()
+    if ui.focus == .Discovered {
+        draw(mut frame,ui,t,y,x,width,selected,"$mark$id$suffix")
+    } else if parts.len() == 4 && (parts[2] == "HTTPS" || parts[2] == "local") {
+        let local = parts[2] == "local"
+        let role = if current { "selected" } else if local { "solved" } else { "subtle" }
+        let title = "$mark${provider_name(id)}$suffix"
+        let col = if width >= 53 { std.num.min(width/3,24u64) } else { width-10 }
+        let w = if width >= 58 { 13u64 } else { 0u64 }
+        draw(mut frame,ui,t,y,x,col,selected,title)
+        draw(mut frame,ui,t,y,x+col,10,role,if local { "Local" } else { "HTTPS" })
+        if w > 0 { draw(mut frame,ui,t,y,x+col+10,w,hint,parts[1]) }
+        if width > col+10+w {
+            let addr = parts[3].strip_prefix("https://") ?? parts[3].strip_prefix("http://") ?? parts[3].clone()
+            draw(mut frame,ui,t,y,x+col+w+10,width-col-10-w,hint,addr)
+        }
+    } else { draw(mut frame,ui,t,y,x,width,selected,"$mark$raw") }
+    click_area(mut frame,y,x,width,"select $index")
+}
+
+// Keep all connection actions discoverable at laptop widths. Clicking a
+// provider only changes selection. Listing remote models still needs Enter.
+priv fn provider_actions(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64, rows: u64) {
+    if ui.probing || ui.confirm_test || ui.prompt.filtering {
+        let hint = if ui.confirm_test { "y send test   n cancel" } else if ui.probing { "esc stop after request" }
+                   else { "enter keep   esc reset" }
+        draw(mut frame,ui,t,y,x,width,"section",hint)
+        return
+    }
+    let choosing = ui.focus == .Discovered
+    let wide = width >= 53
+    let p = x
+    let row = y
+    let buttons: Vec<(str,str,str)> = []
+    if choosing {
+        buttons = [("enter","use model",""),("i","type ID","i"),("t","test","t"),("/","filter","/")]
+    } else if wide {
+        buttons = [("enter","models",""),("s","API key","s"),("i","model ID","i"),("a","add","a"),
+                   ("d","find local","d"),("S","keyring","S"),("t","test","t"),("/","filter","/")]
+    } else {
+        buttons = [("s","key","s"),("i","ID","i"),("a","add","a"),("d","local","d"),("S","vault","S"),("t","test","t"),("/","find","/")]
+    }
+    for (key,title,action) in buttons {
+        let size = key.len()+title.len()+1
+        let gap = if wide { 4u64 } else { 2u64 }
+        if p+size > x+width || (!choosing && wide && key == "d" && row == y && rows >= 2) {
+            row += 1
+            p = x
+        }
+        if row >= y+rows { break }
+        draw(mut frame,ui,t,row,p,key.len(),"section",key)
+        draw(mut frame,ui,t,row,p+key.len()+1,title.len(),"sidebar",title)
+        click_area(mut frame,row,p,size,action)
+        p += size+gap
+    }
+}
+
+priv fn draw_providers(mut frame: PromptCanvas, ui: Screen, t: Terminal) {
+    let choosing = ui.focus == .Discovered
+    let width = std.num.min(86u64,if ui.cols < 46 { ui.cols } else { ui.cols-4 })
+    let pad = if width >= 48 { 2u64 } else { 1u64 }
+    let inner = width-2*pad
+    let left = (ui.cols-width)/2+1
+    let x = left+pad
+    let max_height = if ui.rows >= 15 { ui.rows-2 } else { ui.rows }
+    let space = if max_height >= 15 { 1u64 } else { 0u64 }
+    let buttons = if max_height >= 11 && (!choosing || inner < 50) { 2u64 } else { 1u64 }
+    let tips = if max_height >= 15 { 2u64 } else { 1u64 }
+    let room = max_height-(3+3*space+buttons+tips)
+    let visible = std.num.min(room,std.num.min(13u64,std.num.max(3u64,ui.profiles.len())))
+    let height = 3+3*space+visible+buttons+tips
+    let top = (ui.rows-height)/2+1
+    let y = top+space
+    let list = y+2+space
+    let message = list+visible+1
+    let choices = matching_providers(ui)
+    let number = choices.len()
+    let pos = for i in 0..number { if choices[i] == ui.profile { break i } } else { 0u64 }
+    let first = choice_start(pos,number,visible)
+    for row in 0..height { draw(mut frame,ui,t,top+row,left,width,"sidebar","") }
+    let title = if choosing { "Models from ${ui.provider}" } else { "Model providers" }
+    let count = if number == 0 { "0" } else { "${pos+1}/$number" }
+    draw(mut frame,ui,t,y,x,inner-14,"label",title)
+    draw(mut frame,ui,t,y,x+inner-13,9,"subtle",count)
+    link_label(mut frame,ui,t,y,x+inner-3,3,"subtle","esc","Escape")
+    let show_search = ui.prompt.filtering || !ui.prompt.filter.is_empty()
+    let filter = if show_search { "Filter  ${ui.prompt.filter}" }
+                 else if choosing { "/  Search model IDs" }
+                 else if t.opts.offline { "/  Find a provider    ·    loopback only" }
+                 else { "/  Find a provider    ·    local or hosted" }
+    let (shown,offset) = field_window(filter,inner-2)
+    draw(mut frame,ui,t,y+1,x,inner,if show_search { "prompt" } else { "dim" }," $shown")
+    if ui.prompt.filtering { frame.cursor.push("\x1b[${y+1};${x+1+offset}H\x1b[?25h") }
+    else { click_area(mut frame,y+1,x,inner,"/") }
+    if number == 0 {
+        draw(mut frame,ui,t,list,x,inner,"subtle",if show_search { "No matches. Esc clears the filter." } else { "Press a to add an endpoint." })
+    }
+    for i in 0..std.num.min(visible,number) {
+        draw_provider_row(mut frame,ui,t,list+i,x,inner,choices[first+i])
+    }
+    let standard = ui.notice.is_empty() || ui.notice.starts_with("Enter requests") ||
+                   ui.notice.starts_with("Choose a model for") || ui.notice.starts_with("Filter ")
+    let value = if !standard { ui.notice.clone() }
+                else if number == 0 { "" }
+                else if choosing { "Enter sets the default. Test asks before sending a prompt." }
+                else if inner < 53 { "Enter lists models   ·   s key" }
+                else { "Enter lists models. Press i to use an ID without a request." }
+    let tone = if value.starts_with("Error:") { "failed" } else if standard { "subtle" } else { "section" }
+    let lines = screen_lines(value,inner,true)
+    for i in 0..std.num.min(tips,lines.len()) { draw(mut frame,ui,t,message+i,x,inner,tone,lines[i]) }
+    provider_actions(mut frame,ui,t,message+tips,x,inner,buttons)
+}

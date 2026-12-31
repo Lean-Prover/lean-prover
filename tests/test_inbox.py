@@ -89,7 +89,7 @@ def test_only_one_concurrent_answer_wins(folder):
     assert inbox._inbox(folder, TURN, 0)["answer"]["message"] == str(winners[0])
 
 
-def test_search_needs_replay_and_ignores_inbox_tactics(folder, capsys, monkeypatch):
+def test_search_needs_replay_and_ignores_inbox_tactics(folder, capsys, monkeypatch, scripted_report):
     import os
 
     from agent import sdk
@@ -110,8 +110,11 @@ def test_search_needs_replay_and_ignores_inbox_tactics(folder, capsys, monkeypat
                             "base_sha256": PATCH["base_sha256"], "proofs": ["trivial"]}
             return {"ok": True, "result": {**PATCH, "attempts_used": 1, "termination": "closed", "written": False}}
         assert args == PATCH and name == "review_patch"
-        return {"ok": True, "result": {**PATCH, "ok": True, "written": False, "sha256": "d" * 64,
-                                      "check": {"ok": True, "replayed": replay}}}
+        proposal = hashlib.sha256(PATCH["source"].encode()).hexdigest()
+        report = scripted_report(proposal, PATCH["base_sha256"]).as_dict()
+        report["replayed"] = replay
+        return {"ok": True, "result": {**PATCH, "ok": True, "written": False, "sha256": proposal,
+                                      "check": report}}
 
     monkeypatch.setattr(sdk, "call", call)
     params = ["reply", str(folder), TURN, "--search", "beam", "--attempts", "4", "--seed", "trivial"]

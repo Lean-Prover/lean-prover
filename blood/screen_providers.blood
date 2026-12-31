@@ -1,0 +1,154 @@
+namespace prover
+
+priv fn move_provider(mut ui: Screen, code: str) {
+    let choices = matching_providers(ui)
+    let n = choices.len()
+    if n == 0 { return }
+    let index = for i in 0..n { if choices[i] == ui.profile { break i } } else { 0u64 }
+    let key = if code == "j" { "Down" } else if code == "k" { "Up" } else { code.clone() }
+    ui.profile = choices[picker_move(index,n,key)]
+}
+
+priv fn show_provider_rows(mut ui: Screen) {
+    let choosing = ui.focus == .Discovered
+    let title = if choosing { "Models from ${ui.provider}" } else { "Model providers" }
+    let lines: Vec<str> = []
+    let indices = matching_providers(ui)
+    let pos = for i in 0..indices.len() { if indices[i] == ui.profile { break i } } else { 0u64 }
+    let first = choice_start(pos, indices.len(), 12)
+    for at in first..std.num.min(indices.len(), first+12) {
+        let i = indices[at]
+        let cursor = if i == ui.profile { ">" } else { " " }
+        lines.push("$cursor ${ui.provider_rows[i]}")
+    }
+    if lines.is_empty() { lines.push(if ui.prompt.filter.is_empty() { "Press a to configure an endpoint." } else { "No matches" }) }
+    screen_detail(mut ui, title, std.text.join(lines, "\n"))
+    ui.notice = if ui.prompt.filtering { "Filter   ${ui.prompt.filter}▏    Enter keep  ·  Esc clear" }
+                else if !ui.prompt.filter.is_empty() { "Filter  ${ui.prompt.filter}  ·  Esc clear" }
+                else if choosing { "Choose a model for future sessions" } else { "Enter requests the model list from the selected server" }
+}
+
+priv fn screen_providers(mut ui: Screen, t: Terminal) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = []
+    let rows: Vec<str> = []
+    let at = 0u64
+    for name in provider_names()? {
+        if (try provider_identifier(name)).is_err() { continue }
+        let .Ok(r) = (try provider_route(name, "", t.opts.offline)) else { continue }
+        if client_provider(wire_name(r)) { continue }
+        let label = if r.local { "local" } else { "HTTPS" }
+        let kind = match wire_name(r) { "anthropic" => "Messages", "responses" => "Responses", _ => "Chat" }
+        if (ui.provider.is_empty() && t.opts.route is .Some(active) && active.name == name) || name == ui.provider {
+            at = names.len()
+        }
+        names.push(name.clone())
+        rows.push("$name   $kind   $label   ${origin_of(r.base)}")
+    }
+    ui.confirm_test = false
+    ui.model_scope = ""
+    ui.prompt.filtering = false
+    ui.prompt.filter = ""
+    ui.focus = .Providers
+    ui.profile = at
+    ui.profiles = move names
+    ui.provider_rows = move rows
+    show_provider_rows(mut ui)
+}
+
+priv fn provider_key_event(mut ui: Screen, mut t: Terminal, code: str) needs { Runtime } fails { Problem } {
+    let choosing = ui.focus == .Discovered
+    if ui.probing {
+        if code == "Escape" || code == "q" {
+            ui.stopping = true
+            ui.notice = "Stopping after this request"
+        }
+        return
+    }
+    if ui.confirm_test {
+        ui.confirm_test = false
+        if code != "y" || !choosing { show_provider_rows(mut ui); return }
+        if t.disabled { fail problem("model access is disabled at launch") }
+        let r = provider_route(ui.provider, ui.profiles[ui.profile], t.opts.offline)?
+        check_picker_endpoint(ui,r)?
+        return begin_probe(mut ui,"live",.Some(r.clone()))?
+    }
+    if !ui.prompt.filter.is_empty() && code == "Escape" {
+        ui.prompt.filter = ""
+        show_provider_rows(mut ui)
+        return
+    }
+    if !choosing && code == "d" {
+        if t.disabled { fail problem("model access is disabled at launch") }
+        return begin_probe(mut ui,"detect")?
+    }
+    if code == "q" { ui.focus = .Browse; screen_detail(mut ui); ui.notice = ""; return }
+    if code == "Escape" {
+        if choosing { return screen_providers(mut ui, t)? }
+        if ui.compose { ui.focus = .Browse; screen_detail(mut ui); ui.notice = ""; return }
+        return screen_profiles(mut ui, true)?
+    }
+    if !choosing && code == "a" {
+        if ui.compose {
+            ui.prompt.form = EndpointForm { step: 1 }
+            input_line(mut ui,"")
+            ui.notice = ""
+            return
+        }
+        edit_screen(mut ui, .Prompt, "/providers add ")
+        ui.notice = "NAME --url URL [--kind openai|responses|anthropic] [--model ID]"
+        return
+    }
+    let n = ui.profiles.len()
+    if n == 0 { return }
+    let navigation: Vec<str> = ["j","k","Down","Up","PageDown","PageUp","Home","End"]
+    if navigation.contains(code) {
+        move_provider(mut ui,code)
+        show_provider_rows(mut ui)
+        return
+    }
+    let id = ui.profiles[ui.profile]
+    let name = if choosing { ui.provider.clone() } else { id.clone() }
+    if !choosing && (code == "s" || code == "S") {
+        return begin_key(mut ui,t,if code == "S" { "key $name --key-store keyring" } else { "key $name" })?
+    }
+    if code == "t" {
+        if t.disabled { fail problem("model access is disabled at launch") }
+        if choosing {
+            ui.confirm_test = true
+            ui.notice = "Send one short completion to $name / $id? Charges may apply. [y/N]"
+        } else {
+            let r = provider_route(name, "", t.opts.offline)?
+            begin_probe(mut ui,"test",.Some(r.clone()))?
+        }
+        return
+    }
+    if code == "i" {
+        if ui.compose {
+            if t.disabled { fail problem("model access is disabled at launch") }
+            let r = provider_route(name,"",t.opts.offline)?
+            check_picker_endpoint(ui,r)?
+            ui.prompt.form = EndpointForm { step:5, name:name.clone(),url:origin_of(r.base),scope:endpoint_scope(r) }
+            input_line(mut ui,"")
+            ui.notice = ""
+            return
+        }
+        edit_screen(mut ui, .Prompt, "/providers use $name --model ")
+        return
+    }
+    if code != "Enter" && code != "Ctrl-J" { return }
+    if t.disabled { fail problem("model access is disabled at launch") }
+    if choosing {
+        provider_model(id)?
+        let r = provider_route(name, id, t.opts.offline)?
+        check_picker_endpoint(ui,r)?
+        activate_provider(name, id)?
+        t.explicit_route = true
+        t.opts.route = .Some(Route { thinking: t.thinking.clone(), ..r.clone() })
+        ui.focus = .Browse
+        screen_detail(mut ui)
+        ui.notice = "Selected $id on $name"
+        return
+    }
+    let r = provider_route(name, "", t.opts.offline)?
+    begin_probe(mut ui,"models",.Some(move r))?
+}

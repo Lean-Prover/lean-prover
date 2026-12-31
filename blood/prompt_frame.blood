@@ -1,0 +1,217 @@
+// Cursor positions use terminal cells and one-based terminal coordinates.
+// Paint only clipped, sanitized text. ANSI controls come from this renderer.
+namespace prover
+
+priv struct PromptCanvas { lines: Vec<str> = [], cursor: str = "", actions: Vec<ClickArea> = [] }
+
+// All painting uses absolute cell positions. Group the operations by row so
+// each keystroke or spinner update only writes rows whose contents changed.
+priv fn changed_rows(mut ui: Screen, canvas: PromptCanvas) -> str {
+    let out = "\x1b[?25l"
+    let full = ui.prompt.previous.len() != canvas.lines.len()
+    if full { ui.prompt.previous = [] }
+    for i in 0..canvas.lines.len() {
+        if !full && canvas.lines[i] == ui.prompt.previous[i] { continue }
+        screen_row(mut out,i+1,canvas.lines[i])
+        if full { ui.prompt.previous.push(canvas.lines[i].clone()) }
+        else { ui.prompt.previous[i] = canvas.lines[i].clone() }
+    }
+    ui.prompt.actions = canvas.actions.clone()
+    ui.prompt.layer = prompt_layer(ui)
+    out.push(canvas.cursor)
+    out
+}
+
+priv fn ink(ui: Screen, t: Terminal, tone: str, label: str) -> str {
+    if !ui.color { return label.clone() }
+    if ui.prompt.preview is .Some(styles) { return painted(styles, tone, label) }
+    painted(t.styles, tone, label)
+}
+
+priv fn draw(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64, tone: str, label: str) {
+    if y == 0 || x == 0 || y > ui.rows || x > ui.cols || width == 0 { return }
+    let value = cell(label, std.num.min(width, ui.cols-x+1))
+    frame.lines[y-1].push("\x1b[${y};${x}H${ink(ui, t, tone, value)}")
+}
+
+priv fn prompt_route(ui: Screen, t: Terminal) -> str {
+    if ui.prompt.mode == "Check" { return if no_lean(ui) { "Lean setup required" } else { "Lean 4  ·  local checker" } }
+    if ui.prompt.mode == "Chat" {
+        if ui.prompt.chat_route is .Some(r) { return "${r.model}  ·  ${r.name}" }
+        return if t.disabled { "Model disabled" } else { "Choose a model  /connect" }
+    }
+    if t.opts.route is .Some(r) { return "${r.model}  ·  ${r.name}" }
+    if t.disabled { "Models disabled" } else if no_lean(ui) { "No model selected" } else { "Local tactics  ·  no model" }
+}
+
+priv fn prompt_hint(ui: Screen) -> str {
+    match ui.prompt.mode {
+        "Chat" => "Ask about a proof, tactic or Lean error…",
+        "Check" => "Paste a theorem with a := by proof…",
+        _ => if ui.prompt.posts.is_empty() { "Prove a theorem…  e.g. ∀ n : Nat, n + 0 = n" } else { "Enter another goal, or / for commands…" },
+    }
+}
+
+priv fn draw_tabs(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64) {
+    let pos = x
+    for name in ["Prove","Chat","Check"] {
+        let selected = name == ui.prompt.mode
+        let tag = if selected { if width >= 40 { " ● $name " } else { "[$name]" } } else { " $name " }
+        let w = std.text.str_width(tag)
+        link_label(mut frame,ui,t,y,pos,w,if selected { "tab" } else { "muted" },tag,"/mode $name")
+        pos += w+1
+    }
+    if width >= 44 {
+        prompt_shortcut(mut frame,ui,t,y,x+width-11,"tab","switch","/mode")
+    }
+}
+
+priv fn draw_editor(mut frame: PromptCanvas, mut ui: Screen, t: Terminal, rows: Vec<EditRow>, visible: u64, y: u64, x: u64, width: u64) {
+    let pos = edit_index(rows, ui.cursor)
+    let first = pos+1-std.num.min(pos+1, visible)
+    let index = std.num.min(first, rows.len()-visible)
+    let text_width = width-5
+    let roomy = ui.rows >= 16
+    let top = if roomy { y+2 } else { y+1 }
+    let meta = top+visible+if roomy { 1u64 } else { 0u64 }
+    draw_tabs(mut frame,ui,t,y,x,width)
+    ui.prompt.visual_width = text_width
+    ui.prompt.cursor_top = top
+    ui.prompt.cursor_left = x+3
+    ui.prompt.visible_rows = visible
+    ui.prompt.first_wrap = index
+    for row in y+1..meta+1 {
+        draw(mut frame,ui,t,row,x,1,"input","┃")
+        draw(mut frame,ui,t,row,x+1,width-1,"prompt","")
+    }
+    if ui.line.is_empty() {
+        draw(mut frame,ui,t,top,x+3,text_width,"dim",prompt_hint(ui))
+    } else {
+        for i in 0..visible {
+            let row = rows[index+i]
+            draw_edit_text(mut frame,ui,t,row,top+i,x+3,text_width)
+        }
+    }
+    let action = if ui.prompt.mode == "Check" { "/status" } else if t.disabled { "/models" }
+                 else if t.opts.route.is_none() && (ui.prompt.mode != "Chat" || ui.prompt.chat_route.is_none()) { "/connect" }
+                 else { "/models" }
+    let note = if ui.prompt.mode == "Chat" { "enter send" } else if ui.prompt.mode == "Check" { "enter check" } else { "enter prove" }
+    if ui.line.is_empty() { note = if ui.prompt.posts.is_empty() { "enter sample" } else { "" } }
+    if no_lean(ui) && ui.prompt.inspector.setup.lake.is_empty() && ui.prompt.mode != "Chat" { note = "enter setup" }
+    if ui.prompt.mode == "Chat" && ui.prompt.chat_route.is_none() && !t.disabled { note = "enter models" }
+    if ui.line.starts_with("/") || ui.line.starts_with("@") { note = "enter select" }
+    let right = if width >= 45 { 15u64 } else { 1u64 }
+    let extra = if width >= 62 && ui.prompt.mode != "Check" && !t.disabled && t.thinking != "off" { 10u64 } else { 0u64 }
+    link_label(mut frame,ui,t,meta,x+3,width-right-extra-4,"dim",prompt_route(ui,t),action)
+    if extra > 0 { link_label(mut frame,ui,t,meta,x+width-right-extra,extra,"input",t.thinking,"/thinking") }
+    if right > 1 { draw(mut frame,ui,t,meta,x+width-13,12,"input",note) }
+    let line = meta+1
+    if width >= 64 && ui.rows >= 15 { prompt_shortcut(mut frame,ui,t,line,x+1,"ctrl+j","newline","") }
+    if width >= 41 { prompt_shortcut(mut frame,ui,t,line,x+width-35,"ctrl+o","models","/models") }
+    link_label(mut frame,ui,t,line,x+width-16,15,"muted","ctrl+p commands","/commands")
+    if width < 41 { link_label(mut frame,ui,t,line,x,10,"muted","tab mode","/mode") }
+    let cy = top+pos-index
+    let cx = x+3+std.text.str_width_range(ui.line,rows[pos].start,ui.cursor)
+    frame.cursor.push("\x1b[${cy};${cx}H\x1b[?25h")
+}
+
+priv fn draw_footer(mut frame: PromptCanvas, ui: Screen, t: Terminal, usage: Budget) {
+    let mode = if t.opts.offline { "Offline" } else if t.disabled { "No model" } else { "Lean Prover" }
+    if !t.opts.record { mode.push("  ·  recording off") }
+    let status = "$mode   v${version_string()}"
+    let tone = "muted"
+    let value = ui.notice.clone()
+    if value.starts_with("Error:") { tone = "error" }
+    if !ui.active.is_empty() && !value.starts_with("Error:") {
+        let pulse = ["∙  ", "∙∙ ", "∙∙∙", " ∙∙", "  ∙", "   "]
+        let action = if ui.stopping { "Stopping" } else { ui.prompt.activity.clone() }
+        let hint = if ui.prompt.interrupt != 0 { "esc again to stop" } else { "esc interrupt" }
+        value = "$action ${pulse[ui.tick%pulse.len()]}   ${ui.queued.len()} queued   ${usage.calls} calls   $hint"
+        tone = if ui.stopping { "warn" } else { "accent" }
+    } else if ui.prompt.offset > 0 {
+        value = "${ui.prompt.offset} lines above latest   ·   End returns to latest"
+    }
+    let cy = if ui.rows >= 27 { ui.rows-1 } else { ui.rows }
+    if !value.is_empty() {
+        draw(mut frame, ui, t, cy, 3, ui.cols-4, tone, value)
+        return
+    }
+    if ui.prompt.posts.is_empty() && ui.rows >= 16 {
+        let left = if ui.cols >= 80 { "ctrl+x l sessions" } else { "f1 help" }
+        link_label(mut frame,ui,t,cy,3,18,"muted",left,if ui.cols >= 80 { "/sessions" } else { "/help" })
+        let flag = if t.opts.record { "recording on" } else { "recording off" }
+        let info = if ui.cols >= 60 { "$flag   ·   v${version_string()}" } else { "v${version_string()}" }
+        if t.opts.offline && ui.cols >= 64 { info = "offline   ·   $info" }
+        let x = ui.cols-1-std.text.str_width(info)
+        link_label(mut frame,ui,t,cy,x,std.text.str_width(info),"muted",info,"/status")
+        return
+    }
+    if !ui.prompt.posts.is_empty() && ui.cols >= 40 {
+        if !ui.prompt.inspector.history.is_empty() && ui.prompt.mode != "Chat" {
+            link_label(mut frame,ui,t,cy,3,12,"link","/trace","/trace")
+            link_label(mut frame,ui,t,cy,13,14,"link","/evidence","/evidence")
+            if ui.cols >= 52 && !ui.prompt.change.patch.is_empty() {
+                link_label(mut frame,ui,t,cy,26,8,"link","/diff","/diff")
+            }
+        } else {
+            link_label(mut frame,ui,t,cy,3,13,"link","/sessions","/sessions")
+            link_label(mut frame,ui,t,cy,16,12,"link","/find","/find")
+            if ui.cols >= 62 { link_label(mut frame,ui,t,cy,25,14,"link","/transcript","/transcript") }
+        }
+        let end = if ui.cols >= 88 { "ctrl+x n  new session    f1  shortcuts" } else { "f1  shortcuts" }
+        let n = std.text.str_width(end)
+        if ui.cols >= 88 { link_label(mut frame,ui,t,cy,ui.cols-n-1,21,"muted","ctrl+x n  new session","") }
+        link_label(mut frame,ui,t,cy,ui.cols-14,13,"muted","f1  shortcuts","/help")
+        return
+    }
+    let size = std.text.str_width(status)
+    if ui.cols >= size+22 {
+        draw(mut frame, ui, t, cy, 3, ui.cols-size-6, "muted", ui.prompt.dir)
+        draw(mut frame, ui, t, cy, ui.cols-size-1, size, "muted", status)
+    } else { draw(mut frame, ui, t, cy, 3, ui.cols-4, "muted", mode) }
+}
+
+priv fn prompt_frame(mut ui: Screen, t: Terminal, usage: Budget) -> str {
+    let frame = PromptCanvas {}
+    let blank = if ui.color { ink(ui, t, "body", " ".repeat(ui.cols)) } else { "" }
+    for _ in 0..ui.rows { frame.lines.push(blank.clone()) }
+    if ui.prompt.secret.is_some() { draw_key(mut frame,ui,t); return changed_rows(mut ui,frame) }
+    if !ui.prompt.inspector.tab.is_empty() { draw_inspector(mut frame,mut ui,t,usage); return changed_rows(mut ui,frame) }
+    if !ui.prompt.review.change.patch.is_empty() { draw_diff(mut frame,mut ui,t); return changed_rows(mut ui,frame) }
+    if ui.prompt.form.step != 0 { draw_connection(mut frame,ui,t); return changed_rows(mut ui,frame) }
+    if !ui.prompt.picker.name.is_empty() { draw_picker(mut frame,mut ui,t); return changed_rows(mut ui,frame) }
+    if !ui.prompt.file.name.is_empty() { draw_source(mut frame,mut ui,t); return changed_rows(mut ui,frame) }
+    if ui.focus != .Browse { draw_manager(mut frame,ui,t); return changed_rows(mut ui,frame) }
+    if ui.prompt.leader != 0 { draw_leader(mut frame,ui,t); return changed_rows(mut ui,frame) }
+    let home = ui.prompt.posts.is_empty() && ui.active.is_empty()
+    let side = if !home && ui.cols >= 112 && ui.prompt.sidebar { std.num.min(ui.cols/4+3,39u64) } else { 0u64 }
+    let main = ui.cols-side
+    let width = if home { std.num.min(80u64, main-4) } else { main-4 }
+    let x = (main-width)/2+1
+    let choices = prompt_matches(ui,t)
+    let rows = edit_rows(ui.line, width-5)
+    let visible = std.num.min(rows.len(), std.num.min(8u64, std.num.max(1u64, ui.rows/4)))
+    let height = visible+if ui.rows >= 16 { 6u64 } else { 4u64 }
+    let bottom = if ui.rows >= 27 { 3u64 } else if ui.rows >= 16 { 2u64 } else { 1u64 }
+    let y = ui.rows-height-bottom+1
+    if home {
+        let centered = (ui.rows-height)/2+if ui.rows >= 20 { 3u64 } else { 2u64 }
+        y = std.num.min(y,centered)
+        if ui.rows >= 15 { draw_home_bar(mut frame,ui,t) }
+        if y >= 4 && choices.is_empty() {
+            if y >= 10 || ui.cols < 66 { draw_brand(mut frame,ui,t,y-1) }
+            else if ui.rows < 15 { draw_brand(mut frame,ui,t,3) }
+        }
+        if y+height+1 < ui.rows-bottom+1 && ui.rows >= 18 {
+            draw_home_tools(mut frame,ui,t,y+height+1,x,width)
+        }
+    } else {
+        draw_thread(mut frame, mut ui, t, main, y)
+        if side > 0 { draw_sidebar(mut frame, ui, t, main+1, side, usage) }
+    }
+    draw_footer(mut frame, ui, t, usage)
+    draw_editor(mut frame, mut ui, t, rows, visible, y, x, width)
+    ui.prompt.choice_count = 0
+    if !choices.is_empty() { draw_suggestions(mut frame,mut ui,t,choices,y,x,width) }
+    changed_rows(mut ui,frame)
+}

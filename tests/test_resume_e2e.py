@@ -47,7 +47,7 @@ def _build(request, monkeypatch):
             return True, ""
         return False, f"{lean_file.name}:1:1: error: goals remain\n"
 
-    monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")  # the audit needs real Lean
+    request.getfixturevalue("scripted_audit")
     monkeypatch.setattr(loop.lean, "check_file", check)
 
 

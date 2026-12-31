@@ -1,0 +1,200 @@
+// A syntactic reading for a human reviewer. No elaboration or equivalence claims.
+namespace prover
+
+priv fn clean_text(s: str) -> str fails { Problem } {
+    let i = 0u64
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        let c = ch.c
+        if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) ||
+           (c == 13 && (i+1 == s.len() || s.byte(i+1) != 10)) || c == 173 || c == 1564 ||
+           (c >= 8203 && c <= 8207) || (c >= 8234 && c <= 8238) || (c >= 8288 && c <= 8303) || c == 65279 {
+            fail problem("remove control or invisible formatting characters before review")
+        }
+        i += ch.len
+    }
+    s.trim()
+}
+
+priv fn mask_nested(s: str) -> str fails { Problem } {
+    let stack: Vec<str> = []
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let size = std.text.decode_char(s, i).len
+        let piece = s[i..i+size]
+        match piece {
+            "(" => stack.push(")"), "{" => stack.push("}"), "[" => stack.push("]"),
+            "⦃" => stack.push("⦄"), "⟨" => stack.push("⟩"),
+            ")" | "}" | "]" | "⦄" | "⟩" => {
+                if (stack.pop() ?? "") != piece { fail problem("mismatched delimiters in statement") }
+            },
+            _ => {},
+        }
+        if stack.is_empty() { out.push(piece) } else { out.push(" ".repeat(size)) }
+        i += size
+    }
+    if !stack.is_empty() { fail problem("unclosed delimiter in statement") }
+    out
+}
+
+priv fn add_binder(body: str, kind: str, origin: str, mut binders: Vec<std.json.Value>) fails { Problem } {
+    let sep = body.find(":") ?? body.len()
+    let names = body[0..sep].clone().split_whitespace()
+    let typ = if sep < body.len() { body[sep+1..body.len()].trim() } else { "" }
+    if sep == body.len() && kind == "instance" { names.clear(); typ = body.trim() }
+    if (names.is_empty() && kind != "instance") || names.any({ n => n != "_" && !simple_name(n) }) ||
+       ((sep < body.len() || kind == "instance") && typ.is_empty()) { fail problem("unsupported $origin binder") }
+    binders.push(object([("kind", string(kind)), ("origin", string(origin)), ("names", encode(names)), ("type", optional_string(typ))]))
+}
+
+priv fn parse_binders(text: str, origin: str, mut binders: Vec<std.json.Value>) fails { Problem } {
+    let s = text.trim()
+    let at = 0u64
+    if s.starts_with("(") || s.starts_with("[") || s.starts_with("{") || s.starts_with("⦃") {
+        let flat = mask_nested(s)?
+        let i = 0u64
+        while i < flat.len() {
+            let size = std.text.decode_char(flat, i).len
+            let c = flat[i..i+size]
+            let kind = match c {
+                ")" => "explicit", "}" => "implicit", "]" => "instance", "⦄" => "strict implicit", _ => "",
+            }
+            i += size
+            if kind.is_empty() { continue }
+            let group = s[at..i].trim()
+            if group.len() <= 2*size { fail problem("empty binder") }
+            add_binder(group[size..group.len()-size], kind, origin, mut binders)?
+            at = i
+        }
+    }
+    if !s[at..s.len()].trim().is_empty() { add_binder(s[at..s.len()], "explicit", origin, mut binders)? }
+}
+
+priv fn likely_premises(binders: Vec<std.json.Value>) -> Vec<str> fails { Problem } {
+    let props = Set.new<str>()
+    for b in binders {
+        if text(b, "type") == "Prop" {
+            for name in decode<Vec<str>>(field(b, "names"))? { props.insert(name.clone()) }
+        }
+    }
+    let found: Vec<str> = []
+    for b in binders {
+        if text(b, "kind") == "instance" { continue }
+        let typ = text(b, "type")
+        let hypothesis = typ.replace("->", "→")
+        let probable = props.contains(typ)
+        for mark in ["=", "≠", "≤", "≥", "<", ">", "∈", "∣", "∧", "∨", "¬", "↔"] {
+            if hypothesis.contains(mark) { probable = true }
+        }
+        for token in tokens(hypothesis) {
+            if token.word == "True" || token.word == "False" || token.word == "Even" || token.word == "Odd" || token.word == "Prime" {
+                probable = true
+            }
+        }
+        if probable {
+            let names = decode<Vec<str>>(field(b, "names"))?
+            found.push("${std.text.join(names, " ")} : $typ")
+        }
+    }
+    found
+}
+
+priv fn statement_parts(rest: str) -> std.json.Value fails { Problem } {
+    let .Ok(sep) = try mask_nested(rest)?.find(":") else { fail problem("missing theorem type") }
+    let binders: Vec<std.json.Value> = []
+    parse_binders(rest[0..sep], "declaration", mut binders)?
+    let target = rest[sep+1..rest.len()].trim()
+    let implications: Vec<str> = []
+    let steps = 0u64
+    loop {
+        if steps >= 128 { fail problem("too many quantifiers or implications") }
+        steps += 1
+        if target.is_empty() || target.starts_with(":") { fail problem("missing conclusion") }
+        let flat = mask_nested(target)?
+        if target.starts_with("∀") || target.starts_with("forall ") || target.starts_with("forall\n") {
+            let start = if target.starts_with("∀") { 3u64 } else { 6u64 }
+            let .Ok(end) = try flat.find(",") else { fail problem("expected comma after universal quantifier") }
+            let bound = target[start..end].trim()
+            if bound.is_empty() { fail problem("empty universal quantifier") }
+            for op in ["∈", "≤", "≥", "<", ">"] {
+                if (try bound.split_once(op)) is .Ok(parts) && simple_name(parts.before.trim()) && !parts.after.trim().is_empty() {
+                    implications.push(bound.clone())
+                    bound = parts.before.trim()
+                    break
+                }
+            }
+            parse_binders(bound, "forall", mut binders)?
+            target = target[end+1..target.len()].trim()
+        } else {
+            let unicode = flat.find("→") ?? flat.len()
+            let arrow = std.num.min(unicode, flat.find("->") ?? flat.len())
+            if arrow == flat.len() { break }
+            let len = if arrow == unicode { 3u64 } else { 2u64 }
+            let prefix = flat[0..arrow+len].clone()
+            if prefix.contains("∃") || prefix.contains("↔") || prefix.contains("<->") ||
+               tokens(prefix).any({ t => t.word == "if" || t.word == "let" || t.word == "fun" || t.word == "exists" }) { break }
+            if arrow == 0 { fail problem("empty premise") }
+            implications.push(target[0..arrow].trim())
+            target = target[arrow+len..target.len()].trim()
+        }
+    }
+    let premises = likely_premises(binders)?
+    premises.append_move(move implications)
+    object([("binders", array(move binders)), ("premises", encode(premises)), ("conclusion", string(target))])
+}
+
+priv fn describe(statement: str) -> std.json.Value fails { Problem } {
+    guard_source(statement, false)?
+    let words = tokens(statement)
+    if words.len() < 4 || (words[0].word != "theorem" && words[0].word != "lemma") {
+        fail problem("expected a named theorem or lemma")
+    }
+    let id = 1u64
+    let name = words[id].word.clone()
+    if !simple_name(name) { fail problem("invalid declaration name") }
+    while id+2 < words.len() && words[id+1].word == "." {
+        id += 2
+        if !simple_name(words[id].word) { fail problem("invalid declaration name") }
+        name.push(".${words[id].word}")
+    }
+    let at = words[id].stop
+    let rest = ""
+    let blocked: Vec<str> = ["theorem", "lemma", "example", "axiom", "def", "instance", "import", "open", "namespace",
+                             "syntax", "macro", "set_option", "abbrev", "variable", "sorry", "admit", "by", "#", ";", "\x60"]
+    let assignment = false
+    for i in id+1..words.len() {
+        let t = words[i]
+        if t.word == ":=" {
+            assignment = true
+            if words[words.len()-1].word != "sorry" ||
+               !(i+2 == words.len() || (i+3 == words.len() && words[i+1].word == "by")) {
+                fail problem("expected one theorem without a proof or with a sorry placeholder")
+            }
+            break
+        }
+        if blocked.contains(t.word) || t.word.starts_with("\"") || t.word.contains("«") || t.word.contains("»") {
+            fail problem("unsupported command or syntax in theorem")
+        }
+        let gap = statement[at..t.start]
+        if gap.contains("/-") || gap.contains("--") { rest.push(" ") } else { rest.push(gap) }
+        rest.push(t.word)
+        at = t.stop
+    }
+    if statement.count(":=") != (if assignment { 1u64 } else { 0u64 }) { fail problem("ambiguous theorem assignment") }
+    merged(statement_parts(rest)?, object([("declaration", string(name))]))
+}
+
+test "explain grouped binders, universal quantifiers, hypotheses and nested arrows" {
+    let result = describe("theorem Chain.combine {α : Type} [inst : PartialOrder α] (f : (Nat → Nat) → α) (x y z : α) (h : x ≤ y) : y ≤ z → ∀ (u v : α), (u ≤ v → u ≤ z) → x ≤ z := by sorry")?
+    assert text(result, "declaration") == "Chain.combine"
+    assert field(result, "binders").len() == 6
+    assert decode<Vec<str>>(field(result, "premises"))? == ["h : x ≤ y", "y ≤ z", "(u ≤ v → u ≤ z)"]
+    assert text(result, "conclusion") == "x ≤ z"
+    let bounded = describe("theorem test : ∀ n < 7, n ≤ 6")?
+    assert field(bounded, "premises").len() == 1
+    assert (try describe("theorem t (x : Nat] : x = x")).is_err()
+    assert (try describe("theorem t : True := by trivial")).is_err()
+    assert (try describe("theorem t : ∀ n : Nat")).is_err()
+    assert (try describe("theorem t : True\naxiom u : False")).is_err()
+}

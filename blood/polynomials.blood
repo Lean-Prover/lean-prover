@@ -1,0 +1,115 @@
+// A monomial stores its variable names once per factor in sorted order.
+// Arithmetic is sparse. Zero coefficients are removed immediately.
+namespace prover
+
+@derive(std.Eq)
+priv struct Monomial { powers: Vec<str>, coeff: Fraction }
+
+priv fn constant_poly(c: Fraction) -> Vec<Monomial> {
+    if c.top.is_zero() { return [] }
+    [Monomial { powers: [], coeff: c.clone() }]
+}
+
+priv fn var_poly(name: str) -> Vec<Monomial> {
+    [Monomial { powers: [name.clone()], coeff: whole_q(1) }]
+}
+
+priv fn poly_constant(p: Vec<Monomial>) -> Fraction fails { Problem } {
+    if p.is_empty() { return whole_q(0) }
+    if p.len() != 1 || !p[0].powers.is_empty() { fail problem("expected a constant") }
+    p[0].coeff.clone()
+}
+
+priv fn poly_coeff(p: Vec<Monomial>, powers: Vec<str>) -> Fraction {
+    for t in p { if t.powers == powers { return t.coeff.clone() } }
+    whole_q(0)
+}
+
+priv fn poly_variables(p: Vec<Monomial>) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in p { for name in t.powers { if !names.contains(name) { names.push(name.clone()) } } }
+    names.sort()
+    names
+}
+
+priv fn poly_term(mut p: Vec<Monomial>, powers: Vec<str>, c: Fraction) fails { Problem } {
+    if c.top.is_zero() { return }
+    if powers.len() > 24 { fail problem("large degree") }
+    for i in 0..p.len() {
+        if p[i].powers != powers { continue }
+        let next = add_q(p[i].coeff, c)?
+        if next.top.is_zero() {
+            let .Ok(_) = (try p.remove(i)) else { fail problem("missing term") }
+        } else { p[i].coeff = move next }
+        return
+    }
+    if p.len() >= 200 { fail problem("too many terms") }
+    p.push(Monomial { powers: powers.clone(), coeff: c.clone() })
+}
+
+priv fn add_poly(p: Vec<Monomial>, q: Vec<Monomial>, times: Fraction) -> Vec<Monomial> fails { Problem } {
+    let result = p.clone()
+    for t in q { poly_term(mut result, t.powers, mul_q(times, t.coeff)?)? }
+    result
+}
+
+priv fn mul_poly(p: Vec<Monomial>, q: Vec<Monomial>) -> Vec<Monomial> fails { Problem } {
+    if p.len()*q.len() > 5000 { fail problem("too many cross terms") }
+    let result: Vec<Monomial> = []
+    for a in p {
+        for b in q {
+            let powers = a.powers.clone()
+            powers.append_cloned(b.powers)
+            powers.sort()
+            poly_term(mut result, powers, mul_q(a.coeff, b.coeff)?)?
+        }
+    }
+    result
+}
+
+priv fn power_poly(p: Vec<Monomial>, k: u64) -> Vec<Monomial> fails { Problem } {
+    if (try poly_constant(p)) is .Ok(c) { return constant_poly(power_q(c, k)?) }
+    if k > 24 { fail problem("large power") }
+    let result = constant_poly(whole_q(1))
+    for _ in 0..k { result = mul_poly(result, p)? }
+    result
+}
+
+priv fn subst_poly(p: Vec<Monomial>, name: str, value: Vec<Monomial>) -> Vec<Monomial> fails { Problem } {
+    let result: Vec<Monomial> = []
+    for t in p {
+        let other = [x.clone() for x in t.powers if x != name]
+        let k = t.powers.len()-other.len()
+        if k == 0 { poly_term(mut result, t.powers, t.coeff)?; continue }
+        let base: Vec<Monomial> = [Monomial { powers: other, coeff: t.coeff.clone() }]
+        let expanded = mul_poly(base, power_poly(value, k)?)?
+        for item in expanded { poly_term(mut result, item.powers, item.coeff)? }
+    }
+    result
+}
+
+priv fn show_poly(p: Vec<Monomial>) -> str {
+    let terms = p.clone()
+    terms.sort_by { a, b =>
+        if a.powers.len() == b.powers.len() { std.text.join(a.powers, " ").cmp(std.text.join(b.powers, " ")) }
+        else { b.powers.len().cmp(a.powers.len()) }
+    }
+    let s = ""
+    for t in terms {
+        let c = t.coeff
+        if c.top.is_neg() { s.push(if s.is_empty() { "-" } else { " - " }) }
+        else if !s.is_empty() { s.push(" + ") }
+        let magnitude = if c.top.is_neg() { minus_q(c) } else { c.clone() }
+        let factors: Vec<str> = []
+        if magnitude != whole_q(1) || t.powers.is_empty() { factors.push(show_q(magnitude)) }
+        let i = 0u64
+        while i < t.powers.len() {
+            let name = t.powers[i]
+            let at = i
+            while i < t.powers.len() && t.powers[i] == name { i += 1 }
+            factors.push(if i-at == 1 { name.clone() } else { "$name ^ ${i-at}" })
+        }
+        s.push(std.text.join(factors, " * "))
+    }
+    if s.is_empty() { "0" } else { s }
+}

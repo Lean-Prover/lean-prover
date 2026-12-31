@@ -1,0 +1,187 @@
+namespace prover
+
+@derive(std.Json)
+priv struct Message { severity: str, line: u64, text: str }
+
+@derive(std.Json)
+priv struct Attempt {
+    tactic: str, ok: bool, sketch: bool, goals: Vec<str>, error: str, suggestions: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Site {
+    start: u64, stop: u64, decl: str, tactic: bool, proof: bool, goals: Vec<str>,
+    attempts: Vec<Attempt>, refutation: std.json.Value, contradiction: Option<str>,
+    times: std.json.Value = .Null, statement: Option<str> = .None,
+    parts: std.json.Value = .Null, own: std.json.Value = .Null,
+}
+
+@derive(std.Json)
+priv struct Scan { messages: Vec<Message>, sorries: Vec<Site>, theorems: std.json.Value = .Null }
+
+priv struct Gap {
+    index: u64, line: u64, site: Site, solution: str,
+    sketch: str = "", lemmas: Vec<str> = [], best: str = "", best_goals: str = "",
+    best_score: u64 = 2000000, error: str = "", check: std.json.Value = .Null,
+}
+
+priv fn hammers() -> Vec<str> {
+    ["rfl", "assumption", "simp", "omega", "decide", "norm_num", "ring", "linarith",
+     "positivity", "simp_all", "grind", "tauto", "aesop", "nlinarith", "field_simp", "exact?"]
+}
+
+priv fn winner(attempts: Vec<Attempt>) -> str {
+    for attempt in attempts {
+        if !attempt.ok || attempt.sketch || !attempt.goals.is_empty() || !attempt.error.is_empty() { continue }
+        if !attempt.tactic.ends_with("?") { return attempt.tactic.clone() }
+        for suggestion in attempt.suggestions {
+            let s = (suggestion.trim().strip_prefix("Try this") ?? suggestion.clone()).trim()
+            s = (s.strip_prefix(":") ?? s.clone()).trim()
+            if s.starts_with("[") {
+                if (try s.split_once("]")) is .Ok(pair) { s = pair.after.trim() }
+            }
+            if !s.is_empty() { return s }
+        }
+    }
+    ""
+}
+
+priv fn request_for(p: Project, command: str, chosen: Target, source: str)
+    -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let path = "${p.dir}/Source.lean"
+    save(path, source)?
+    let req = std.json.object()
+    req.push("command", string(command))
+    req.push("file", string(path))
+    let settings = field(p.setup.meta, "options")
+    // Check standalone statements without silently accepting misspelled
+    // multi-letter constants as implicit parameters. Keep file offsets intact.
+    if chosen.strict { settings = merged(settings, object([("relaxedAutoImplicit", boolean(false))])) }
+    req.push("options", settings)
+    req.push("name", string(chosen.path))
+    if chosen.line > 0 {
+        let (a, b) = line_range(source, chosen.line)?
+        req.push("within", array([array([number(a), number(b)])]))
+    }
+    if !chosen.decl.is_empty() { req.push("decl", string(chosen.decl)) }
+    req.finish()
+}
+
+priv fn scan(p: Project, chosen: Target, source: str, options: std.json.Value) -> Scan needs { Runtime } fails { Problem } {
+    let req = request_for(p, "scan", chosen, source)?
+    let response = tool(p, merged(req, options))?
+    decode_scan(response, source)?
+}
+
+priv fn decode_scan(response: std.json.Value, source: str) -> Scan fails { Problem } {
+    let result = decode<Scan>(response)?
+    for site in result.sorries { validate_range(source, site.start, site.stop)? }
+    result
+}
+
+priv fn require_clean(messages: Vec<Message>) fails { Problem } {
+    for m in messages {
+        if m.severity == "error" { fail problem("Lean error at line ${m.line}: ${m.text}") }
+    }
+}
+
+priv fn select_gaps(chosen: Target, source: str, result: Scan) -> Vec<Gap> {
+    let gaps: Vec<Gap> = []
+    for i in 0..result.sorries.len() {
+        let site = result.sorries[i]
+        let line = 1 + source[0..site.start].count("\n")
+        if chosen.line > 0 && line != chosen.line { continue }
+        if !chosen.decl.is_empty() && site.decl != chosen.decl && !site.decl.ends_with(".${chosen.decl}") { continue }
+        let solution = if site.proof { winner(site.attempts) } else { "" }
+        gaps.push(Gap { index: i, line, site: site.clone(), solution })
+    }
+    gaps
+}
+
+priv fn automate(p: Project, chosen: Target, source: str, cases: u64, vacuous: bool, jobs: u64 = 4)
+    -> Vec<Gap> needs { Runtime } fails { Problem } {
+    let session = LeanSession {}
+    defer close_helper(move session)
+    let answer = automated_scan(mut session, p, chosen, source, cases, vacuous, jobs)?
+    automatic_gaps(mut session, p, chosen, source, answer, jobs)?
+}
+
+priv fn automated_scan(mut session: LeanSession, p: Project, chosen: Target, source: str, cases: u64, vacuous: bool, jobs: u64)
+    -> Scan needs { Runtime } fails { Problem } {
+    let options = object([("tactics", encode([t.clone() for t in hammers() if !t.ends_with("?")])), ("refute", number(cases)),
+                          ("vacuous", boolean(vacuous)), ("seconds", number(20)),
+                          ("total", number(90)), ("own", encode(local_modules(p.root))), ("jobs", number(jobs))])
+    let answer = session_scan(mut session, p, chosen, source, options)?
+    require_clean(answer.messages)?
+    answer
+}
+
+priv fn apply_solutions(source: str, gaps: Vec<Gap>) -> str fails { Problem } {
+    let edits: Vec<Edit> = []
+    for gap in gaps {
+        if gap.solution.is_empty() { continue }
+        guard_source(gap.solution, true)?
+        edits.push(replacement(source, gap.site.start, gap.site.stop, gap.site.tactic, gap.solution)?)
+    }
+    splice(source, move edits)?
+}
+
+priv fn gap_status(gap: Gap) -> str {
+    if !gap.solution.is_empty() { return "filled" }
+    if gap.site.refutation.is_object() { return "counterexample" }
+    if gap.site.proof { "open" } else { "data" }
+}
+
+priv fn optional_string(s: str) -> std.json.Value {
+    if s.is_empty() { .Null } else { string(s) }
+}
+
+priv fn gap_info(gap: Gap) -> std.json.Value {
+    object([("line", number(gap.line)), ("declaration", string(gap.site.decl)), ("status", string(gap_status(gap))),
+            ("scope", string("goal")), ("goals", encode(gap.site.goals)), ("proof", optional_string(gap.solution)),
+            ("counterexample", gap.site.refutation.clone()), ("sketch", optional_string(gap.sketch)), ("lemmas", encode(gap.lemmas)),
+            ("contradictory_assumptions", boolean(gap.site.contradiction.is_some())),
+            ("attempts", number(gap.site.attempts.len())), ("error", optional_string(gap.error))])
+}
+
+priv fn verdict(g: Gap, evidence: std.json.Value = .Null) -> std.json.Value {
+    let refuted = evidence.is_object()
+    object([("line", number(g.line)), ("declaration", string(g.site.decl)),
+            ("verdict", string(if refuted { "false" } else { "unknown" })),
+            ("scope", string(if refuted { "theorem" } else { "goal" })), ("refuted", boolean(refuted)),
+            ("goals", encode(g.site.goals)), ("values", field(g.site.refutation, "values")),
+            ("candidate", if refuted { .Null } else { field(g.site.refutation, "lean") }),
+            ("proof", field(evidence, "lean")), ("evidence", evidence.clone()), ("closed_by", optional_string(g.solution)),
+            ("contradictory_assumptions", boolean(g.site.contradiction.is_some()))])
+}
+
+priv fn test_gap(p: Project, input: str, original: str, gap: Gap, fallback: Option<Options>)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    if gap.site.refutation.is_object() {
+        return verdict(gap, checked_refutation(p, input, original, header(), gap.site.refutation)?)
+    }
+    if gap.solution.is_empty() && fallback is .Some(opts) && gap.site.statement is .Some(statement) {
+        if !statement.trim().is_empty() {
+            let result = prove("theorem prover_negation : ¬ ($statement) := by", opts)
+            if outcome(result) == "verified" {
+                let proposal = object([("statement", string(statement)), ("values", array([]))])
+                return verdict(gap, checked_refutation(p, input, original, header(), proposal, result.proof)?)
+            }
+        }
+    }
+    verdict(gap)
+}
+
+priv fn disprove(s: str, cases: u64, timeout: u64, file: bool, fallback: Option<Options> = .None) -> Vec<std.json.Value> needs { Runtime } fails { Problem } {
+    let chosen = if file { target(s)? } else { Target { path: "" } }
+    let source = if file { read(chosen.path)? } else { "${header()}${signature(s, true)?} sorry\n" }
+    if !file { guard_source(source, false)? }
+    let p = open_project(chosen.path, timeout)?
+    defer discard_dir(p.dir)
+    let gaps = automate(p, chosen, source, cases, true)?
+    if !file {
+        if gaps.is_empty() { fail problem("Lean found no statement to test") }
+        return [test_gap(p, s, source, gaps[gaps.len()-1], fallback)?]
+    }
+    [verdict(g) for g in gaps]
+}

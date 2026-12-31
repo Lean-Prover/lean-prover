@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import llm, prover_loop, search
+from agent import disprove, llm, prover_loop, search
 from tests.lean_project import make_project, needs_lean
 
 pytestmark = needs_lean
@@ -52,6 +52,8 @@ def test_no_model_for_what_automation_can_do(run) -> None:
 def test_false_statement_ends_the_run(run) -> None:
     r, asked = run("theorem t (n : Nat) : n < 5 := by", max_steps=5)
     assert not r.proved and not asked
+    assert disprove.is_refuted(r.statement, r.refutation)
+    assert r.refutation["check"]["replayed"] is True
     assert r.refutation["values"] == [["n", "5"]]
 
 
@@ -157,8 +159,9 @@ def test_beam_search_reports_every_problem(tmp_path, monkeypatch, capsys) -> Non
         return search.main(["--problems", str(problems), "--out", str(out)])
 
     assert run("a", "b", "c") == 0
+    # A bare historical sample cannot count as a verified refutation.
     assert [(r["proved"], r["false"], r["error"][:13]) for r in json.loads(out.read_text())] == [
-        (True, False, ""), (False, False, "the statement"), (False, True, "")]
+        (True, False, ""), (False, False, "the statement"), (False, False, "")]
     printed = capsys.readouterr()
     assert "1/3 proved" in printed.out and "b: the statement does not compile" in printed.err
     assert run("b") == 2

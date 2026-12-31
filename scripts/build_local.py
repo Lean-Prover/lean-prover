@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -18,6 +19,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / "clients/typescript"
 EDITOR = ROOT / "editors/vscode"
+REPORT_SCHEMA = Path("agent/proofkit/verification-report.schema.json")
+
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from agent.proofkit.report import matches_theorem_reply
 
 
 def run(*args, cwd=ROOT, capture=False):
@@ -40,8 +47,11 @@ def stage_sources(root, dest):
         if not line.startswith("include "):
             raise ValueError("Expected explicit includes in MANIFEST.in")
         files.extend(line.split()[1:])
+    extensions = {".py", ".lean", ".html", ".tcss", ".typed"}
+    # The schema is a package resource. Never sweep in arbitrary JSON files,
+    # which may contain local endpoint settings, credentials or proof data.
     files.extend(p.relative_to(root) for p in (root / "agent").rglob("*")
-                 if p.suffix in {".py", ".lean", ".html", ".tcss", ".typed"} and p.is_file())
+                 if (p.suffix in extensions or p == root / REPORT_SCHEMA) and p.is_file())
     for name in files:
         source = root / name
         if not source.resolve().is_relative_to(root) or ".." in Path(name).parts or Path(name).is_absolute():
@@ -64,8 +74,37 @@ def build_wheel(work, packages, flags):
     run("uv", "build", "--wheel", "--python", sys.executable, "--out-dir", packages, "--quiet",
         *[opt for opt in options if opt not in flags], *flags, source, cwd=work)
     wheel, = packages.glob("*.whl")
+    check_wheel_schema(ROOT, wheel)
+    check_sdk_notice(wheel)
     print(f"Built {wheel.name}", flush=True)
     return wheel
+
+
+def check_sdk_notice(package):
+    """Verify shipped bytes. A manifest field alone cannot replace the license text."""
+    notice = (ROOT / "LICENSE").read_bytes()
+    if package.suffix == ".whl":
+        with zipfile.ZipFile(package) as archive:
+            paths = [name for name in archive.namelist()
+                     if name.endswith((".dist-info/LICENSE", ".dist-info/licenses/LICENSE"))]
+            if len(paths) == 1 and archive.read(paths[0]) == notice:
+                return
+    elif package.suffix == ".tgz":
+        with tarfile.open(package, "r:gz") as tar:
+            entries = [item for item in tar if item.name == "package/LICENSE"]
+            if len(entries) == 1 and entries[0].isfile() and entries[0].size == len(notice):
+                with tar.extractfile(entries[0]) as stream:
+                    if stream.read() == notice:
+                        return
+    raise ValueError(f"Missing or stale Lean-Prover license in {package.name}")
+
+
+def check_wheel_schema(root, wheel):
+    with zipfile.ZipFile(wheel) as archive:
+        entry = REPORT_SCHEMA.as_posix()
+        if (archive.namelist().count(entry) != 1
+                or archive.read(entry) != (root / REPORT_SCHEMA).read_bytes()):
+            raise ValueError("Packaged proof report schema is missing or stale")
 
 
 def use_wheel(work, wheel):
@@ -105,6 +144,7 @@ def check_clients(work, packages):
 def check_packages(work, packages):
     run("npm", "pack", "--offline", "--ignore-scripts", "--loglevel=error", "--pack-destination", packages, cwd=CLIENT)
     tarball, = packages.glob("*.tgz")
+    check_sdk_notice(tarball)
     run("npm", "install", "--prefix", work, "--offline", "--no-audit", "--no-fund", "--ignore-scripts",
         tarball, cwd=work)
     run("prover", "init", "--demo", cwd=work, capture=True)
@@ -124,10 +164,11 @@ def verify_replays(source, mcp, node):
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     for result in (mcp, node):
         check = result["check"]
-        if not (result["verified"] and check["ok"] and check["replayed"] and not check["findings"]):
-            raise ValueError("Installed client failed kernel replay")
-        if check["receipt"]["sha256"] != {str(source): digest}:
+        if check.get("receipt", {}).get("sha256") != {str(source): digest}:
             raise ValueError("Client checked a different source")
+        if not (result.get("verified") is True and result.get("scope") == "file_snapshot"
+                and matches_theorem_reply(check, digest, digest)):
+            raise ValueError("Installed client failed kernel replay")
     if (not mcp["tools"] or len(set(mcp["tools"])) != len(mcp["tools"])
             or sorted(mcp["tools"]) != sorted(node["tools"])):
         raise ValueError("MCP and Node tool registries differ")
@@ -157,11 +198,14 @@ def package(web, packages):
         if not (dist / page).is_file():
             raise ValueError(f"Missing website file {page}")
     assets = {f"lean-prover-web/dist/{p.relative_to(dist).as_posix()}": p for p in dist.rglob("*") if p.is_file()}
-    assets["lean-prover-web/scripts/workspace.py"] = web / "scripts/workspace.py"
+    for name in ("workspace.py", "proof_replies.py"):
+        assets[f"lean-prover-web/scripts/{name}"] = web / "scripts" / name
     assets["lean-prover-web/README.md"] = web / "docs/LOCAL-WORKSPACE.md"
+    assets["lean-prover-web/LICENSE"] = web / "LICENSE"
     archive(packages / "lean-prover-web.zip", assets)
-    archive(packages / "lean-prover-vscode.zip", {f"lean-prover/{name}": EDITOR / name
-                                                  for name in ("README.md", "package.json", "extension.js")})
+    extension = {f"lean-prover/{name}": EDITOR / name for name in ("README.md", "package.json", "extension.js")}
+    extension["lean-prover/LICENSE"] = ROOT / "LICENSE"
+    archive(packages / "lean-prover-vscode.zip", extension)
     wheel, = packages.glob("*.whl")
     client, = packages.glob("*.tgz")
     items = [wheel, client, packages / "lean-prover-web.zip", packages / "lean-prover-vscode.zip"]
@@ -169,6 +213,7 @@ def package(web, packages):
     sums.write_text(checksums(items))
     files = {f"lean-prover-local/dist/{path.name}": path for path in [*items, sums]}
     files["lean-prover-local/README.md"] = ROOT / "docs/LOCAL-BUILD.md"
+    files["lean-prover-local/LICENSE"] = ROOT / "LICENSE"
     bundle = packages / "lean-prover-local.zip"
     archive(bundle, files)
     sums.write_text(checksums([*items, bundle]))

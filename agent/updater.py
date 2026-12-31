@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from .version import current_version
 
 DEFAULT_PACKAGE_NAME = "lean-prover"
+# Nobody owns this name on PyPI yet, so anyone could register it and have this
+# command install their code. Set to True only once the project publishes there.
+PUBLISHED_ON_PYPI = False
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+-]*$")
 
@@ -66,6 +69,10 @@ def run_updater(
     cmd_str = shlex.join(command)
     if dry_run:
         return UpdateResult(ok=True, command=cmd_str, returncode=0, output="(dry run)")
+
+    if not PUBLISHED_ON_PYPI:
+        return UpdateResult(ok=False, command="", returncode=2,
+                            output="lean-prover is not published on PyPI. Update your checkout with git pull instead.")
 
     from .provider_config import offline
 

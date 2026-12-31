@@ -1,0 +1,174 @@
+// Undo and fork stage a prefix of the chat. The parent is immutable.
+// A new file is created only after the first successful reply on that branch.
+namespace prover
+
+priv struct ChatEdit { active: bool = false, keep: u64 = 0, restored: str = "" }
+
+priv fn chat_idle(ui: Screen) fails { Problem } {
+    if !ui.active.is_empty() || !ui.queued.is_empty() || ui.probing {
+        fail problem("wait for current work or stop it before changing chat history")
+    }
+}
+
+priv fn chat_turns(chat: Conversation) -> u64 fails { Problem } {
+    let n = chat.history.len()
+    if n%2 != 0 { fail problem("expected a complete terminal chat") }
+    for i in 0..n {
+        let role = if i%2 == 0 { "user" } else { "assistant" }
+        if text(chat.history[i],"role") != role { fail problem("expected alternating terminal chat messages") }
+    }
+    n/2
+}
+
+priv fn hidden_post(edit: ChatEdit, row: Post) -> bool { edit.active && row.chat_turn > edit.keep }
+
+priv fn chat_count(n: u64) -> str {
+    if n == 1 { "1 turn" } else { "$n turns" }
+}
+
+priv fn fork_choices(ui: Screen) -> Vec<Choice> fails { Problem } {
+    chat_idle(ui)?
+    let .Some(chat) = ui.prompt.chat else { fail problem("start or open a chat to fork it") }
+    let total = chat_turns(chat)?
+    let visible = if ui.prompt.edit.active { ui.prompt.edit.keep } else { total }
+    let rows: Vec<Choice> = [Choice { title:"Full visible chat",value:"full",hint:"Keep ${chat_count(visible)}" }]
+    for i in 0..visible {
+        let n = visible-i
+        let label = cell_clip(screen_text(chat_content(chat.history[2*n-2])).replace("\n"," "),128)
+        rows.push(Choice { title:label,value:"$n",hint:"Edit turn $n" })
+    }
+    rows
+}
+
+priv fn draft_question(chat: Conversation, keep: u64) -> str fails { Problem } {
+    if keep >= chat.history.len()/2 { return "" }
+    let value = clean_text(chat_content(chat.history[keep*2]))?
+    if value.is_empty() || value.len() > 65536 { fail problem("expected a chat message of at most 64 KiB") }
+    // An earlier /chat argument can start with a slash. Keep it a message.
+    if value.trim().starts_with("/") { "/chat $value" } else { value }
+}
+
+priv fn change_chat(mut ui: Screen, t: Terminal, action: str, arg: str = "") needs { Runtime } fails { Problem } {
+    chat_idle(ui)?
+    let .Some(chat) = ui.prompt.chat else { fail problem("start or open a chat first") }
+    let total = chat_turns(chat)?
+    let prior = ui.prompt.edit
+    let visible = if prior.active { prior.keep } else { total }
+    let keep = visible
+    let full = false
+    if action == "undo" {
+        if keep == 0 { fail problem("nothing to undo in this chat") }
+        keep -= 1
+    } else if action == "redo" {
+        if !prior.active { fail problem("nothing to redo in this chat") }
+        keep = std.num.min(total,visible+1)
+    } else if arg == "full" { full = true }
+    else {
+        let n = std.num.parse_u64(arg) ?? fail problem("choose a turn number or full")
+        if n == 0 || n > visible { fail problem("choose a visible chat turn from 1 to $visible") }
+        keep = n-1
+    }
+    let ready = action == "redo" && keep == total
+    let draft = if full { "" } else { draft_question(chat,keep)? }
+    let last = if keep == 0 { "" } else { screen_text(chat_content(chat.history[keep*2-1])) }
+    let selected = chat_target(t)?
+    if !ui.line.trim().is_empty() && ui.line != prior.restored { stash_prompt(mut ui)? }
+    ui.prompt.chat_route = selected
+    ui.prompt.mode = "Chat"
+    ui.prompt.clipboard = last
+    ui.prompt.edit = if ready { ChatEdit {} } else { ChatEdit { active:true,keep,restored:draft.clone() } }
+    input_line(mut ui,draft)
+    ui.prompt.dismissed = true
+    ui.prompt.offset = 0
+    ui.prompt.jump = 0
+    ui.prompt.layout = ThreadCache {}
+    ui.notice = if ready { "Restored original chat" }
+                else { "Fork draft  ·  $keep/$total kept  ·  ctrl+x r redo  ·  enter sends" }
+}
+
+priv fn forked_chat(chat: Conversation, keep: u64, question: str) -> Conversation needs { Runtime } fails { Problem } {
+    if keep > chat_turns(chat)? || chat.root != absolute(".")? || text(chat.header,"scope").is_empty() {
+        fail problem("chat context changed. Reopen the parent chat")
+    }
+    let (_, seed) = std.sys.Fs.temp_seed("chat")
+    let started = std.sys.Clock.wall()
+    let name = "tui-${started.ns}-$seed"
+    let path = "${configuration()}/chats/$name.jsonl"
+    if exists(path) { fail problem("chat name in use") }
+    let title = cell_clip("Fork  ·  ${question.replace("\n"," ")}",70)
+    let header = object([("format",string("prover-tui-chat/v1")),("cwd",string(chat.root)),
+        ("started",string(std.time.format_rfc3339(started))),("title",string(title)),
+        ("scope",field(chat.header,"scope")),("model",field(chat.header,"model")),
+        ("parent",string(chat.name)),("parent_turns",number(keep))])
+    let child = Conversation { name,path,header,root:chat.root.clone(),context_bytes:chat.context_bytes,record:chat.record }
+    // Persist the visible text pairs. Tool results, hidden fields and usage
+    // from the parent must not become new calls in the child.
+    for i in 0..keep*2 {
+        let row = chat.history[i]
+        let body = clean_text(chat_content(row))?
+        if body.is_empty() { fail problem("expected a text-only terminal chat") }
+        remember_chat(mut child,chat_message(text(row,"role"),body))
+    }
+    child
+}
+
+priv fn commit_chat_edit(mut ui: Screen, child: Conversation) {
+    if !ui.prompt.edit.active { return }
+    let edit = ui.prompt.edit
+    ui.prompt.posts = [p.clone() for p in ui.prompt.posts if !hidden_post(edit,p)]
+    ui.prompt.layout = ThreadCache {}
+    ui.prompt.edit = ChatEdit {}
+    ui.prompt.jump = 0
+    ui.prompt.relative = std.mem.replace(mut ui.prompt.chat,.None)
+    ui.prompt.title = text(child.header,"title")
+}
+
+priv fn display_chat(mut ui: Screen, chat: Conversation) {
+    ui.prompt.mode = "Chat"
+    ui.prompt.edit = ChatEdit {}
+    ui.prompt.title = text(chat.header,"title")
+    ui.prompt.clipboard = ""
+    let turn = 0u64
+    for row in chat.history {
+        let role = text(row,"role")
+        if role == "user" {
+            turn += 1
+            post(mut ui,"You  ·  Chat",chat_content(row),"body",true,"",false,turn)
+        } else if role == "assistant" {
+            let answer = chat_content(row)
+            post(mut ui,"Chat  ·  unverified",answer,"accent",false,text(row,"model"),false,turn)
+            ui.prompt.clipboard = screen_text(answer)
+        }
+    }
+    ui.prompt.offset = 0
+    ui.prompt.jump = 0
+}
+
+priv fn relative_chat(mut ui: Screen, t: Terminal, parent: bool) needs { Runtime } fails { Problem } {
+    chat_idle(ui)?
+    let .Some(current) = ui.prompt.chat else { fail problem("start or open a chat first") }
+    let name = text(current.header,"parent")
+    let other = ui.prompt.relative.clone()
+    if parent {
+        if name.is_empty() { fail problem("this chat has no parent") }
+        if other.is_none() || (other is .Some(saved) && saved.name != name) {
+            other = .Some(read_prompt_chat(name,t.opts.record)?)
+        }
+    }
+    let .Some(chat) = other else { fail problem("choose a child chat in /sessions") }
+    if !parent && text(chat.header,"parent") != current.name { fail problem("choose a child chat in /sessions") }
+    if chat.root != current.root || text(chat.header,"scope") != text(current.header,"scope") {
+        fail problem("the related chat belongs to another project or endpoint")
+    }
+    let _ = chat_turns(chat)?
+    let route = chat_target(t)?
+    if !ui.line.trim().is_empty() { stash_prompt(mut ui)? }
+    // Keep proof posts, proof evidence and live accounting on the terminal.
+    ui.prompt.posts = [p.clone() for p in ui.prompt.posts if p.chat_turn == 0]
+    ui.prompt.layout = ThreadCache {}
+    display_chat(mut ui,chat)
+    ui.prompt.relative = .Some(current.clone())
+    ui.prompt.chat = .Some(chat.clone())
+    ui.prompt.chat_route = route
+    ui.notice = if parent { "Opened parent chat   ·   /child to return" } else { "Opened child chat   ·   /parent to return" }
+}

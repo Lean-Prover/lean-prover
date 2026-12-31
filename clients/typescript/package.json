@@ -2,6 +2,7 @@
   "name": "lean-prover-client",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Node clients for Lean Prover over stdio and authenticated loopback HTTP",
   "type": "commonjs",
   "main": "./dist/index.js",
@@ -15,6 +16,7 @@
   },
   "files": [
     "check.mjs", "example.mjs", "stdio.test.mjs",
+    "evidence.ts", "dist/evidence.js", "dist/evidence.d.ts",
     "index.ts", "stdio.ts", "tools.ts", "test.ts",
     "dist/index.js", "dist/index.d.ts", "dist/tools.js", "dist/tools.d.ts",
     "dist/stdio.js", "dist/stdio.d.ts", "dist/test.js"

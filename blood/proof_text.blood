@@ -1,0 +1,110 @@
+namespace prover
+
+// A model may show examples in other languages before its answer. Prefer a
+// Lean fence and preserve the leading whitespace of its first line.
+priv fn lean_reply(reply: str) -> str {
+    let raw = if (try reply.rsplit_once("</think>")) is .Ok(pair) { pair.after.clone() } else { reply.clone() }
+    let fence = "\x60".repeat(3)
+    let pieces = raw.split(fence)
+    let fallback = ""
+    let i = 1u64
+    while i < pieces.len() {
+        let part = pieces[i]
+        if (try part.split_once("\n")) is .Ok(block) {
+            let kind = (block.before.split_whitespace().get(0) ?? "").lower()
+            if kind == "lean" || kind == "lean4" { return block.after.trim_end() }
+            if kind.is_empty() && fallback.is_empty() && i+1 < pieces.len() { fallback = block.after.trim_end() }
+        }
+        i += 2
+    }
+    if fallback.is_empty() { raw.trim_end() } else { fallback }
+}
+
+priv fn dedent_tactics(s: str) -> str {
+    let rows: Vec<str> = []
+    let margin = s.len()+1
+    for line in s.lines() {
+        let row = line.replace("\t", "  ").trim_end()
+        if row.is_empty() { continue }
+        margin = std.num.min(margin, row.len()-row.trim_start().len())
+        rows.push(move row)
+    }
+    std.text.join([line[margin..line.len()].clone() for line in rows], "\n")
+}
+
+priv fn proof_declaration(t: Token) -> bool {
+    t.depth == 0 && (t.word == "theorem" || t.word == "lemma" || t.word == "example")
+}
+
+priv fn tactic_body(code: str) -> str fails { Problem } {
+    let words = tokens(code)
+    if words.is_empty() { fail problem("expected a tactic block") }
+    let at = 0u64
+    if words[0].word == "by" { at = words[0].stop }
+    else {
+        let last = words.len()
+        for i in 0..words.len() { if proof_declaration(words[i]) { last = i } }
+        if last < words.len() {
+            for i in last+1..words.len() {
+                if words[i].depth == 0 && words[i].word == ":=" && i+1 < words.len() && words[i+1].word == "by" {
+                    at = words[i+1].stop
+                    break
+                }
+            }
+            if at == 0 { fail problem("restated theorem has no tactic proof") }
+        }
+    }
+    let rows: Vec<str> = []
+    for row in code[at..code.len()].clone().lines() {
+        let first = row.split_whitespace().get(0) ?? ""
+        if first != "import" && first != "open" { rows.push(row.clone()) }
+    }
+    dedent_tactics(std.text.join(rows, "\n"))
+}
+
+priv fn extract_tactics(reply: str, sketches: bool = false) -> str fails { Problem } {
+    let code = lean_reply(reply)
+    if code.is_empty() || code.len() > 32000 { fail problem("expected a tactic block of at most 32000 bytes") }
+    let body = tactic_body(code)?
+    if body.is_empty() { fail problem("empty tactic block") }
+    guard_source(body, !sketches)?
+    for tok in tokens(body) {
+        if tok.word == "admit" || tok.word == "set_option" || proof_declaration(tok) ||
+           tok.word == "import" || tok.word == "namespace" {
+            fail problem("expected tactics only, found ${tok.word}")
+        }
+    }
+    body
+}
+
+priv fn file_reply(reply: str) -> str fails { Problem } {
+    let code = lean_reply(reply).trim()
+    if code.is_empty() || code.len() > 131072 || !tokens(code).any({ t => proof_declaration(t) }) {
+        fail problem("expected a complete Lean file containing the target theorem")
+    }
+    guard_source(code, true)?
+    "$code\n"
+}
+
+priv fn holes(s: str) -> Vec<Token> { [w.clone() for w in tokens(s) if w.word == "sorry"] }
+
+priv fn excerpt(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[0..s.floor_char_boundary(max)]}…"
+}
+
+test "Lean replies prefer the answer fence, preserve nested indentation and strip a restated declaration" {
+    let f = "\x60".repeat(3)
+    let raw = "<think>${f}lean\nwrong\n$f</think>\n$f\nbad\n$f\n${f}Lean4\nimport Mathlib\nopen Nat\ntheorem t\n  (n : Nat) : True := by\n    have h : True := by\n      trivial\n    exact h\n$f"
+    assert extract_tactics(raw)? == "have h : True := by\n  trivial\nexact h"
+    assert extract_tactics("by\n  intro h\n  exact h")? == "intro h\nexact h"
+    assert extract_tactics("${f}LEAN\n  exact h")? == "exact h"
+    assert extract_tactics("  lemma a : False := by sorry\ntheorem other : True := by trivial")? == "trivial"
+    assert (try extract_tactics("theorem noProof : True")).is_err()
+    assert (try extract_tactics("set_option maxHeartbeats 0\ntrivial", true)).is_err()
+    assert (try extract_tactics("exact (by admit)", true)).is_err()
+    assert (try extract_tactics("have h : True := by sorry\nexact h")).is_err()
+    assert holes(extract_tactics("have h : True := by sorry\nexact h -- sorry", true)?).len() == 1
+    assert (try file_reply("by trivial")).is_err()
+    assert (try file_reply("theorem t : True := by sorry")).is_err()
+}

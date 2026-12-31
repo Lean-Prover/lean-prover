@@ -1,0 +1,205 @@
+// Decompose only at operators outside binders and brackets. Each sorry is
+// filled recursively and the entire replacement is checked again in Lean.
+namespace prover
+
+priv fn formula_lines(aim: Aim) -> Vec<str> {
+    let rules: Vec<str> = []
+    let functions: Vec<str> = []
+    for h in aim.facts {
+        let .Ok(body) = (try h.kind.strip_prefix("∀ ")) else { continue }
+        let .Ok(header) = (try body.split_once(", ")) else { continue }
+        let (binders, cond) = aim_binders(header.before, "ℕ")
+        if !cond.is_empty() || binders.is_empty() { continue }
+        let sides = goal_cut(header.after, " = ")
+        if sides.len() != 2 { continue }
+        let call = sides[0].split_whitespace()
+        if call.len() != binders.len()+1 { continue }
+        let f = call[0]
+        if !aim.facts.any({ v => v.name == f && v.kind.contains("→") }) ||
+            functions.contains(f) || mentions(sides[1], f) { continue }
+        if call.slice(1, call.len()) != [v.name.clone() for v in binders] { continue }
+        rules.push(h.name.clone())
+        functions.push(f.clone())
+    }
+    let at: Vec<str> = []
+    for h in aim.facts {
+        if !rules.contains(h.name) && functions.any({ f => mentions(h.kind, f) }) { at.push(h.name.clone()) }
+    }
+    if functions.any({ f => mentions(aim.target, f) }) { at.push("⊢") }
+    if at.is_empty() { return [] }
+    ["simp only [${std.text.join(rules, ", ")}] at ${std.text.join(at, " ")}",
+     "try clear ${std.text.join(rules, " ")} ${std.text.join(functions, " ")}"]
+}
+
+priv fn existential_pattern(text: str, fact: str, mut names: Vec<str>) -> str {
+    let rest = text.clone()
+    let pattern: Vec<str> = []
+    for _ in 0..8 {
+        let .Ok(body) = (try rest.strip_prefix("∃ ")) else { break }
+        let .Ok(header) = (try body.split_once(", ")) else { break }
+        let (binders, cond) = aim_binders(header.before, "ℕ")
+        if binders.is_empty() { break }
+        for v in binders { pattern.push(goal_fresh(mut names, v.name)) }
+        if !cond.is_empty() { pattern.push(goal_fresh(mut names, "h${binders[0].name}")) }
+        rest = header.after.clone()
+    }
+    if pattern.is_empty() { return "" }
+    pattern.push(goal_fresh(mut names, fact))
+    "⟨${std.text.join(pattern, ", ")}⟩"
+}
+
+priv fn reduce_outline(aim: Aim, mut names: Vec<str>) -> str {
+    let lines = formula_lines(aim)
+    let t = aim.target
+    let divisors = t == "False" || t.starts_with("¬") || t.starts_with("∃") ||
+                   t.starts_with("Even ") || t.starts_with("Odd ") || t.contains("∣")
+    for h in aim.facts {
+        if h.kind.starts_with("∃ ") {
+            let pattern = existential_pattern(h.kind, h.name, mut names)
+            if !pattern.is_empty() { lines.push("obtain $pattern := ${h.name}") }
+        } else if divisors && !contains_any(h.kind, ["∀", "∃", "∧", "∨", "→", "↔", "¬"]) &&
+                  (h.kind.contains(" ∣ ") || h.kind.starts_with("Even ") || h.kind.starts_with("Odd ")) {
+            let c = goal_fresh(mut names, "c")
+            let h2 = goal_fresh(mut names, h.name)
+            lines.push("obtain ⟨$c, $h2⟩ := ${h.name}")
+        }
+        if lines.len() >= 8 { break }
+    }
+    if t.starts_with("¬∃ ") {
+        let pattern = existential_pattern(t.strip_prefix("¬") ?? "", "h", mut names)
+        if !pattern.is_empty() { lines.push("rintro $pattern") }
+    }
+    if lines.is_empty() { return "" }
+    "${std.text.join(lines, "\n")}\nsorry"
+}
+
+priv fn induction_rules(t: str) -> Vec<str> {
+    let rules: Vec<str> = []
+    for (mark, lemma) in [("∑","Finset.sum_range_succ"), ("∏","Finset.prod_range_succ"), ("^","pow_succ"),
+                           ("!","Nat.factorial_succ"), ("factorial","Nat.factorial_succ"), ("fib","Nat.fib_add_two"),
+                           ("choose","Nat.choose_succ_succ")] {
+        if t.contains(mark) && !rules.contains(lemma) { rules.push(lemma.clone()) }
+    }
+    rules
+}
+
+priv fn induction_start(aim: Aim, n: str) -> (str, str, u64) {
+    let about: Vec<str> = []
+    let first = ""
+    let value = 0u64
+    for h in aim.facts {
+        if !mentions(h.kind, n) { continue }
+        about.push(h.name.clone())
+        let parts = h.kind.split_whitespace()
+        if parts.len() != 3 || parts[2] != n || (parts[1] != "≤" && parts[1] != "<") { continue }
+        let k = std.num.parse_u64(parts[0]) ?? 1000001
+        if k <= 1000000 {
+            value = k + if parts[1] == "<" { 1 } else { 0 }
+            first = h.name.clone()
+        }
+    }
+    let count = about.len()
+    let clear = if count == 0 { "" } else { "clear ${std.text.join(about, " ")}\n" }
+    if first.is_empty() { return ("", clear, count) }
+    let names = goal_names(aim)
+    let start = goal_fresh(mut names, "start")
+    let prefix = "have $start : $value ≤ $n := $first\n${clear}induction $n, $start using Nat.le_induction with\n"
+    (prefix, clear, count)
+}
+
+priv fn induction_outline(aim: Aim) -> str {
+    let t = aim.target
+    let rules = induction_rules(t)
+    let steps: Vec<str> = []
+    if !rules.is_empty() { steps.push("try simp only [${std.text.join(rules, ", ")}] at *") }
+    if t.contains("Icc") {
+        if t.contains("∑") { steps.push("try rw [Finset.sum_Icc_succ_top (by omega)]") }
+        if t.contains("∏") { steps.push("try rw [Finset.prod_Icc_succ_top (by omega)]") }
+    }
+    if steps.is_empty() { return "" }
+    steps.push("sorry")
+    let finish = std.text.join(steps, "\n    ")
+    for v in aim.variables {
+        let n = v.name
+        if (v.kind != "ℕ" && v.kind != "Nat") || !mentions(t, n) { continue }
+        let left = t.replace("(", "")
+        if !contains_any(left, ["^ $n", "range $n", "$n!", "$n !", "fib $n", "factorial $n", "choose $n", "Icc ", "Ico "]) { continue }
+        let (start, _, count) = induction_start(aim, n)
+        if !start.is_empty() && count == 1 {
+            return "${start}| base =>\n    sorry\n| succ $n start ih =>\n    $finish"
+        }
+        if count == 0 { return "induction $n with\n| zero =>\n    sorry\n| succ $n ih =>\n    $finish" }
+    }
+    ""
+}
+
+priv fn outlines(goal: str) -> Vec<str> {
+    if goal.len() > 32768 { return [] }
+    let aim = goal_intro(goal)
+    let t = aim.target
+    let names = goal_names(aim)
+    if !t.starts_with("∃") && !t.starts_with("¬∃") { names.append_move(goal_words(t)) }
+    let sketches: Vec<str> = []
+    let first = reduce_outline(aim, mut names)
+    if !first.is_empty() { sketches.push(move first) }
+    let parts = goal_cut(t, " ∧ ")
+    let sides = goal_cut(t, " = ")
+    if goal_cut(t, " ↔ ").len() == 2 {
+        let h = goal_fresh(mut names, "h")
+        sketches.push("constructor\n· intro $h\n  sorry\n· intro $h\n  sorry")
+    } else if parts.len() > 1 && parts.len() <= 8 && goal_cut(t, " ∨ ").len() == 1 {
+        sketches.push("refine ⟨${"?_, ".repeat(parts.len()-1)}?_⟩${"\n· sorry".repeat(parts.len())}")
+    } else if t.starts_with("IsLeast ") || t.starts_with("IsGreatest ") {
+        let x = goal_fresh(mut names, "x")
+        let hx = goal_fresh(mut names, "hx")
+        sketches.push("constructor\n· sorry\n· intro $x $hx\n  sorry")
+    } else if sides.len() == 2 && sides.any({ s => s.starts_with("{") || s.starts_with("Set.") ||
+               s.starts_with("Finset.Icc") || s.starts_with("Finset.range") || s.starts_with("Finset.filter") }) {
+        let x = goal_fresh(mut names, "x")
+        let h = goal_fresh(mut names, "hx")
+        sketches.push("ext $x\nconstructor\n· intro $h\n  sorry\n· intro $h\n  sorry")
+    } else if t.starts_with("¬") { sketches.push("intro ${goal_fresh(mut names, "h")}\nsorry") }
+    for h in aim.facts {
+        if goal_cut(h.kind, " ∨ ").len() == 2 {
+            sketches.push("rcases ${h.name} with ${h.name} | ${h.name}\n· sorry\n· sorry")
+            break
+        }
+    }
+    if t.contains(" / ") && !contains_any(t, ["∧", "∨", "∑", "∏", "∃"]) && contains_any(t, [" = ", " < ", " ≤ ", " ≥ ", " > "]) {
+        let items = goal_words(t)
+        for i in 1..items.len() {
+            if items[i-1] == "/" && (items[i] == "(" || bound_name(items[i])) { sketches.push("field_simp\nsorry"); break }
+        }
+    }
+    let induction = induction_outline(aim)
+    if !induction.is_empty() { sketches.push(move induction) }
+    if sketches.len() > 3 { sketches.truncate(3) }
+    let prefix = "${aim.given}${goal_split(aim)}"
+    [ "$prefix$s" for s in sketches if (try guard_source("$prefix$s", false)).is_ok() ]
+}
+
+test "structured outlines open only top-level goals and choose fresh names" {
+    assert outlines("⊢ ∀ (n : ℕ), 0 < n → 0 < n ∧ n ≠ 0")[0] == "intro n h\nrefine ⟨?_, ?_⟩\n· sorry\n· sorry"
+    assert outlines("h : 1 = 1\nx : ℝ\n⊢ x = 0 ↔ x ^ 2 = 0")[0].contains("intro h'")
+    assert outlines("⊢ ¬∃ n, n = n + 1")[0] == "rintro ⟨n, h⟩\nsorry"
+    assert outlines("c : ℝ\nh : ∃ x, ∃ y ∈ S, x < y\n⊢ c ≤ 2")[0] == "obtain ⟨x, y, hy, h'⟩ := h\nsorry"
+    assert outlines("c : ℝ\nh : ∃ c, c = 1\n⊢ c ≤ 2")[0] == "obtain ⟨c', h'⟩ := h\nsorry"
+    assert outlines("n : ℕ\nh : 3 ∣ n\n⊢ ¬n = 4")[0] == "obtain ⟨c, h'⟩ := h\nsorry"
+}
+
+test "outlines unfold formulas but leave conditional and recursive rules alone" {
+    let g = "f : ℕ → ℕ → ℕ\nh : ∀ (x y : ℕ), f x y = x + y\n⊢ f 1 2 = 3"
+    assert outlines(g)[0] == "simp only [h] at ⊢\ntry clear h f\nsorry"
+    assert outlines("f : ℕ → ℕ\nh : ∀ (x : ℕ), f x = f (x - 1) + 1\n⊢ f 1 = 3").is_empty()
+    assert outlines("f : ℕ → ℕ\nh : ∀ x > 1, f x = x + 1\n⊢ f 1 = 3").is_empty()
+    assert outlines("t : ℝ\n⊢ t / 2 ≤ t ^ 2 + 1").is_empty()
+    assert outlines("t : ℝ\nht : 0 < t\n⊢ 4 ≤ (t ^ 2 + 4) / t") == ["field_simp\nsorry"]
+}
+
+test "induction can start at a hypothesis and preserves other assumptions" {
+    let g = "n : ℕ\nh : 4 < n\n"
+    assert outlines("${g}⊢ n ^ 2 < 2 ^ n")[0].starts_with("have start : 5 ≤ n := h\nclear h\ninduction n, start using Nat.le_induction")
+    assert outlines("${g}odd : n % 2 = 1\n⊢ n ^ 2 < 2 ^ n").is_empty()
+    assert outlines("n m : ℕ\n⊢ n + m = m + n").is_empty()
+    assert outlines("n : ℕ\n⊢ n < 2 ^ n")[0].contains("try simp only [pow_succ] at *")
+}

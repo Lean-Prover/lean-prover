@@ -1,0 +1,75 @@
+// Shared for the lifetime of a worker group. A model race writes the
+// winner's index to stop. The dashboard also uses it for cancellation.
+// The live counters are display-only, budgets retain their full precision.
+namespace prover
+
+priv struct RunSignals {
+    // Stop in the terminal finishes the active group's local automation,
+    // while blocking further model turns. Individual requests cancel earlier.
+    finish_local: bool = false,
+    // Only the dashboard lends its queue. No client is required to consume it.
+    trace: Option<view std.sync.Channel<ProofStep>> = .None,
+    phase: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    notifications: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    done: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64),
+    stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    tokens: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    nanos: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    unknown: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+
+priv fn proof_phase(signals: RunSignals) -> str {
+    match signals.phase.load(.Acquire) {
+        1 => "Preparing Lean", 2 => "Trying automation", 3 => "Checking with Lean 4",
+        4 => "Requesting model step ${signals.calls.load(.Acquire)+1}", 5 => "Checking model candidate",
+        6 => "Preparing context", _ => "Proving",
+    }
+}
+
+priv fn reset_progress(signals: RunSignals) {
+    signals.phase.store(0,.Release)
+    signals.stop.store(0, .Release)
+    signals.calls.store(0, .Release)
+    signals.tokens.store(0, .Release)
+    signals.nanos.store(0, .Release)
+    signals.unknown.store(0, .Release)
+}
+
+priv fn count_progress(signals: RunSignals, delta: Budget) {
+    if delta.calls == 0 { return }
+    let _ = signals.tokens.fetch_add(delta.input.saturating_add(delta.output), .AcqRel)
+    if !delta.price_known || !delta.usage_known || !(delta.cost >= 0.0 && delta.cost < 1000000.0) {
+        signals.unknown.store(1, .Release)
+    } else {
+        let amount = (delta.cost*1000000000.0+0.5).floor().to_u64()
+        let old = signals.nanos.fetch_add(amount, .AcqRel)
+        if old.saturating_add(amount) == 18446744073709551615u64 { signals.unknown.store(1, .Release) }
+    }
+    let _ = signals.calls.fetch_add(delta.calls, .AcqRel)
+}
+
+priv fn live_budget(signals: RunSignals) -> Budget {
+    Budget { calls: signals.calls.load(.Acquire), input: signals.tokens.load(.Acquire),
+             cost: signals.nanos.load(.Acquire).to_f64()/1000000000.0, price_known: signals.unknown.load(.Acquire) == 0 }
+}
+
+priv fn terminal_cost(t: Terminal, fresh: Budget) -> str {
+    if t.calls == 0 && fresh.calls == 0 { return "" }
+    if !t.priced || !fresh.price_known || !fresh.usage_known { return "    Cost unknown" }
+    let total = t.cost + fresh.cost
+    "    Cost ≈ ${cost_text(std.json.Value.from_f64(total))}"
+}
+
+test "live usage meters preserve unknown rates and reset between worker groups" {
+    let signals = RunSignals {}
+    count_progress(signals, Budget { calls: 1, input: 2, output: 6, cost: 0.000074 })
+    count_progress(signals, Budget { calls: 2, input: 4, output: 10, cost: 0.00018 })
+    let live = live_budget(signals)
+    assert live.calls == 3 && live.input == 22 && live.cost == 0.000254
+    count_progress(signals, Budget { calls: 1, price_known: false })
+    assert !live_budget(signals).price_known
+    signals.stop.store(1, .Release)
+    reset_progress(signals)
+    assert signals.stop.load(.Acquire) == 0 && live_budget(signals).calls == 0 && live_budget(signals).price_known
+}

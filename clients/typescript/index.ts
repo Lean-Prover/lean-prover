@@ -2,6 +2,7 @@
 import type { ToolArguments } from "./tools.js"
 
 export type { ToolArguments }
+export { historical, matchesPortableReply, matchesTheoremReply, type ProofState, type VerificationReport } from "./evidence.js"
 export interface Report {
   ok: boolean
   tool?: keyof ToolArguments

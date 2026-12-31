@@ -1,0 +1,94 @@
+namespace prover
+
+priv fn install_dir(parent: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = "$parent/$name"
+    mkdir(dir)?
+    if absolute(dir)? != dir { fail problem("expected an installation directory without symlinks: $dir") }
+    dir
+}
+
+// Recognize only links created by this installer. Never displace another
+// command, including a Python environment's prover launcher or a broken link.
+priv fn managed_command(bin: str, store: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let link = "$bin/prover"
+    let old = try {
+        let stat = std.sys.Fs.lstat(link)?
+        if !(stat.kind is .Symlink) { fail problem("refusing to replace an existing command at $link") }
+        std.sys.Fs.read_link(link)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "",
+        std.sys.IoError { .. } => fail problem("cannot inspect $link"),
+        _ => ?
+    }
+    let relative = old.strip_prefix("../lib/lean-prover-blood/") ?? ""
+    let id = relative.strip_suffix("/bin/prover") ?? ""
+    if id.len() != 64 || !std.enc.is_lower_hex(id) || (absolute(link) ?? "") != "$store/$id/bin/prover" ||
+       digest(bounded_read("$store/$id/BLOOD-RELEASE", 2097152) ?? "") != id {
+        fail problem("refusing to replace an unmanaged link at $link")
+    }
+    old
+}
+
+priv fn install_native(src: str, release: NativeRelease, prefix: str) needs { Runtime } fails { Problem } {
+    if prefix.trim().is_empty() { fail problem("provide an installation directory with --prefix") }
+    mkdir(prefix)?
+    let root = absolute(prefix)?
+    let bin = install_dir(root, "bin")?
+    let lib = install_dir(root, "lib")?
+    let store = install_dir(lib, "lean-prover-blood")?
+    let link = "$bin/prover"
+    let dest = "$store/${release.id}"
+    let target = "../lib/lean-prover-blood/${release.id}/bin/prover"
+    let staging = scratch(store)?
+    defer discard_dir(staging)
+    try {
+        let guard = std.path.OsPath.from_str("$store/install.lock")
+        let lock = std.sys.Fs.open_mode_os(guard, .ReadWriteCreateNoFollow, 384)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let old = managed_command(bin, store)?
+        if exists(dest) {
+            if src != dest { release_files(src, release)? }
+            if absolute(dest)? != dest || bounded_read("$dest/BLOOD-RELEASE", 2097152)? != release.manifest {
+                fail problem("installation directory already in use")
+            }
+            release_files(dest, release)?
+        } else {
+            let package = install_dir(staging, "package")?
+            release_files(src, release, package)?
+            std.sys.Fs.rename(package, dest)?
+        }
+        if old.is_empty() {
+            std.sys.Fs.symlink(target, link)?
+        } else if old != target {
+            // The versioned directory is complete. Replace only the managed
+            // launcher. Existing processes keep their own resource tree.
+            std.sys.Fs.symlink(target, "$staging/prover")?
+            if managed_command(bin, store)? != old { fail problem("the installed command changed") }
+            std.sys.Fs.rename("$staging/prover", link)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot install the native command under $root ($kind)"),
+        _ => ?
+    }
+    put_line("Installed Blood prover ${release.version} at $link")?
+}
+
+priv fn native_update(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    if !has(cli, "install") && has(cli, "prefix") { fail problem("--prefix requires --install") }
+    if opt(cli, "from").is_empty() { fail problem("--from needs an unpacked release directory") }
+    let dir = absolute(opt(cli, "from"))?
+    let pin = opt(cli, "sha256")
+    if has(cli, "sha256") && pin.is_empty() { fail problem("empty manifest pin") }
+    let release = release_manifest(bounded_read("$dir/BLOOD-RELEASE", 2097152)?, pin, opt(cli, "version"))?
+    if has(cli, "install") {
+        let home = env("HOME")
+        let prefix = opt(cli, "prefix", if home.is_empty() { "" } else { "$home/.local" })
+        install_native(dir, release, prefix)?
+    } else {
+        release_files(dir, release)?
+        put_line("Blood prover ${release.version}  ${release.entries.len()} checked files")?
+    }
+    put_line("BLOOD-RELEASE SHA-256  ${release.id}")?
+    0
+}

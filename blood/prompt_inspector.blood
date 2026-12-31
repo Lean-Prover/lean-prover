@@ -1,0 +1,347 @@
+// The inspector shares the compositor and shortcut handling with the prompt.
+// Its cursor and scroll position are separate from the draft and conversation.
+namespace prover
+
+priv struct InspectorBox {
+    x: u64, y: u64, width: u64, height: u64,
+    left: u64, top: u64, inner: u64, rows: u64, list: u64, split: bool,
+}
+
+priv fn inspector_box(ui: Screen) -> InspectorBox {
+    let width = std.num.min(108u64,if ui.cols < 52 { ui.cols } else { ui.cols-4 })
+    let height = std.num.min(34u64,if ui.rows < 14 { ui.rows } else { ui.rows-2 })
+    let x = (ui.cols-width)/2+1
+    let y = (ui.rows-height)/2+1
+    let pad = if width >= 48 { 2u64 } else { 1u64 }
+    let rows = height-std.num.min(4u64,height)
+    let split = width >= 78
+    let list = if split { rows } else if rows >= 7 { std.num.min(6u64,rows/2) } else { 0u64 }
+    InspectorBox { x,y,width,height,left:x+pad,top:y+2,inner:width-std.num.min(width,pad*2),rows,list,split }
+}
+
+priv fn refresh_setup(mut view: Inspector, context: str) needs { Runtime } {
+    let setup = if view.standard { local_setup() } else { local_setup(context) }
+    if view.diagnostic.status != "running" &&
+        (setup.project != view.setup.project || setup.pin != view.setup.pin || setup.profile != view.setup.profile ||
+         setup.lean != view.setup.lean || setup.lake != view.setup.lake ||
+         setup.sandbox != view.setup.sandbox || setup.blocked != view.setup.blocked) {
+        view.diagnostic = CheckerTest {}
+    }
+    view.setup = move setup
+}
+
+priv fn inspect_tab(mut view: Inspector, tab: str) needs { Runtime } {
+    view.tab = tab.clone()
+    view.message = ""
+    view.offset = 0
+    view.limit = 0
+    if tab == "Status" {
+        let path = view.setup.context.clone()
+        refresh_setup(mut view,path)
+    }
+}
+
+priv fn start_checker_test(mut ui: Screen) needs { Runtime } fails { Problem } {
+    begin_probe(mut ui,"verify")?
+    inspect_tab(mut ui.prompt.inspector,"Status")
+    ui.prompt.inspector.diagnostic = CheckerTest { status:"running" }
+    ui.prompt.inspector.current_case = 0
+}
+
+priv fn inspector_tabs(inner: u64) -> Vec<str> {
+    if inner >= 45 { [" 1  Status  "," 2  Trace  "," 3  Evidence  "] }
+    else { [" Status "," Trace "," Evidence "] }
+}
+
+priv fn trace_col(box: InspectorBox) -> u64 {
+    if box.split { std.num.min(34u64,box.inner*2/5) } else { box.inner }
+}
+
+priv fn move_step(mut view: Inspector, index: u64, follow: bool) {
+    view.cursor = index
+    view.follow = follow
+    view.offset = 0
+}
+
+priv fn inspector_mouse(mut ui: Screen, seq: str) -> str needs { Runtime } {
+    if !seq.starts_with("[<") || !seq.ends_with("M") || seq.len() < 8 || ui.cols < 32 || ui.rows < 9 { return "" }
+    let parts = seq[2..seq.len()-1].clone().split(";")
+    if parts.len() != 3 { return "" }
+    let button = std.num.parse_u64(parts[0]) ?? 1000
+    let x = std.num.parse_u64(parts[1]) ?? 0
+    let y = std.num.parse_u64(parts[2]) ?? 0
+    let box = inspector_box(ui)
+    if x < box.x || x >= box.x+box.width || y < box.y || y >= box.y+box.height { return "" }
+    let within = x >= box.left && x < box.left+trace_col(box) && y >= box.top && y < box.top+box.list
+    if button == 64 || button == 65 {
+        if ui.prompt.inspector.tab == "Trace" && !within {
+            return if button == 64 { "PageUp" } else { "PageDown" }
+        }
+        return if button == 64 { "Up" } else { "Down" }
+    }
+    if button != 0 { return "" }
+    if ui.prompt.inspector.tab == "Status" && y == box.y+box.height-1 && x < box.left+13 &&
+       ui.prompt.inspector.message.is_empty() {
+        return if ui.prompt.inspector.diagnostic.status == "running" { "x" } else { "v" }
+    }
+    if y == box.y {
+        let start = box.left
+        let n = 0u64
+        for s in inspector_tabs(box.inner) {
+            n += 1
+            if x >= start && x < start+s.len() { return "$n" }
+            start += s.len()
+        }
+        if box.inner >= 45 && x >= box.left+box.inner-5 { return "Escape" }
+    }
+    if ui.prompt.inspector.tab == "Trace" && within {
+        let i = ui.prompt.inspector.selected
+        if i >= ui.prompt.inspector.history.len() { return "" }
+        let n = ui.prompt.inspector.history[i].steps.len()
+        let row = choice_start(ui.prompt.inspector.cursor,n,box.list)+y-box.top
+        if row < n { move_step(mut ui.prompt.inspector,row,false) }
+    }
+    ""
+}
+
+priv fn inspect_scroll(mut view: Inspector, action: str) {
+    let trace = view.tab == "Trace"
+    let last = 0u64
+    if trace && view.selected < view.history.len() {
+        let n = view.history[view.selected].steps.len()
+        if n > 0 { last = n-1 }
+    }
+    if trace {
+        match action {
+            "Up" | "k" => {
+                let pos = view.cursor-std.num.min(view.cursor,1)
+                move_step(mut view,pos,false)
+            },
+            "Down" | "j" => {
+                let pos = std.num.min(last,view.cursor+1)
+                move_step(mut view,pos,pos==last)
+            },
+            "Home" | "g" => move_step(mut view,0,false),
+            "End" | "G" => move_step(mut view,last,true),
+            _ => {},
+        }
+    }
+    match action {
+        "PageUp" => { view.offset -= std.num.min(view.offset,view.page) },
+        "PageDown" => { view.offset = std.num.min(view.limit,view.offset+view.page) },
+        "Up" | "k" => { if !trace { view.offset -= std.num.min(view.offset,1) } },
+        "Down" | "j" => { if !trace { view.offset = std.num.min(view.limit,view.offset+1) } },
+        "Home" | "g" => { if !trace { view.offset = 0 } },
+        "End" | "G" => { if !trace { view.offset = view.limit } },
+        _ => {},
+    }
+}
+
+priv fn inspector_key(mut ui: Screen, key: Key, code: str) needs { Runtime } fails { Problem } {
+    let action = if code == "Mouse" { inspector_mouse(mut ui,key.value) } else { code.clone() }
+    let tab = ui.prompt.inspector.tab.clone()
+    if action.is_empty() { return }
+    ui.prompt.inspector.message = ""
+    let tabs = ["Status","Trace","Evidence"]
+    let index = if tab == "Status" { 0u64 } else if tab == "Trace" { 1u64 } else { 2u64 }
+    let selected = ui.prompt.inspector.selected
+    match action {
+        "Escape" | "q" | "Ctrl-C" => {
+            ui.prompt.inspector.tab = ""
+            ui.prompt.interrupt = 0
+        },
+        "1" | "2" | "3" => inspect_tab(mut ui.prompt.inspector,tabs[action.byte(0).to_u64()-49]),
+        "Tab" | "Right" => inspect_tab(mut ui.prompt.inspector,tabs[(index+1)%3]),
+        "Shift-Tab" | "Left" => inspect_tab(mut ui.prompt.inspector,tabs[(index+2)%3]),
+        "[" => { if tab != "Status" && selected > 0 { select_trace(mut ui.prompt.inspector,selected-1) } },
+        "]" => {
+            if tab != "Status" && selected+1 < ui.prompt.inspector.history.len() {
+                select_trace(mut ui.prompt.inspector,selected+1)
+            }
+        },
+        "v" => {
+            if tab == "Status" && !ui.probing && ui.active.is_empty() && ui.queued.is_empty() {
+                start_checker_test(mut ui)?
+            }
+        },
+        "x" => {
+            if ui.prompt.inspector.diagnostic.status == "running" { screen_stop(mut ui) }
+        },
+        "t" => {
+            if tab != "Trace" { return }
+            try {
+                let (goal,tactic) = trace_tactic(ui.prompt.inspector)?
+                prepare_tactic(mut ui,goal,tactic)?
+                ui.prompt.inspector.tab = ""
+            } catch {
+                Problem { message } => { ui.prompt.inspector.message = message.clone() },
+            }
+        },
+        _ => inspect_scroll(mut ui.prompt.inspector,action),
+    }
+}
+
+priv fn panel_rows(lines: Vec<ThreadLine>, width: u64) -> Vec<ThreadLine> {
+    let rows: Vec<ThreadLine> = []
+    for line in lines {
+        for part in screen_lines(line.body,width,true) {
+            rows.push(ThreadLine { tone:line.tone.clone(),body:part.clone() })
+        }
+    }
+    rows
+}
+
+priv fn draw_panel_rows(mut frame: PromptCanvas, mut ui: Screen, t: Terminal, lines: Vec<ThreadLine>,
+                        x: u64, y: u64, width: u64, height: u64) {
+    let rows = panel_rows(lines,width)
+    let limit = rows.len()-std.num.min(rows.len(),height)
+    let offset = std.num.min(ui.prompt.inspector.offset,limit)
+    ui.prompt.inspector.page = std.num.max(1u64,height-std.num.min(height,1))
+    ui.prompt.inspector.offset = offset
+    ui.prompt.inspector.limit = limit
+    for i in 0..std.num.min(rows.len()-offset,height) {
+        let row = rows[i+offset]
+        draw(mut frame,ui,t,y+i,x,width,row.tone,row.body)
+    }
+}
+
+priv fn step_color(tone: str) -> str {
+    match tone {
+        "success" => "solved", "error" => "failed", "warn" | "accent" => "section", _ => "sidebar",
+    }
+}
+
+priv fn step_detail(view: Inspector) -> Vec<ThreadLine> {
+    let lines: Vec<ThreadLine> = []
+    if view.selected >= view.history.len() {
+        panel_line(mut lines,"No proof steps yet","section")
+        panel_line(mut lines,"Start a proof or reopen a session to inspect its steps.")
+        return lines
+    }
+    let run = view.history[view.selected]
+    if view.follow && !run.phase.is_empty() {
+        panel_line(mut lines,run.phase,"section")
+        panel_line(mut lines,"")
+        panel_line(mut lines,run.statement)
+        return lines
+    }
+    if run.steps.is_empty() {
+        panel_line(mut lines,"Preparing Lean 4","section")
+        panel_line(mut lines,run.statement)
+        return lines
+    }
+    let pos = std.num.min(view.cursor,run.steps.len()-1)
+    let step = run.steps[pos]
+    let tag = "${run.dropped+pos+1}/${run.dropped+run.steps.len()}"
+    if step.pass > 0 { tag.push("   pass ${step.pass}") }
+    if step.step > 0 { tag.push("   step ${step.step}") }
+    if run.dropped > 0 { tag.push("   last ${run.steps.len()} events") }
+    panel_line(mut lines,"${step.title}  ·  $tag",step_color(step.tone))
+    panel_line(mut lines,"")
+    if !step.body.is_empty() {
+        for row in step.body.split("\n") { panel_line(mut lines,row) }
+    } else if step.title == "Model request" {
+        panel_line(mut lines,"Request sent. Prompts and credentials stay out of this view.","subtle")
+    } else if pos+1 == run.steps.len() && run.state != "running" {
+        panel_line(mut lines,"Open 3 Evidence for details.","subtle")
+    } else { panel_line(mut lines,"No additional output for this step.","subtle") }
+    if run.original && step.reusable {
+        panel_line(mut lines,"")
+        panel_line(mut lines,"t   Try in Check  ·  review before submitting","section")
+    }
+    lines
+}
+
+priv fn draw_trace_list(mut frame: PromptCanvas, ui: Screen, t: Terminal, box: InspectorBox) {
+    let view = ui.prompt.inspector
+    if view.selected >= view.history.len() { return }
+    let item = view.history[view.selected]
+    let col = trace_col(box)
+    let first = choice_start(view.cursor,item.steps.len(),box.list)
+    for i in 0..box.list {
+        if box.split { draw(mut frame,ui,t,box.top+i,box.left+col+1,1,"subtle","│") }
+        if first+i >= item.steps.len() { continue }
+        let step = item.steps[first+i]
+        let selected = view.cursor == first+i
+        let tone = if selected { "selected" } else { step_color(step.tone) }
+        let mark = if selected { "›" } else { " " }
+        draw(mut frame,ui,t,box.top+i,box.left,col,tone,"$mark ${step.title}")
+    }
+}
+
+priv fn inspector_caption(view: Inspector) -> str {
+    if view.tab == "Status" { return "Lean Prover   /   local environment and session" }
+    if view.selected >= view.history.len() { return "Lean Prover   /   proofs" }
+    let item = view.history[view.selected]
+    let status = if item.state == "saved" { "saved  ·  not rechecked" }
+                 else if item.state == "running" && view.tab == "Trace" && view.follow { "running  ·  following" }
+                 else { item.state.clone() }
+    let suffix = if item.id == "proof" || item.mode == "File" { item.statement.replace("\n"," ") } else { item.id.clone() }
+    "${view.selected+1}/${view.history.len()}  ${item.mode}  ·  $status    $suffix"
+}
+
+priv fn inspector_hint(ui: Screen, width: u64) -> str {
+    let view = ui.prompt.inspector
+    let hint = ""
+    if view.tab == "Status" {
+        if view.diagnostic.status == "running" { hint = if ui.stopping { "stopping" } else { "x cancel" } }
+        else if ui.probing || !ui.active.is_empty() || !ui.queued.is_empty() { hint = "busy" }
+        else { hint = if width >= 52 { "v test checker" } else { "v test" } }
+        if width >= 42 { hint.push("   ↑↓ scroll") }
+    } else if view.tab == "Trace" {
+        hint = if width >= 60 { "↑↓ steps   [ ] runs   End follow   PgUp/Dn details" } else { "↑↓ steps  [ ] runs" }
+    } else { hint = "↑↓ scroll  [ ] runs" }
+    if width >= 74 { hint.push("   tab switch   esc close") }
+    else if width >= 50 { hint.push("   tab switch   esc") }
+    else { hint.push("  esc") }
+    hint
+}
+
+priv fn draw_inspector(mut frame: PromptCanvas, mut ui: Screen, t: Terminal, usage: Budget) {
+    let box = inspector_box(ui)
+    for i in 0..box.height { draw(mut frame,ui,t,box.y+i,box.x,box.width,"sidebar","") }
+    let x = box.left
+    let tab = ui.prompt.inspector.tab.clone()
+    for title in inspector_tabs(box.inner) {
+        let chosen = title.contains(tab)
+        let body = if chosen && (!ui.color || t.styles.is_null()) { "›${title[1..title.len()]}" } else { title.clone() }
+        draw(mut frame,ui,t,box.y,x,title.len(),if chosen { "selected" } else { "subtle" },body)
+        x += title.len()
+    }
+    if box.inner >= 45 { draw(mut frame,ui,t,box.y,box.left+box.inner-5,5,"subtle","esc") }
+    draw(mut frame,ui,t,box.y+1,box.left,box.inner,"subtle",inspector_caption(ui.prompt.inspector))
+    let lines = match tab {
+        "Status" => status_lines(ui,t,usage),
+        "Evidence" => evidence_lines(ui.prompt.inspector),
+        _ => step_detail(ui.prompt.inspector),
+    }
+    let left = box.left
+    let top = box.top
+    let width = box.inner
+    let rows = box.rows
+    if tab == "Trace" && !ui.prompt.inspector.history.is_empty() {
+        draw_trace_list(mut frame,ui,t,box)
+        if box.split {
+            left += trace_col(box)+3
+            width -= trace_col(box)+3
+        } else if box.list > 0 {
+            top += box.list+1
+            rows -= box.list+1
+        }
+    }
+    draw_panel_rows(mut frame,mut ui,t,lines,left,top,width,rows)
+    let limit = ui.prompt.inspector.limit
+    let y = box.y+box.height-1
+    let space = box.inner
+    if limit > 0 {
+        let marker = " ${ui.prompt.inspector.offset+1}/${limit+1}"
+        space -= std.num.min(space,marker.len())
+        draw(mut frame,ui,t,y,box.left+space,marker.len(),"section",marker)
+    }
+    if ui.prompt.inspector.message.is_empty() {
+        draw(mut frame,ui,t,y,box.left,space,"subtle",inspector_hint(ui,space))
+    } else {
+        let color = if ui.prompt.inspector.message.starts_with("Draft kept") { "section" } else { "failed" }
+        draw(mut frame,ui,t,y,box.left,space,color,ui.prompt.inspector.message)
+    }
+}

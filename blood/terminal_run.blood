@@ -1,0 +1,55 @@
+namespace prover
+
+// Check the terminal between groups. Keep any other buffered command intact.
+priv fn stop_requested(mut input: Input, tty: bool) -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    if input.offset >= input.chunk.len() && tty {
+        {
+            let .Ok(poll) = (try std.sys.Poll.open()) else { return false }
+            defer { std.sys.Poll.close(mut poll) ?? () }
+            let token = std.sys.Token { raw: 1 }
+            if (try std.sys.Poll.register(mut poll, 0, token, std.sys.Interest.of(.Readable))).is_err() { return false }
+            let ready: Vec<std.sys.PollEvent> = []
+            if (std.sys.Poll.wait(mut poll, mut ready, .Some(0)) ?? 0) == 0 { return false }
+        }
+        input.chunk.clear()
+        input.offset = 0
+        if (std.sys.Stdio.read_in(mut input.chunk) ?? 0) == 0 { return true }
+    }
+    let end = input.offset
+    while end < input.chunk.len() && input.chunk.view_of()[end] != 10 { end += 1 }
+    if end == input.offset { return false }
+    let command = std.text.from_utf8_slice(input.chunk.view_of()[input.offset..end]) ?? ""
+    if command.trim() == "/stop" {
+        input.offset = if end < input.chunk.len() { end+1 } else { end }
+        return true
+    }
+    false
+}
+
+priv fn run_pending(mut t: Terminal, mut input: Input, arg: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let limit = if arg.is_empty() { t.problems.len() } else { natural(arg, "problem count", t.problems.len())? }
+    let pending = [row.clone() for row in t.problems if !t.completed.contains(text(row, "id"))]
+    let end = std.num.min(limit, pending.len())
+    if end == 0 { put_line("No pending problems.")?; return }
+    let plural = if end == 1 { "problem" } else { "problems" }
+    put_line("Running $end pending $plural. Use /stop to stop after the current group.")?
+    let at = 0u64
+    while at < end {
+        if stop_requested(mut input, t.tty) {
+            let done = if at == 1 { "problem" } else { "problems" }
+            put_line("Stopped after $at $done.")?
+            break
+        }
+        let next = std.num.min(end, at+t.workers)
+        let group = pending.slice(at, next)
+        let results = prove_group(group, t.opts, t.workers)
+        for i in 0..results.len() {
+            let id = text(group[i], "id")
+            put_line(clean_text("$id  ${outcome(results[i])}")?)?
+            terminal_finish(mut t, id, results[i])?
+        }
+        at = next
+    }
+    terminal_stats(t)?
+}

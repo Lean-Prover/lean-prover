@@ -1,0 +1,84 @@
+// The preview is for people. Never feed it to the patch application path.
+// Preserve equal lines between edits so an unchanged theorem statement does
+// not appear among the lines being replaced.
+namespace prover
+
+priv fn common_lines(a: Vec<str>, b: Vec<str>, start: u64, end_a: u64, end_b: u64) -> Vec<(u64,u64)> {
+    let matches: Vec<(u64,u64)> = []
+    let n = end_a-start
+    let m = end_b-start
+    if n == 0 || m == 0 { return matches }
+    // Keep interactive memory bounded even for two files made of very short
+    // lines. For large ranges, look ahead only around the current edit.
+    if (n+1)*(m+1) > 1048576 {
+        let i = start
+        let j = start
+        while i < end_a && j < end_b {
+            if a[i] != b[j] {
+                let shift = for d in 1..33u64 {
+                    if i+d < end_a && a[i+d] == b[j] { break (d,0u64) }
+                    if j+d < end_b && a[i] == b[j+d] { break (0u64,d) }
+                } else { (1u64,1u64) }
+                i += shift.0
+                j += shift.1
+                continue
+            }
+            matches.push((i,j))
+            i += 1
+            j += 1
+        }
+        return matches
+    }
+    let width = m+1
+    let lengths = [0u64 for _ in 0..(n+1)*width]
+    for i in 0..n {
+        for j in 0..m {
+            let k = (i+1)*width+j+1
+            lengths[k] = if a[start+i] == b[start+j] { lengths[k-width-1]+1 }
+                         else { std.num.max(lengths[k-1],lengths[k-width]) }
+        }
+    }
+    let i = n
+    let j = m
+    while i > 0 && j > 0 {
+        let k = i*width+j
+        if a[start+i-1] == b[start+j-1] {
+            i -= 1
+            j -= 1
+            matches.push((start+i,start+j))
+        } else if lengths[k-1] > lengths[k-width] { j -= 1 }
+        else { i -= 1 }
+    }
+    matches.reverse()
+    matches
+}
+
+priv fn file_difference(view: FilePane) -> str {
+    let a = view.item.reference.lines()
+    let b = view.item.source.lines()
+    let common = std.num.min(a.len(),b.len())
+    let first = 0u64
+    while first < common && a[first] == b[first] { first += 1 }
+    if first == a.len() && first == b.len() { return "" }
+    let tail = 0u64
+    while first+tail < common && a[a.len()-1-tail] == b[b.len()-1-tail] { tail += 1 }
+    let start = first-std.num.min(first,3)
+    let skip = tail-std.num.min(tail,3)
+    let end_a = a.len()-skip
+    let end_b = b.len()-skip
+    let out = "--- ${view.other}\n+++ ${view.name}\n@@ -${start+1},${end_a-start} +${start+1},${end_b-start} @@\n"
+    for i in start..first { out.push(" ${a[i]}\n") }
+    let matches = common_lines(a,b,first,a.len()-tail,b.len()-tail)
+    matches.push((a.len()-tail,b.len()-tail))
+    let i = first
+    let j = first
+    for (left,right) in matches {
+        while i < left { out.push("-${a[i]}\n"); i += 1 }
+        while j < right { out.push("+${b[j]}\n"); j += 1 }
+        if left < end_a && right < end_b { out.push(" ${a[left]}\n") }
+        i += 1
+        j += 1
+    }
+    while i < end_a { out.push(" ${a[i]}\n"); i += 1 }
+    out
+}

@@ -1,0 +1,67 @@
+namespace prover
+
+test "benchmark comparisons enforce the same budget, exact task order and complete totals" {
+    provide { std.sys.Host } {
+        let root = absolute("..")?
+        let vars = std.sys.EnvMap.from([("PROVER_ROOT", root.clone())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let opts = Options { offline: true }
+            let base = benchmark_settings(opts, "kernel", 1)?
+            let agent = merged(base, object([("provider", object([("name", string("test"))])), ("model", string("demo"))]))
+            same_budget(base, agent)?
+            assert (try same_budget(agent, base)).is_err()
+            assert (try same_budget(base, merged(agent, object([("timeout", number(42))])))).is_err()
+            assert (try same_budget(base, merged(agent, object([("profile", string("lean4lean"))])))).is_err()
+            for key in ["engine_binary_sha256", "search_depths", "jobs", "width"] {
+                assert (try same_budget(base, merged(agent, object([(key.clone(), string("changed"))])))).is_err()
+            }
+            let tier = object([("easy", object([("max_steps", number(500))]))])
+            assert (try same_budget(base, merged(agent, object([("overrides", tier)])))).is_err()
+            let statement = "theorem goal : True"
+            let id = "sample"
+            let task = object([("id", string(id)), ("statement", string(statement))])
+            let source = "${header()}$statement := by trivial\n"
+            let reference = "${header()}$statement := by\n  sorry\n"
+            let check = passing_report()?
+            check.certificate = certificate(check, source, digest(reference), ["goal"], "kernel", fixture_environment(), digest("fixture"))
+            let row = benchmark_row(task, Run { statement: statement.clone(), proof: source.clone(), check: encode(check),
+                                    reference_sha256: digest(reference), refutation: .Null }, opts)
+            let data = object([("problems", number(1)), ("problems_sha256", string(digest("one")))])
+            let report = bench_summary([row.clone()], opts, data, base, 12.5)?
+            let clean = comparison_summary(report, [task.clone()], data)?
+            assert count(clean, "score") == 1 && !has_key(clean, "results") && !has_key(clean, "settings")
+            assert (try comparison_summary(merged(report, object([("score", number(2))])), [task.clone()], data)).is_err()
+            assert (try comparison_summary(merged(report, object([("complete", boolean(false))])), [task.clone()], data)).is_err()
+            assert (try comparison_summary(merged(report, object([("model_calls", number(1))])), [task.clone()], data)).is_err()
+            let swapped = merged(task, object([("id", string("another"))]))
+            assert (try comparison_summary(report, [swapped], data)).is_err()
+            let forged = merged(row, object([("proof", string("changed"))]))
+            assert (try comparison_summary(merged(report, object([("results", array([forged]))])), [task.clone()], data)).is_err()
+            let stale = merged(data, object([("problems_sha256", string(digest("other")))]))
+            assert (try comparison_summary(report, [task.clone()], stale)).is_err()
+        }
+    }
+}
+
+test "provider status exposes only local models and stale forms cannot replace route settings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR", tmp.path())])?
+        provide { std.sys.Env.Fixed(move vars), std.sys.Stdio.Capture } {
+            let _ = providers_command(parse_cli(["providers", "add", "custom", "--url", "http://localhost:8002/private/path", "--model", "abc"])?)?
+            let _ = providers_command(parse_cli(["providers", "route", "custom", "--task", "proof", "--model", "abc"])?)?
+            let _ = providers_command(parse_cli(["providers", "route", "anthropic", "--task", "chat", "--model", "remote-chat"])?)?
+            let status = local_status()?
+            assert text(field(status, "active"), "model") == "abc"
+            assert !status.encode().contains("private/path") && !status.encode().contains("remote-chat")
+            let before = read(task_routes_path())?
+            let bad = parse_cli(["providers", "unroute", "proof", "--expect-endpoint", digest("other")])?
+            assert (try providers_command(bad)).is_err()
+            assert read(task_routes_path())? == before
+            let changed = parse_cli(["providers", "use", "custom", "--model", "other", "--expect-endpoint", digest("other")])?
+            assert (try providers_command(changed)).is_err()
+            assert text(field(local_status()?, "active"), "model") == "abc"
+        }
+    }
+}

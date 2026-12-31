@@ -1,0 +1,170 @@
+// Lean's version 5 reference index uses zero-based lines and UTF-16 columns.
+namespace prover
+
+priv struct Rename { owner: str, declaration: str, short: str, replacement: str, target: str }
+
+priv fn simple_name(s: str) -> bool {
+    if s.is_empty() || s == "_" { return false }
+    let pos = 0u64
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        if s.byte(pos) != 95 && !std.text.is_alphabetic(d.c) &&
+            (pos == 0 || (s.byte(pos) != 39 && !std.text.is_alphanumeric(d.c))) { return false }
+        pos += d.len
+    }
+    true
+}
+
+priv fn rename_spec(owner: str, name: str, replacement: str) -> Rename fails { Problem } {
+    let parts = name.split(".")
+    if name.is_empty() || parts.any({ part => !simple_name(part) }) || !simple_name(replacement) {
+        fail problem("expected a qualified theorem name and a new simple identifier")
+    }
+    let short = parts[parts.len()-1].clone()
+    if short == replacement { fail problem("expected a different name") }
+    let target = "${name[0..name.len()-short.len()]}$replacement"
+    Rename { owner: owner.clone(), declaration: name.clone(), short, replacement: replacement.clone(), target }
+}
+
+priv fn utf16_byte(line: str, column: u64) -> u64 fails { Problem } {
+    let pos = 0u64
+    let units = 0u64
+    while pos < line.len() && units < column {
+        let d = std.text.decode_char(line, pos)
+        units += if d.len == 4 { 2u64 } else { 1u64 }
+        pos += d.len
+    }
+    if units != column { fail problem("invalid UTF-16 reference column") }
+    pos
+}
+
+priv fn rename_edits(index: std.json.Value, module: str, source: str, r: Rename, reverse: bool)
+    -> str fails { Problem } {
+    let refs = field(index, "references")
+    if count(index, "version") != 5 || text(index, "module") != module || !refs.is_object() {
+        fail problem("unsupported Lean reference index for $module")
+    }
+    let name = if reverse { r.target.clone() } else { r.declaration.clone() }
+    let old = if reverse { r.replacement.clone() } else { r.short.clone() }
+    let new = if reverse { r.short.clone() } else { r.replacement.clone() }
+    let info = std.json.Value.Null
+    for key in keys(refs) {
+        let ref = parse(key)?
+        if !ref.is_object() || ref.len() == 0 { fail problem("invalid reference key") }
+        let c = field(ref, "c")
+        if text(c, "m") != r.owner || text(c, "n") != name { continue }
+        if !info.is_null() || !field(refs, key).is_object() { fail problem("ambiguous reference to $name") }
+        info = field(refs, key)
+    }
+    if info.is_null() && module != r.owner { return source.clone() }
+    let definition = field(info, "definition")
+    if definition.is_null() == (module == r.owner) { fail problem("expected a unique indexed definition of $name in ${r.owner}") }
+    let ranges = elements(field(info, "usages"))?
+    if !definition.is_null() { ranges.push(move definition) }
+    let lines = source.split("\n")
+    let starts: Vec<u64> = []
+    let offset = 0u64
+    for line in lines { starts.push(offset); offset += line.len()+1 }
+    let seen = Set.new<u64>()
+    let edits: Vec<Edit> = []
+    for row in ranges {
+        let pos: Vec<u64> = []
+        for i in 0..4 {
+            let .Some(value) = (row.at(i) ?? .Null).as_u64() else { fail problem("invalid Lean reference range") }
+            pos.push(value)
+        }
+        if pos[0] >= lines.len() || pos[0] != pos[2] || pos[1] >= pos[3] { fail problem("invalid Lean reference range") }
+        let line = lines[pos[0]]
+        let left = utf16_byte(line, pos[1])?
+        let right = utf16_byte(line, pos[3])?
+        let piece = line[left..right]
+        if piece != old && !piece.ends_with(".$old") { fail problem("reference text does not match $name") }
+        let stop = starts[pos[0]] + right
+        if !seen.insert(stop) { continue }
+        edits.push(Edit { start: stop-old.len(), stop, replacement: new.clone() })
+    }
+    splice(source, move edits)?
+}
+
+priv fn adjust_spec(r: Rename, mut spec: Module) fails { Problem } {
+    let found = false
+    for c in mut spec.constants {
+        if c.name == r.target { fail problem("${r.target} already exists") }
+        if c.name != r.declaration { continue }
+        if c.kind != "theorem" || c.line.is_none() || found { fail problem("expected a unique named theorem or lemma") }
+        c.name = r.target.clone()
+        found = true
+    }
+    if !found { fail problem("no such theorem: ${r.declaration}") }
+}
+
+priv fn propose_rename(p: Project, workspace: str, mut entries: Vec<Entry>, r: Rename)
+    needs { Runtime } fails { Problem } {
+    let data = policy()?
+    for e in mut entries {
+        let name = text(e.setup.meta, "name")
+        let args = object([("path", string(e.patch.path)), ("action", string("rename_project")),
+                           ("declaration", string(r.declaration)), ("new_name", string(r.replacement))])
+        if permission(data, "refactor", args, workspace) == "deny" { fail problem("refactoring $name was denied") }
+        let dir = scratch(p.dir)?
+        defer discard_dir(dir)
+        let source = "$dir/Original.lean"
+        let plan = "$dir/original.setup.json"
+        let index = "$dir/Original.ilean"
+        save(source, e.patch.original)?
+        save(plan, setup_text(e.setup, false))?
+        let out = run_process(p.root, p.vars, p.lean,
+            ["--root=$dir", "--setup=$plan", "-i", index.clone(), source], p.timeout)?
+        if !succeeded(out) || !exists(index) { fail problem("could not index $name: ${detail(out)}") }
+        e.patch.source = rename_edits(json_document(index)?, name, e.patch.original, r, false)?
+        let candidate = object([("path", string(e.patch.path)), ("source", string(e.patch.source))])
+        if permission(data, "review_patch", candidate, workspace) == "deny" { fail problem("patch review denied for $name") }
+    }
+}
+
+priv fn rename_request(args: std.json.Value, workspace: str, revision: str = "") -> std.json.Value needs { Runtime } fails { Problem } {
+    let path = project_file(workspace, text(args, "path"))?
+    let base = field(args, "base_sha256").as_str() ?? digest(read(path)?)
+    let task = object([("path", string(path)), ("path_sha256", string(base))])
+    let _ = rename_spec("", text(args, "declaration"), text(args, "new_name"))?
+    review_batch(workspace, [task], 600, true, !revision.is_empty(), "", "", true, args, revision)?
+}
+
+priv fn rename_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let request = object([("path", string(cli.args[0])), ("declaration", string(cli.args[1])), ("new_name", string(cli.args[2]))])
+    let result = try { rename_request(request, absolute(".")?, opt(cli, "apply"))? } catch {
+        Problem { message } => object([("ok", boolean(false)), ("written", boolean(false)), ("error", string(message))]),
+    }
+    if has(cli, "json") { put_line(result.encode())? }
+    else if !flag(result, "ok") { put_line(text(result, "error"))? }
+    else {
+        for file in elements(field(result, "files"))? {
+            if !text(file, "diff").is_empty() { put_line(text(file, "diff"))? }
+        }
+        if flag(result, "written") { put_line("Renamed. Run lake build to refresh the project.")? }
+        else { put_line("Preview only. To apply, rerun this command with --apply ${text(result, "revision")}")? }
+    }
+    if flag(result, "ok") { 0 } else { 1 }
+}
+
+test "rename handles UTF-16 offsets, qualifiers, and rejects split codepoints" {
+    let r = rename_spec("A", "Foo.bar", "result")?
+    assert r.target == "Foo.result"
+    assert (try rename_spec("A", "Foo.bar", "Foo.x")).is_err()
+    assert (try utf16_byte("𝒩a", 1)).is_err()
+    let index = parse(r#"{"version":5,"module":"B","references":{
+        "{\"c\":{\"m\":\"A\",\"n\":\"Foo.bar\"}}":{"definition":null,"usages":[[0,3,0,10,"f"],[1,0,1,3,"g"]]}
+    }}"#)?
+    let source = "𝒩 Foo.bar\nbar -- Foo.bar unchanged\n"
+    assert rename_edits(index, "B", source, r, false)? == "𝒩 Foo.result\nresult -- Foo.bar unchanged\n"
+    assert (try rename_edits(index, "B", source.replace("Foo.bar", "Foo.baz"), r, false)).is_err()
+}
+
+test "version 5 theorem definition references are zero-based" {
+    let r = rename_spec("Prover", "prover_placeholder", "test_name")?
+    let index = parse(r#"{"module":"Prover","version":5,"references":{
+        "{\"c\":{\"m\":\"Prover\",\"n\":\"prover_placeholder\"}}":{"definition":[5,8,5,26],"usages":[]}
+    }}"#)?
+    let source = "import Mathlib\nimport ProverSupport\n\nopen BigOperators Nat Finset\n\ntheorem prover_placeholder : True := by\n  trivial\n"
+    assert rename_edits(index, "Prover", source, r, false)? == source.replace("prover_placeholder", "test_name")
+}

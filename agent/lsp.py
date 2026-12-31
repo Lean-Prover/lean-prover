@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Self
 from urllib.parse import quote
 
-from .lean import child_env, sandbox_cmd
+from .lean import project_env, sandbox_cmd
 
 _THEOREM_RE = re.compile(r"(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|nonrec)\s+)*(?:theorem|lemma|example)\b")
 LSP_TIMEOUT = float(os.environ.get("PROVER_LSP_TIMEOUT", "90"))
@@ -231,7 +231,7 @@ class LeanLSP:
             self._proc = subprocess.Popen(
                 sandbox_cmd(["lake", "env", "lean", "--server"], self.lean_dir),
                 cwd=self.lean_dir,
-                env=child_env(),
+                env=project_env(self.lean_dir),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

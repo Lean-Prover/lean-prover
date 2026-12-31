@@ -1,0 +1,160 @@
+namespace prover
+
+// Palette order follows the named fields in the user's theme files.
+priv fn theme_roles() -> Vec<str> {
+    ["screen_background", "screen_text", "chrome_background", "chrome_text", "muted_text",
+     "sidebar_background", "border", "prompt_background", "prompt_text", "prompt_border",
+     "accent", "success", "error", "warn"]
+}
+
+priv fn builtin_theme(name: str) -> Vec<str> {
+    match name {
+        "graphite" => ["101215","eef1f6","20252c","e2e7ed","a3aebb","191d23","495563",
+                       "20252c","f4f7fa","89e6cf","89e6cf","91e2b4","ff938d","f6c388"],
+        "prover-dark" => ["0b1120","eaf0fd","111b33","aebbd6","93a1c0","0f172b","3d5288",
+                          "111b33","eaf0fd","83a8ff","83a8ff","4ed494","ff8fa3","f5b26b"],
+        "prover-light" => ["ffffff","101b33","f3f6fd","45516a","5b6780","f3f6fd","a9b9dc",
+                           "ffffff","101b33","2c5ce6","2c5ce6","0b7a45","b8234a","9a5f00"],
+        "high-contrast" => ["000000","ffffff","101010","ffffff","b0b0b0","080808","ffffff",
+                            "101010","ffffff","7cc4ff","7cc4ff","00ff66","ff6b6b","ffb84d"],
+        _ => [],
+    }
+}
+
+priv fn theme_names() -> Vec<str> { ["graphite", "prover-dark", "prover-light", "high-contrast", "plain"] }
+
+// Only numeric color components reach the terminal. Reject incomplete palettes.
+priv fn theme_colors(data: std.json.Value) -> Vec<str> {
+    let values = field(data, "colors")
+    let colors: Vec<str> = []
+    for role in theme_roles() {
+        let raw = text(values, role).lower()
+        if !raw.starts_with("#") || raw.len() != 7 || !valid_hex(raw[1..7], 6) { return [] }
+        colors.push(raw[1..7].clone())
+    }
+    colors
+}
+
+priv fn custom_themes() -> Map<str, Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var_non_empty("PROVER_THEMES_DIR") ?? "${configuration()}/themes"
+    let themes = Map.new<str, Vec<str>>()
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return themes }
+    let files = [item.name.clone() for item in entries if item.kind is .File && item.name.ends_with(".json")]
+    files.sort()
+    for file in files {
+        let .Ok(raw) = (try bounded_read("$dir/$file", 65536)) else { continue }
+        let .Ok(record) = (try parse(raw)) else { continue }
+        let name = text(record, "name")
+        if name.is_empty() || name.len() > 80 || name.trim() != name || name.contains("\n") ||
+           name.contains("\t") || (try clean_text(name)).is_err() || theme_names().contains(name) { continue }
+        let palette = theme_colors(record)
+        if !palette.is_empty() { themes.insert(name.clone(), move palette) }
+    }
+    themes
+}
+
+priv fn theme_options() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let custom = custom_themes()
+    let names = theme_names()
+    let extra = [key.clone() for key in custom.keys_view()]
+    extra.sort()
+    names.append_move(move extra)
+    names
+}
+
+priv fn available_themes() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.text.join(theme_options(), ", ")
+}
+
+priv fn color_nibble(n: u8) -> u64 {
+    let x = n.to_u64()
+    if x < 58 { x-48 } else { x-87 }
+}
+
+priv fn color_triplet(hex: str) -> str {
+    let parts: Vec<str> = []
+    for i in [0u64, 2, 4] {
+        let n = 16*color_nibble(hex.byte(i)) + color_nibble(hex.byte(i+1))
+        parts.push("$n")
+    }
+    std.text.join(parts, ";")
+}
+
+priv fn theme_styles(name: str, force_screen: bool = false) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if name == "plain" { return .Null }
+    let colors = builtin_theme(name)
+    let custom = colors.is_empty()
+    if custom {
+        let choices = custom_themes()
+        let .Some(palette) = choices.lookup(name) else { fail problem("unknown theme. Choose ${available_themes()}") }
+        colors = palette.clone()
+    }
+    if !env("NO_COLOR").is_empty() || (env("TERM") == "dumb" && !force_screen) { return .Null }
+    let mode = env("COLORTERM").lower()
+    if !custom && mode != "truecolor" && mode != "24bit" && !env("TERM").contains("-direct") {
+        if name == "graphite" && (env("TERM").contains("256color") || (force_screen && env("TERM") == "dumb")) {
+            return object([("body", string("38;5;253;48;5;233")), ("accent", string("1;38;5;116;48;5;233")),
+                           ("muted", string("38;5;247;48;5;233")), ("border", string("38;5;239;48;5;233")),
+                           ("input", string("1;38;5;116;48;5;235")), ("prompt", string("38;5;255;48;5;235")),
+                           ("dim", string("38;5;247;48;5;235")), ("sidebar", string("38;5;252;48;5;234")),
+                           ("subtle", string("38;5;247;48;5;234")), ("section", string("1;38;5;116;48;5;234")),
+                           ("success", string("38;5;114;48;5;233")), ("error", string("38;5;210;48;5;233")),
+                           ("solved", string("38;5;114;48;5;234")), ("failed", string("38;5;210;48;5;234")),
+                           ("selected", string("1;38;5;233;48;5;116")), ("warn", string("38;5;222;48;5;233")),
+                           ("mast", string("1;38;5;233;48;5;116")),
+                           ("bright",string("1;38;5;255;48;5;233")), ("label",string("1;38;5;255;48;5;234")),
+                           ("tab",string("1;38;5;116;48;5;235")), ("link",string("38;5;116;48;5;233")),
+                           ("rail",string("38;5;239;48;5;234")), ("bar",string("38;5;235;48;5;233")),
+                           ("code",string("38;5;183;48;5;235")), ("literal",string("38;5;222;48;5;235")),
+                           ("symbol",string("38;5;116;48;5;235")), ("strong",string("1;38;5;255;48;5;233")),
+                           ("inline",string("38;5;116;48;5;235")), ("brand",string("38;5;244;48;5;233")),
+                           ("unsafe-text",string("1;38;5;210;48;5;235")), ("highlight",string("38;5;233;48;5;153")), ("hotkey",string("1;38;5;252;48;5;233"))])
+        }
+        let light = name == "prover-light"
+        let contrast = name == "high-contrast"
+        return object([("mast", string(if contrast { "1;97;40" } else if light { "1;37;44" } else { "1;30;46" })),
+                       ("accent", string(if light { "1;34" } else { "1;36" })),
+                       ("selected", string(if light { "1;37;44" } else { "1;30;47" })),
+                       ("solved", string("32")), ("failed", string("31")), ("warn", string("33")),
+                       ("muted", string("2")), ("subtle", string("2")), ("section", string("1;36")),
+                       ("success", string("32")), ("error", string("31")), ("input", string("1;36")),
+                       ("dim", string(if contrast { "37" } else { "2" })), ("prompt", string("1")),
+                       ("tab",string("1;36")), ("label",string("1")), ("bright",string("1")),
+                       ("link",string("36")), ("strong",string("1")), ("code",string("35")),
+                       ("literal",string("33")), ("symbol",string("36")), ("inline",string("36")),
+                       ("unsafe-text",string("1;31")), ("highlight",string("7")), ("brand",string("2")), ("hotkey",string("1"))])
+    }
+    let rgb = [color_triplet(value) for value in colors]
+    let styles = std.json.object()
+    for (key, fg, bg) in [("mast",2u64,10u64), ("accent",10,0), ("selected",0,10),
+                           ("body",1,0), ("sidebar",3,5), ("dim",4,2), ("solved",11,5),
+                           ("failed",12,5), ("border",6,0), ("prompt",8,7), ("input",9,7), ("warn",13,0),
+                           ("muted",4,0), ("subtle",4,5), ("section",10,5), ("success",11,0), ("error",12,0),
+                           ("link",10,0), ("rail",6,5), ("bar",7,0), ("symbol",10,7), ("unsafe-text",12,7),
+                           ("inline",10,7), ("literal",13,7), ("brand",4,0), ("highlight",0,10)] {
+        styles.push(key, string("38;2;${rgb[fg]};48;2;${rgb[bg]}"))
+    }
+    for (key,fg,bg) in [("bright",1u64,0u64),("label",3,5),("strong",1,0),("tab",9,7),("hotkey",1,0)] {
+        styles.push(key,string("1;38;2;${rgb[fg]};48;2;${rgb[bg]}"))
+    }
+    let keyword = if name == "graphite" { "195;179;255" } else { rgb[9].clone() }
+    styles.push("code",string("38;2;$keyword;48;2;${rgb[7]}"))
+    styles.finish()
+}
+
+priv fn painted(styles: std.json.Value, role: str, content: str) -> str {
+    let code = text(styles, role)
+    if code.is_empty() { content.clone() } else { "\x1b[${code}m$content\x1b[0m" }
+}
+
+test "custom palettes require complete RGB colors and only emit decimal parameters" {
+    let colors = std.json.object()
+    for name in theme_roles() { colors.push(name, string("#ff02AF")) }
+    let palette = theme_colors(object([("colors", colors.finish())]))
+    assert palette.len() == 14 && color_triplet(palette[0]) == "255;2;175"
+    for name in ["prover-dark", "prover-light", "high-contrast"] {
+        assert builtin_theme(name).len() == theme_roles().len()
+        for hex in builtin_theme(name) { assert valid_hex(hex, 6) }
+    }
+    assert theme_colors(object([("colors", object([("accent", string("#123456"))]))])).is_empty()
+}

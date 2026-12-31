@@ -1,0 +1,280 @@
+namespace prover
+
+priv bundle ScreenServices = { Runtime, std.tasks.Tasks, std.sys.Poll, std.sys.Tty, std.sys.Signals }
+
+priv struct ScreenBatch {
+    problems: Vec<std.json.Value> = [], options: Options = Options {}, workers: u64 = 1,
+    chat: Option<Conversation> = .None, probe: Option<ProbeTask> = .None, stream_path: str = "",
+}
+priv struct ScreenReply { proofs: Vec<Run> = [], chat: Option<ChatReply> = .None, probe: Option<ProbeReply> = .None }
+
+priv fn screen_worker(jobs: std.sync.Channel<ScreenBatch>, replies: std.sync.Channel<ScreenReply>, vars: std.sys.EnvMap, signals: RunSignals)
+    needs { Worker, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(vars.clone()), std.sys.Stdio.Null } {
+        while (try jobs.recv()) is .Ok(job) {
+            let results = ScreenReply {}
+            if job.probe is .Some(request) { results.probe = .Some(run_probe(request,signals)) }
+            else if job.chat is .Some(chat) {
+                results.chat = .Some(prompt_chat_turn(chat, text(job.problems[0], "statement"), job.options, signals, job.stream_path))
+            } else {
+                results.proofs = prove_group(job.problems, job.options, job.workers, signals)
+            }
+            if replies.send(move results).is_err() { break }
+        }
+    }
+}
+
+priv fn finish_batch(mut ui: Screen, mut t: Terminal, results: Vec<Run>) fails { Problem } {
+    if results.len() != ui.active.len() { fail problem("missing proof results") }
+    for i in 0..results.len() {
+        let run = results[i]
+        let id = ui.active[i]
+        let state = outcome(run)
+        let result = if run.error.is_empty() { run_text(run) } else { "Error: ${run.error}" }
+        finish_trace(mut ui.prompt.inspector,id,run,state)
+        terminal_record(mut t, id, run)
+        if ui.prompt.detail {
+            for event in run.events {
+                let kind = text(event, "event")
+                if kind != "start" && kind != "result" { post(mut ui, kind, event_body(event), "muted") }
+            }
+        }
+        prompt_result(mut ui, run, id, state)
+        ui.prompt.change = proof_change(run,t.opts)
+        ui.outcomes.insert(id.clone(), state.clone())
+        ui.results.insert(id.clone(), result.clone())
+        ui.notice = if ui.compose { "" } else { "$id  $state" }
+        if !ui.compose && (ui.branching || id == "proof") && ui.focus == .Browse {
+            let title = if ui.branching { "Branch result" } else { "Custom theorem" }
+            screen_detail(mut ui, title, "${run.statement}\n\n$result")
+        }
+    }
+    ui.active = []
+    ui.branching = false
+    ui.prompt.interrupt = 0
+    if ui.stopping {
+        ui.notice = "Stopped after the current group."
+        ui.stopping = false
+    }
+}
+
+priv fn screen_batch(mut ui: Screen, t: Terminal) -> ScreenBatch {
+    if ui.probe.is_some() {
+        let request = std.mem.replace(mut ui.probe, .None)
+        ui.active = if request is .Some(req) && req.action == "verify" { ["checker"] }
+                    else if request is .Some(file) && file.action == "file" { ["file"] } else { ["provider"] }
+        ui.tick = 0
+        return ScreenBatch { probe: request }
+    }
+    let opts = ui.queued[0].options.clone()
+    ui.branching = !ui.resume.id.is_empty()
+    if ui.branching { opts.resume = std.mem.replace(mut ui.resume, ProofSeed {}) }
+    let n = 1u64
+    if !ui.branching && ui.queued[0].group {
+        while n < t.workers && n < ui.queued.len() && ui.queued[n].group { n += 1 }
+    }
+    let mode = ui.queued[0].mode.clone()
+    let chat = std.mem.replace(mut ui.queued[0].chat, .None)
+    let rows = [ui.queued[i].problem.clone() for i in 0..n]
+    ui.queued.drop_front(n)
+    ui.active = [text(row, "id") for row in rows]
+    ui.tick = 0
+    ui.prompt.interrupt = 0
+    ui.prompt.responding = mode == "Chat"
+    if !ui.prompt.responding { begin_traces(mut ui.prompt.inspector,rows,mode,opts.preamble) }
+    ui.prompt.activity = match mode {
+        "Chat" => "Waiting for model", "Check" => "Checking with Lean 4", _ => "Proving",
+    }
+    ScreenBatch { problems: rows, options: opts, workers: std.num.min(n, t.workers), chat }
+}
+
+priv fn screen_resize(mut ui: Screen, size: std.sys.Winsize) -> bool {
+    // A PTY may briefly report 0 × 0 before its first size notification.
+    // Keep the last usable frame and adopt the actual size on the next poll.
+    let rows = if size.rows == 0 { if ui.rows == 0 { 24u64 } else { ui.rows } } else { std.num.min(300u64, size.rows.to_u64()) }
+    let cols = if size.cols == 0 { if ui.cols == 0 { 80u64 } else { ui.cols } } else { std.num.min(600u64, size.cols.to_u64()) }
+    if rows == ui.rows && cols == ui.cols { return false }
+    ui.rows = rows
+    ui.cols = cols
+    ui.prompt.previous = []
+    true
+}
+
+// Leave raw mode before returning to the caller, including on IO errors.
+priv fn screen_session(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal, fd: std.os.Fd, watch: std.sys.SignalWatcher,
+                       jobs: std.sync.Channel<ScreenBatch>, replies: std.sync.Channel<ScreenReply>, signals: RunSignals)
+    needs { ScreenServices } fails { Problem, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let mode = std.sys.Tty.raw_mode(fd)?
+    defer { std.sys.Tty.restore(fd, mode) ?? () }
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[2J")?
+    let reset = if ui.color { "\x1b[0m" } else { "" }
+    defer { std.sys.Stdio.write_out("$reset\x1b[?25h\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?1049l") ?? () }
+    ui.prompt.previous = []
+    let prefs = tui_preferences()
+    let titles = window_titles(prefs)
+    let notice = completion_notice(prefs)
+    let last_title = ""
+    defer { if titles { std.sys.Stdio.write_out("\x1b]0;Prover\x07") ?? () } }
+    let keys = Keys { buf: std.bytes.Bytes.new() }
+    let dirty = true
+    while !ui.done && ui.external.is_empty() {
+        if std.sys.Signals.try_recv(watch)?.is_some() { ui.done = true; break }
+        if collect_trace(mut ui.prompt.inspector,signals) { dirty = true }
+        if replies.try_recv() is .Ok(results) {
+            // No worker can send after returning its result. Flush this group
+            // before starting another, since hand-entered goals reuse an ID.
+            let _ = collect_trace(mut ui.prompt.inspector,signals)
+            if results.probe is .Some(result) { finish_probe(mut ui,result) }
+            else if results.chat is .Some(answer) {
+                close_stream(mut ui)
+                finish_prompt_chat(mut ui,mut t,answer)
+            }
+            else { finish_batch(mut ui, mut t, results.proofs)? }
+            if results.probe.is_none() && ui.queued.is_empty() && !notice.is_empty() { std.sys.Stdio.write_out(notice) ?? () }
+            dirty = true
+        }
+        if ui.probe is .Some(pending) && ui.stopping {
+            let action = pending.action.clone()
+            ui.probe = .None
+            finish_probe(mut ui,ProbeReply { action })
+        }
+        if ui.active.is_empty() && (!ui.queued.is_empty() || ui.probe.is_some()) {
+            let batch = screen_batch(mut ui, t)
+            if ui.prompt.streaming && batch.chat.is_some() && batch.options.route is .Some(target) && !client_provider(wire_name(target)) {
+                if (try scratch(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")) is .Ok(dir) {
+                    ui.prompt.live = StreamView { dir: dir.clone(), stream: TextStream { wire: wire_name(target) } }
+                    batch.stream_path = "$dir/stream"
+                }
+            }
+            // The previous group has returned. Only this owner may reset
+            // cancellation before sending another group to the worker.
+            reset_progress(signals)
+            if jobs.send(move batch).is_err() { fail problem("proof worker stopped") }
+            dirty = true
+        }
+        let now = std.sys.Clock.now()
+        if ui.prompt.leader != 0 && now >= ui.prompt.leader { ui.prompt.leader = 0; dirty = true }
+        if ui.prompt.interrupt != 0 && now >= ui.prompt.interrupt { ui.prompt.interrupt = 0; dirty = true }
+        if screen_resize(mut ui, std.sys.Tty.winsize(fd)?) {
+            std.sys.Stdio.write_out("\x1b[2J")?
+            dirty = true
+        }
+        if dirty {
+            if titles {
+                let mode = if !ui.compose { "" } else if !ui.prompt.file.name.is_empty() { "File" } else { ui.prompt.mode.clone() }
+                let caption = window_caption(t.problems.len(), t.solved, !ui.active.is_empty(), ui.tick,mode)
+                if caption != last_title {
+                    std.sys.Stdio.write_out(caption) ?? ()
+                    last_title = move caption
+                }
+            }
+            if ui.prompt.responding { live_text(mut ui.prompt.live) }
+            if ui.prompt.inspector.diagnostic.status == "running" {
+                ui.prompt.inspector.current_case = signals.phase.load(.Acquire)
+            }
+            if ui.active.len() == 1 && !ui.prompt.responding && !ui.probing {
+                ui.prompt.activity = proof_phase(signals)
+            }
+            let usage = if ui.active.is_empty() { Budget {} } else { live_budget(signals) }
+            std.sys.Stdio.write_out(screen_frame(mut ui, t, usage))?
+            dirty = false
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let delay = if keys.buf.is_empty() { 120000000u64 } else { 40000000u64 }
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(delay))?
+        if n > 0 {
+            let chunk = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut chunk)? == 0 { ui.done = true; break }
+            keys.buf.push_bytes(chunk.view_of())
+        } else if !ui.active.is_empty() { ui.tick += 1; dirty = true }
+        while screen_key(mut keys, n == 0) is .Some(key) {
+            try { screen_event(mut hooks, mut ui, mut t, key)? } catch {
+                Problem { message } => { ui.notice = "Error: $message" },
+            }
+            if ui.stopping { signals.stop.store(1, .Release) }
+            dirty = true
+            if ui.done || !ui.external.is_empty() { break }
+        }
+        screen_compact(mut keys)
+    }
+}
+
+priv fn screen_driver(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal, fd: std.os.Fd, watch: std.sys.SignalWatcher,
+                      jobs: std.sync.Channel<ScreenBatch>, replies: std.sync.Channel<ScreenReply>, signals: RunSignals)
+    needs { ScreenServices } fails { Problem } {
+    if !hooks.is_empty() {
+        provide { std.sys.Stdio.Capture } {
+            ui.plugins = extension_start(mut hooks[0], "session_start")?
+            ui.notice = (std.sys.Stdio.Capture.stdout_text() ?? "").trim()
+        }
+    }
+    while !ui.done {
+        try { screen_session(mut hooks, mut ui, mut t, fd, watch, jobs, replies, signals)? } catch {
+            std.sys.IoError { .. } => fail problem("terminal I/O failed"),
+            _ => ?
+        }
+        if !ui.external.is_empty() {
+            let command = ui.external.clone()
+            ui.external = ""
+            try {
+                if command == "/editor" { external_draft(mut ui)? }
+                else {
+                    let (_, arg) = split_arg(command)
+                    terminal_service(t, "/login", arg)?
+                    ui.notice = "Sign-in command finished"
+                }
+            } catch {
+                Problem { message } => { ui.notice = "Error: $message" },
+            }
+        }
+    }
+    if !hooks.is_empty() {
+        let _ = extension_message(mut hooks[0], object([("type", string("session_end"))]))?
+    }
+}
+
+priv fn dashboard(mut t: Terminal, paths: Vec<str>, cli: Cli) -> bool needs { ScreenServices } fails { Problem } {
+    let .Ok(fd) = (try std.sys.Fs.open("/dev/stdin", .Read)) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Tty.winsize(fd)).is_err() || std.tasks.Tasks.width() < 2 { return false }
+    let .Ok(watch) = (try std.sys.Signals.open([.Int, .Term, .Hup, .Quit])) else { return false }
+    defer { std.sys.Signals.close(move watch) ?? () }
+    let ui = Screen { rows: 0, cols: 0, color: env("NO_COLOR").is_empty(), outcomes: Map.new<str, str>(), results: Map.new<str, str>() }
+    let prefs = tui_preferences()
+    ui.pane = field(prefs, "problem_pane_width").as_u64() ?? 46
+    ui.prompt.inspector.setup = local_setup()
+    start_prompt(mut ui,mut t,cli)?
+    ui.prompt.sidebar = !flag(prefs, "hide_sidebar")
+    ui.prompt.dir = absolute(".") ?? "."
+    let home = env("HOME")
+    if !home.is_empty() && (ui.prompt.dir == home || ui.prompt.dir.starts_with("$home/")) {
+        ui.prompt.dir = "~${ui.prompt.dir[home.len()..ui.prompt.dir.len()]}"
+    }
+    screen_filter(mut ui, mut t, "")
+    t.tty = false
+    let hooks: Vec<std.sys.PipeChild> = if paths.is_empty() { [] } else { [spawn_extensions(paths)?] }
+    let vars = std.sys.Env.snapshot()
+    let jobs = std.sync.Channel.new<ScreenBatch>(1)
+    defer jobs.release()
+    let replies = std.sync.Channel.new<ScreenReply>(1)
+    defer replies.release()
+    let updates = std.sync.Channel.new<ProofStep>(128)
+    defer updates.release()
+    let signals = RunSignals { finish_local:true, trace:.Some(updates) }
+    scope {
+        let worker = fork { screen_worker(jobs, replies, vars, signals) }
+        let result = try screen_driver(mut hooks, mut ui, mut t, fd, watch, jobs, replies, signals)
+        signals.stop.store(1, .Release)
+        jobs.close()
+        let _ = std.tasks.Task.join_ok(move worker)
+        close_stream(mut ui)
+        let closed = true
+        for pipe in move hooks { closed = (try close_extensions(move pipe, result.is_ok())).is_ok() }
+        if !closed { fail problem("extension host did not close successfully") }
+        result?
+    }
+    true
+}

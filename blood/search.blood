@@ -1,0 +1,179 @@
+namespace prover
+
+priv struct Branch { script: str, parent: u64 = 0, goals: Vec<str> = [] }
+
+priv fn moves(goal: str) -> Vec<str> {
+    let split = goal.rsplit_once("⊢") ?? std.text.Pair { before: "", after: goal.clone() }
+    let target = split.after.trim()
+    let choices: Vec<str> = []
+    for line in split.before.lines() {
+        if (try line.split_once(" : ")) is .Ok(fact) {
+            let name = fact.before.trim()
+            let ty = fact.after.trim()
+            if ty == target { choices.push("assumption") }
+            if ty.ends_with(" → $target") { choices.push("apply $name") }
+            if ty.starts_with("$target ∧ ") { choices.push("exact $name.1") }
+            if ty.ends_with(" ∧ $target") { choices.push("exact $name.2") }
+        }
+    }
+    if target.contains(" → ") || target.starts_with("∀") { choices.push("intro") }
+    if target.contains(" ∧ ") || target.contains(" ↔ ") { choices.push("constructor") }
+    if target.contains(" ∨ ") { choices.push("left"); choices.push("right") }
+    if target.contains(" = ") { choices.push("rfl"); choices.push("simp") }
+    for tactic in ["assumption", "rfl", "simp", "omega", "decide", "grind", "simp_all", "constructor <;> assumption"] {
+        if !choices.contains(tactic) { choices.push(tactic.clone()) }
+    }
+    choices
+}
+
+priv fn search_seeds(goal: str, mode: str) -> Vec<str> {
+    let options = moves(if mode == "best_of_n" { "" } else { goal.clone() })
+    if mode == "sketch" {
+        if options[0] == "constructor" && goal.contains(" ∧ ") { return ["refine ⟨?_, ?_⟩"] }
+        return [options[0].clone()]
+    }
+    if mode == "beam" { return options.slice(0, std.num.min(2, options.len())) }
+    options
+}
+
+priv fn extensions(frontier: Vec<Branch>, mode: str, width: u64) -> Vec<Branch> {
+    let children: Vec<Branch> = []
+    let choices: Vec<Vec<str>> = []
+    for item in frontier {
+        let next = moves(item.goals[0])
+        let actions: Vec<str> = []
+        if mode == "sketch" && item.goals.len() > 1 { actions.push("all_goals assumption") }
+        let n = if mode == "sketch" { 3u64 } else { std.num.max(2, width) }
+        actions.append_move(next.slice(0, std.num.min(next.len(), n)))
+        choices.push(move actions)
+    }
+    for j in 0..std.num.max(4, width) {
+        for i in 0..std.num.min(width, frontier.len()) {
+            if j >= choices[i].len() { continue }
+            children.push(Branch { script: "${frontier[i].script}\n${choices[i][j]}", parent: frontier[i].parent })
+        }
+    }
+    children
+}
+
+priv fn tactic_row(source: str, gap: Gap, a: Attempt, parent: u64, index: u64) -> std.json.Value fails { Problem } {
+    let selected = winner([a.clone()])
+    let ok = !selected.is_empty() && a.error.is_empty() && a.goals.is_empty()
+    let row = std.json.object()
+    row.push("proof", string(a.tactic))
+    row.push("works", boolean(ok))
+    row.push("attempt", number(index))
+    row.push("parent", if parent == 0 { .Null } else { number(parent) })
+    row.push("goals", encode(a.goals))
+    row.push("error", string(a.error))
+    if ok {
+        guard_source(selected, true)?
+        let edit = replacement(source, gap.site.start, gap.site.stop, gap.site.tactic, selected)?
+        if a.tactic.ends_with("?") { row.push("found", string(selected)) }
+        row.push("replacement", object([("start", number(edit.start)), ("stop", number(edit.stop)), ("text", string(edit.replacement))]))
+    }
+    row.finish()
+}
+
+priv fn positive(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    field(args, key).as_u64() ?? fallback
+}
+
+priv fn explore(p: Project, source: str, gap: Gap, seeds: Vec<str>, mode: str, limit: u64,
+                seconds: u64, width: u64, mut rows: Vec<std.json.Value>) -> str needs { Runtime } fails { Problem } {
+    let pending = [Branch { script: s.trim() } for s in seeds]
+    let tried = Set.new<str>()
+    let states = Set.new<str>()
+    states.insert(std.json.encode(gap.site.goals))
+    let solution = ""
+    while !pending.is_empty() && rows.len() < limit && solution.is_empty() {
+        let frontier: Vec<Branch> = []
+        for b in pending {
+            if b.script.char_count() > 2500 || !tried.insert(b.script.clone()) { continue }
+            guard_source(b.script, true)?
+            let start = std.sys.Clock.now()
+            let attempts = trial(p, source, gap, [b.script.clone()], seconds)?
+            let a = attempts[0]
+            let row = tactic_row(source, gap, a, b.parent, rows.len()+1)?
+            row = merged(row, object([("seconds", std.json.Value.from_f64(elapsed(start)))]))
+            let works = flag(row, "works")
+            rows.push(move row)
+            if works { solution = a.tactic.clone(); break }
+            if rows.len() == limit { break }
+            if mode != "best_of_n" && !a.goals.is_empty() && a.error.is_empty() && !a.sketch &&
+               states.insert(std.json.encode(a.goals)) {
+                frontier.push(Branch { parent: rows.len(), script: b.script.clone(), goals: a.goals.clone() })
+            }
+        }
+        frontier.sort_by_key { b => b.goals.len() }
+        pending = extensions(frontier, mode, width)
+    }
+    solution
+}
+
+priv fn try_proofs(chosen: Target, args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    let mode = text(args, "search")
+    let limit = positive(args, "attempts", 8)
+    let seconds = positive(args, "seconds", 10)
+    let width = positive(args, "beam_width", 2)
+    let seeds: Vec<str> = []
+    if has_key(args, "proofs") {
+        seeds = decode<Vec<str>>(field(args, "proofs"))?
+        for script in seeds {
+            if script.trim().is_empty() || script.char_count() > 2500 || (!mode.is_empty() && script.trim().ends_with("?")) {
+                fail problem("expected a tactic of at most 2500 characters")
+            }
+            guard_source(script, true)?
+        }
+    }
+    if mode.is_empty() && seeds.is_empty() { fail problem("supply proofs or a search mode") }
+    let source = require_base(chosen.path, text(args, "base_sha256"))?
+    let p = open_project(chosen.path)?
+    defer discard_dir(p.dir)
+    let result = scan(p, chosen, source, object([]))?
+    require_clean(result.messages)?
+    let matches = select_gaps(chosen, source, result)
+    if matches.is_empty() || !matches[0].site.proof { fail problem("no proposition gap at line ${chosen.line}") }
+    let gap = matches[0]
+    let rows: Vec<std.json.Value> = []
+    let info = std.json.object()
+    info.push("base_sha256", string(digest(source)))
+    info.push("goals", encode(gap.site.goals))
+    if mode.is_empty() {
+        let attempts = trial(p, source, gap, seeds)?
+        for a in attempts { rows.push(tactic_row(source, gap, a, 0, rows.len()+1)?) }
+    } else {
+        if matches.len() != 1 || gap.site.goals.len() != 1 { fail problem("search requires one gap and one goal") }
+        if seeds.is_empty() { seeds = search_seeds(gap.site.goals[0], mode) }
+        let solution = explore(p, source, gap, seeds, mode, limit, seconds, width, mut rows)?
+        info.push("search", string(mode))
+        info.push("attempt_limit", number(limit))
+        info.push("attempts_used", number(rows.len()))
+        info.push("effective_seconds", number(seconds))
+        info.push("solution", optional_string(solution))
+        info.push("path", string(chosen.path))
+        info.push("written", boolean(false))
+        info.push("verified", boolean(false))
+        info.push("model_calls", number(0))
+        if mode == "beam" { info.push("beam_width", number(width)) }
+        if !solution.is_empty() {
+            let edit = replacement(source, gap.site.start, gap.site.stop, gap.site.tactic, solution)?
+            let changed = splice(source, [edit])?
+            info.push("termination", string("closed"))
+            info.push("source", string(changed))
+            info.push("diff", string(diff(chosen.path, source, changed)))
+        } else {
+            info.push("termination", string(if rows.len() == limit { "attempt_limit" } else { "exhausted" }))
+        }
+    }
+    if read(chosen.path)? != source { fail problem("source changed during tactic check") }
+    info.push("results", array(move rows))
+    info.finish()
+}
+
+test "local search suggests constructors, hypotheses and branches in source order" {
+    assert search_seeds("⊢ A ∧ B", "sketch")[0] == "refine ⟨?_, ?_⟩"
+    assert moves("h : P ∧ Q\n⊢ P")[0] == "exact h.1"
+    let children = extensions([Branch { parent: 1, script: "intro", goals: ["h : P\n⊢ P"] }], "beam", 2)
+    assert children[0].script == "intro\nassumption" && children[0].parent == 1
+}

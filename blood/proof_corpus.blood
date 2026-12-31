@@ -1,0 +1,51 @@
+namespace prover
+
+// Use the same short statement identifier as the existing Python corpus.
+// This ID is a deduplication key only. File revisions use the full SHA-256.
+priv fn learned_example(statement: str, proof: str) -> std.json.Value fails { Problem } {
+    let sig = signature(statement)?
+    let .Ok(pair) = (try proof.rsplit_once(sig)) else { fail problem("proof does not contain the target declaration") }
+    let script = dedent(pair.after)
+    if script.trim().is_empty() { fail problem("expected a proved tactic") }
+    guard_source(script, true)?
+    let input = training_statement(sig).instruction
+    let name = "auto"
+    let words = tokens(input)
+    for i in 0..words.len() {
+        if proof_declaration(words[i]) && i+1 < words.len() && simple_query(words[i+1].word) {
+            name = words[i+1].word.clone()
+        }
+    }
+    if script.contains("prover_plan_") { fail problem("this tactic requires additional helper lemmas") }
+    if script.starts_with("prover_search") {
+        for line in pair.before.lines() {
+            if line.starts_with("set_option prover_search.budget ") { script = "$line\n$script"; break }
+        }
+    }
+    let hash = std.enc.hex_str(std.crypto.sha1(statement))
+    object([("id", string("${name}_${hash[0..8]}")), ("difficulty", string("auto")),
+            ("statement", string(input)), ("tactic", string(script))])
+}
+
+priv fn grow_corpus(run: Run, opts: Options) needs { Runtime } fails { Problem } {
+    if !opts.record || !opts.resume.id.is_empty() || opts.holdout || run.proof.is_empty() || !run.error.is_empty() ||
+       enabled("PROVER_NO_SESSIONS") || (std.sys.Env.var_non_empty("PROVER_CORPUS_GROW") ?? "1") != "1" { return }
+    let root = bundled()?
+    let path = corpus_location(root)
+    let dir = parent(path)
+    if !trusted_project(parent(dir))? { return }
+    let row = learned_example(run.statement, run.proof)?
+    mkdir(dir)?
+    if absolute(dir)? != dir || (exists(path) && absolute(path)? != path) { return }
+    may_write(path)?
+    may_read(parent(dir), path)?
+    let _ = append_corpus(path, [row])?
+}
+
+test "corpus examples extract only the checked tactic and its search budget" {
+    let example = learned_example("theorem t : True := by sorry", "import Mathlib\ntheorem t : True := by\n  trivial\n")?
+    assert text(example, "tactic") == "trivial" && text(example, "id").starts_with("t_")
+    let search = learned_example("theorem t : True", "set_option prover_search.budget 15\ntheorem t : True := by\n  prover_search 2")?
+    assert text(search, "tactic") == "set_option prover_search.budget 15\nprover_search 2"
+    assert (try learned_example("theorem t : True", "theorem t : True := by sorry")).is_err()
+}

@@ -1,0 +1,81 @@
+namespace prover
+
+priv fn hammer_event(mut run: Run, tactic: str, i: u64, total: u64, ok: bool, output: str) {
+    run.events.push(object([("event", string("hammer")), ("i", number(i)), ("total", number(total)),
+                            ("tactic", string(tactic)), ("ok", boolean(ok)), ("output", string(excerpt(output, 500)))]))
+}
+
+priv fn search_depths(search: bool) -> Vec<u64> needs { std.sys.Env } {
+    let depths: Vec<u64> = []
+    if search {
+        for item in env("PROVER_SEARCH_DEPTH").split(",") {
+            let parsed: Option<u64> = try std.num.parse_u64(item.trim())
+            if parsed is .Some(depth) { depths.push(depth) }
+        }
+    }
+    if depths.is_empty() { depths.push(3) }
+    depths
+}
+
+priv fn support_prepass(mut run: Run, p: Project, original: str, sig: str, opts: Options, signals: RunSignals)
+    needs { Runtime } fails { Problem } {
+    let search = !env("PROVER_SEARCH").is_empty()
+    let name = if search { "prover_search" } else { "prover_finish" }
+    let budget = std.num.parse_u64(env("PROVER_SEARCH_BUDGET")) ?? 1000
+    let depths = search_depths(search)
+    for i in 0..depths.len() {
+        if signals.stop.load(.Acquire) != 0 { return }
+        let config = baseline_options(name, opts.timeout, budget, depths[i])?
+        let candidate = "${config.preamble}$sig\n  ${config.tactic}\n"
+        guard_source(candidate, true)?
+        let report = verify(p, "Proof.lean", candidate, .Some(original.clone()), true, false, audit_progress(run.events,signals))?
+        run.check = encode(report)
+        let message = proof_failure(report)
+        let ok = message.is_empty()
+        hammer_event(mut run, config.tactic, i+1, depths.len(), ok, message)
+        if ok { run.proof = candidate.clone(); return }
+        if verification_blocked(run.check) { run.goals = message.clone(); return }
+        if message.contains("ProverSupport") && (message.contains("unknown module") || message.contains("does not exist")) {
+            let gaps = automate(p, Target { path: "proof" }, original, 2000, false, opts.jobs)?
+            if gaps.len() == 1 && !gaps[0].solution.is_empty() {
+                let (proof, error, check) = verify_tactic(p, original, gaps[0], gaps[0].solution, audit_progress(run.events,signals))?
+                run.check = move check
+                if verification_blocked(run.check) { run.goals = error.clone() }
+                hammer_event(mut run, gaps[0].solution, 1, 1, !proof.is_empty(), error)
+                run.proof = proof.clone()
+            }
+            return
+        }
+    }
+}
+
+priv fn input_stamp(root: str, identity: str, files: Vec<str>) -> str needs { std.sys.Fs } {
+    let input = std.bytes.Bytes.new()
+    input.push_str(identity)
+    if !root.is_empty() {
+        for name in files {
+            if (try std.sys.Fs.read("$root/$name")) is .Ok(data) {
+                input.push_str(name)
+                let hash = std.crypto.sha256(data)
+                input.push_bytes(hash)
+            }
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(input.view_of()))
+}
+
+priv fn proof_identity(statement: str) -> std.json.Value needs { Runtime } {
+    let dir = bundled() ?? ""
+    let project = input_stamp(dir, dir, ["lakefile.lean", "lakefile.toml", "lake-manifest.json"])
+    let toolchain = input_stamp(dir, env("ELAN_TOOLCHAIN"), ["lean-toolchain"])
+    object([("statement_sha256", string(digest(statement.trim()))), ("project_sha256", string(project)),
+            ("toolchain_sha256", string(toolchain))])
+}
+
+priv fn start_event(statement: str, id: str, opts: Options) -> std.json.Value needs { Runtime } {
+    let model = if opts.route is .Some(r) { r.model.clone() } else { "" }
+    let provider = if opts.route is .Some(r) { r.name.clone() } else { "" }
+    let event = object([("event", string("start")), ("statement", string(statement)), ("problem_id", string(id)),
+                        ("max_steps", number(opts.max_steps)), ("model", string(model)), ("provider", optional_string(provider))])
+    merged(event, proof_identity(statement))
+}

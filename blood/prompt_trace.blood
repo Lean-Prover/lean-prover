@@ -1,0 +1,216 @@
+// A proof run lives only in the current terminal session. The worker's
+// stream can be lossy. Only its returned Run decides the outcome.
+namespace prover
+
+priv struct ProofSnapshot {
+    id: str, mode: str, statement: str, state: str = "running", original: bool = false,
+    phase: str = "", steps: Vec<ProofStep> = [], dropped: u64 = 0, evidence: Vec<ThreadLine> = [],
+}
+
+priv struct Inspector {
+    standard: bool = false,
+    tab: str = "", history: Vec<ProofSnapshot> = [], selected: u64 = 0,
+    cursor: u64 = 0, follow: bool = true, offset: u64 = 0, limit: u64 = 0, page: u64 = 1,
+    setup: LocalSetup = LocalSetup {}, diagnostic: CheckerTest = CheckerTest {}, current_case: u64 = 0,
+    preamble: str = "", record: std.json.Value = .Null, message: str = "",
+}
+
+priv fn proof_label(run: Run, state: str) -> str {
+    let verdict = text(run.check,"verdict")
+    if state != "verified" && (verdict == "unverified" || verdict == "rejected") { return verdict }
+    if state != "verified" && verdict == "verified" { return "unverified" }
+    state.clone()
+}
+
+priv fn select_trace(mut view: Inspector, pos: u64) {
+    view.selected = pos
+    view.cursor = 0
+    view.follow = true
+    view.offset = 0
+    if pos < view.history.len() {
+        let n = view.history[pos].steps.len()
+        if n > 0 { view.cursor = n-1 }
+    }
+}
+
+priv fn new_trace(mut view: Inspector, id: str, mode: str, statement: str) {
+    // A parallel group has at most 16 items. Discard older groups first.
+    let keep = (view.tab == "Trace" || view.tab == "Evidence") && !view.history.is_empty() &&
+               (!view.follow || view.selected+1 < view.history.len())
+    if view.history.len() >= 16 {
+        view.history.drop_front(1)
+        if view.selected > 0 { view.selected -= 1 }
+        else { select_trace(mut view,0) }
+    }
+    view.record = .Null
+    let shown = screen_text(excerpt(statement,4096))
+    let original = mode != "Session" && shown == statement
+    view.history.push(ProofSnapshot { id:id.clone(),mode:mode.clone(),statement:shown,original })
+    if !keep {
+        let last = view.history.len()-1
+        select_trace(mut view,last)
+    }
+}
+
+priv fn begin_traces(mut view: Inspector, rows: Vec<std.json.Value>, mode: str, preamble: str) {
+    view.preamble = preamble.clone()
+    for row in rows { new_trace(mut view,text(row,"id"),mode,text(row,"statement")) }
+}
+
+priv fn append_step(mut item: ProofSnapshot, step: ProofStep) {
+    if item.steps.len() >= 96 {
+        item.steps.drop_front(1)
+        item.dropped += 1
+    }
+    item.steps.push(step.clone())
+}
+
+priv fn running_trace(view: Inspector, id: str) -> Option<u64> {
+    for i in 0..view.history.len() {
+        if view.history[i].state == "running" && view.history[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn collect_trace(mut view: Inspector, signals: RunSignals) -> bool {
+    let .Some(channel) = signals.trace else { return false }
+    let changed = false
+    while channel.try_recv() is .Ok(entry) {
+        let .Some(i) = running_trace(view,entry.id) else { continue }
+        if entry.transient {
+            view.history[i].phase = entry.title.clone()
+            changed = true
+            continue
+        }
+        view.history[i].phase = ""
+        let prior = view.history[i].dropped
+        append_step(mut view.history[i],entry)
+        changed = true
+        if view.selected != i { continue }
+        if view.follow {
+            view.cursor = view.history[i].steps.len()-1
+            if view.tab == "Trace" { view.offset = 0 }
+        } else if view.history[i].dropped > prior && view.cursor > 0 { view.cursor -= 1 }
+    }
+    changed
+}
+
+priv fn rebuild_trace(mut item: ProofSnapshot, events: Vec<std.json.Value>) {
+    item.steps = []
+    item.dropped = 0
+    for e in events {
+        if trace_step(item.id,e) is .Some(step) { append_step(mut item,step) }
+    }
+    if item.steps.is_empty() {
+        append_step(mut item,ProofStep { id:item.id.clone(),title:"Goal",body:item.statement.clone() })
+    }
+}
+
+priv fn append_report(mut item: ProofSnapshot, report: Report) {
+    let id = item.id.clone()
+    let matched = report.target_matched
+    let target = if matched { "Statement matched" } else { "Statement not established" }
+    let summary = if matched { "Reference declarations matched the submitted statement." }
+                  else { screen_text(excerpt(report.reason,1024)) }
+    append_step(mut item,ProofStep { id:id.clone(),title:target,body:summary,tone:if matched { "body" } else { "warn" } })
+    let usage = if report.axioms.is_empty() { "none" } else { std.text.join(report.axioms,", ") }
+    let details = if report.audit_ok { "Axioms used   $usage\nAllowed       ${std.text.join(report.allowed_axioms,", ")}" }
+                  else { report.reason.clone() }
+    let audit = if report.audit_ok { "Axiom audit completed" } else { "Axiom audit incomplete" }
+    append_step(mut item,ProofStep { id:id.clone(),title:audit,body:screen_text(excerpt(details,1536)),
+                                    tone:if report.audit_ok { "body" } else { "warn" } })
+    for c in report.checkers {
+        let status = screen_text("${c.name}  ·  ${c.status}")
+        let body = if !c.message.is_empty() { excerpt(c.message,1536) }
+                   else if c.status == "passed" { "${c.name} completed successfully." }
+                   else { excerpt(report.reason,1536) }
+        append_step(mut item,ProofStep { id:id.clone(),title:status,body:screen_text(body),
+                                        tone:if c.status == "passed" { "body" } else { "warn" } })
+    }
+}
+
+priv fn saved_trace(mut view: Inspector, id: str, events: Vec<std.json.Value>) {
+    if events.is_empty() { return }
+    new_trace(mut view,id,"Session",text(events[0],"statement"))
+    let i = view.history.len()-1
+    rebuild_trace(mut view.history[i],events)
+    view.history[i].state = "saved"
+    append_step(mut view.history[i],ProofStep { id:id.clone(),title:"Saved  ·  not rechecked",tone:"warn",
+        body:"Open /fork to recheck this proof. A saved transcript cannot certify a proof." })
+    select_trace(mut view,i)
+}
+
+priv fn finish_trace(mut view: Inspector, id: str, run: Run, state: str, file_reference: str = "") {
+    if running_trace(view,id).is_none() { new_trace(mut view,id,"Prove",run.statement) }
+    let i = running_trace(view,id) ?? 0
+    let old = view.history[i].dropped+view.cursor
+    rebuild_trace(mut view.history[i],run.events)
+    view.history[i].phase = ""
+    if (try decode<Report>(run.check)) is .Ok(report) { append_report(mut view.history[i],report) }
+    let label = proof_label(run,state)
+    let tone = if state == "verified" { "success" } else if state == "error" || label == "rejected" { "error" } else { "warn" }
+    let result = if !run.error.is_empty() { run.error.clone() } else if state == "verified" { run.proof.clone() }
+                 else if run.refutation.is_object() { text(run.refutation,"lean") }
+                 else if !run.goals.is_empty() { run.goals.clone() } else { text(run.check,"reason") }
+    let step = ProofStep { id:id.clone(),title:"Lean 4  ·  $label",tone,body:screen_text(excerpt(result.trim(),4096)) }
+    append_step(mut view.history[i],step)
+    view.history[i].state = label
+    view.history[i].evidence = proof_evidence(run,state)
+    // Export only the last result, and only after matching the exact
+    // reference from the submitted job against the live certificate.
+    if i+1 == view.history.len() && state == "verified" {
+        if view.history[i].mode == "File" {
+            if !file_reference.is_empty() { view.record = proof_record(run.check,run.proof,file_reference) ?? .Null }
+        } else if (try proof_reference(run.statement,view.preamble)) is .Ok(reference) {
+            view.record = proof_record(run.check,run.proof,reference) ?? .Null
+        }
+    }
+    if view.selected == i {
+        let last = view.history[i].steps.len()-1
+        let skipped = view.history[i].dropped
+        view.cursor = if view.follow { last } else { std.num.min(last,old-std.num.min(old,skipped)) }
+        if view.tab == "Trace" && view.follow { view.offset = 0 }
+    }
+}
+
+priv fn trace_tactic(view: Inspector) -> (str,str) fails { Problem } {
+    if view.selected >= view.history.len() { fail problem("select a proof step first") }
+    let run = view.history[view.selected]
+    if !run.original { fail problem("this goal needs a fresh run before reusing a step") }
+    if view.cursor >= run.steps.len() || !run.steps[view.cursor].reusable {
+        fail problem("select a complete tactic or model reply")
+    }
+    // Only the tactic comes from the candidate, even if it restates a theorem.
+    (run.statement.clone(),extract_tactics(run.steps[view.cursor].body)?)
+}
+
+priv fn export_last_proof(mut ui: Screen, path: str) needs { Runtime } fails { Problem } {
+    if path.is_empty() { fail problem("use /certificate FILE to save the latest verified proof") }
+    if !ui.queued.is_empty() || !ui.active.is_empty() || ui.probing { fail problem("wait for current work to finish") }
+    let view = ui.prompt.inspector
+    if view.history.is_empty() || !view.record.is_object() || view.history[view.history.len()-1].state != "verified" {
+        fail problem("the latest proof needs a fresh verified result")
+    }
+    if view.selected+1 != view.history.len() { fail problem("select the latest run in /evidence before exporting") }
+    save_record(clean_text(path)?,view.record)?
+    ui.notice = "Saved unsigned proof record  ·  $path"
+}
+
+priv fn trace_preview(mut rows: Vec<ThreadLine>, view: Inspector, width: u64) {
+    if view.history.is_empty() { return }
+    let item = view.history[view.history.len()-1]
+    if item.state != "running" || item.steps.is_empty() { return }
+    let step = item.steps[item.steps.len()-1]
+    let hint = if width < 50 { "/trace" } else { "ctrl+x w  trace" }
+    if !item.phase.is_empty() {
+        rows.push(ThreadLine { tone:"accent",body:"${item.phase}   ·   $hint" })
+        return
+    }
+    rows.push(ThreadLine { tone:"accent",body:"${step.title}   ·   $hint" })
+    if !step.body.is_empty() && step.title != "Goal" {
+        let lines = screen_lines(step.body,width-10)
+        for i in 0..std.num.min(2u64,lines.len()) {
+            rows.push(ThreadLine { tone:"muted",body:lines[i].clone() })
+        }
+    }
+}

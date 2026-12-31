@@ -1,0 +1,74 @@
+// libsecret's CLI reads the secret on stdin and returns it on stdout. Never
+// put either the key or the full endpoint in arguments or error messages.
+namespace prover
+
+priv fn storage_mode(requested: str = "") -> str needs { std.sys.Env } fails { Problem } {
+    let mode = if requested.is_empty() { env("PROVER_KEY_STORE") } else { requested.clone() }
+    match mode {
+        "" | "file" => "file",
+        "keyring" => "keyring",
+        _ => fail problem("choose file or keyring for API key storage"),
+    }
+}
+
+priv fn keyring_call(action: str, id: str, secret: str = "") -> str needs { Runtime } fails { Problem } {
+    if id.len() != 64 || id.contains("-") { fail problem("invalid keyring record") }
+    let cmd = std.sys.command(client_path("secret-tool")?)
+    cmd.args = [action.clone()]
+    if action == "store" { cmd.args.push("--label=Lean Prover endpoint") }
+    cmd.args.append_move(["application", "lean-prover", "provider-id", id.clone()])
+    let vars: Vec<str> = []
+    for name in ["PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY"] {
+        if std.sys.Env.var(name) is .Some(value) { vars.push("$name=$value") }
+    }
+    cmd.env = .Some(move vars)
+    cmd.stderr = .Null
+    cmd.timeout_ns = 15000000000
+    let output = try {
+        let pipe = std.sys.spawn_stdin(cmd)?
+        let wrote = try pipe.write_all(secret)
+        let out = pipe.close()?
+        if wrote.is_err() || !succeeded(out) { fail problem("keyring $action failed. Check the desktop Secret Service") }
+        out.stdout.trim_end()
+    } catch {
+        std.sys.IoError { .. } => fail problem("keyring $action failed. Check secret-tool"),
+        _ => ?
+    }
+    if action == "lookup" { validate_key(output)?; return output }
+    ""
+}
+
+priv fn stored_secret(entry: std.json.Value, field_name: str, r: Route) -> str needs { Runtime } fails { Problem } {
+    if has_key(entry, "keyring") {
+        if text(entry, "scope") != endpoint_scope(r) { fail problem("keyring scope changed. Save a key for the new endpoint") }
+        return keyring_call("lookup", text(entry, "keyring"))?
+    }
+    let value = text(entry, field_name)
+    if !value.is_empty() && storage_mode()? == "keyring" {
+        fail problem("a file key exists for ${r.name}. Save it again with --key-store keyring")
+    }
+    value
+}
+
+priv fn remove_secret(entry: std.json.Value) needs { Runtime } fails { Problem } {
+    if has_key(entry, "keyring") { let _ = keyring_call("clear", text(entry, "keyring"))? }
+}
+
+priv fn credential_entry(route: Route, key: str, llama: bool, mode: str) -> std.json.Value needs { Runtime } fails { Problem } {
+    let entry = if llama {
+        let endpoint = route.base.strip_suffix("/v1") ?? route.base.clone()
+        object([("provider", string("llama.cpp")),
+                ("issued_at", std.json.Value.from_i64(std.sys.Clock.wall().ns/1000000000)),
+                ("extras", object([("endpoint", string(endpoint))]))])
+    } else { object([("endpoint", string(route.base)), ("wire", string(wire_name(route)))]) }
+    if mode == "keyring" {
+        // A new ID allows a failed file write to roll back without losing the previous key.
+        let (a, b) = std.sys.Fs.temp_seed("provider")
+        let scope = endpoint_scope(route)
+        let id = digest("$scope/$a/$b/${std.sys.Clock.now()}")
+        let _ = keyring_call("store", id, key)?
+        return merged(entry, object([("keyring", string(id)), ("scope", string(scope))]))
+    }
+    let attr = if llama { "access_token" } else { "key" }
+    merged(entry, object([(attr, string(key))]))
+}

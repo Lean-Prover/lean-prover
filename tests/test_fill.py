@@ -148,7 +148,7 @@ def test_automation_fills_what_it_can(project):
     outcome = fill.fill_file(path)
     status = {(g.decl, g.line): g.status for g in outcome.gaps}
     assert status == {("answer", 3): "data", ("easy", 5): "filled", ("nested", 9): "filled", ("nested", 12): "filled",
-                      ("wrong", 14): "false", ("Space.hard", 20): "open", ("uses", 22): "filled"}
+                      ("wrong", 14): "counterexample", ("Space.hard", 20): "open", ("uses", 22): "filled"}
     assert outcome.report is not None and outcome.report.ok
     assert outcome.report.file == str(path)   # not a copy in a temporary folder
     assert outcome.text.count("sorry") == 3
@@ -173,7 +173,7 @@ def test_model_works_in_small_steps(project):
     gap, = outcome.gaps
     assert gap.status == "filled", gap
     assert "use induction" in model.seen[0] and "THE GAP" in model.seen[0]
-    assert "FALSE" in model.seen[2]
+    assert "Possible counterexample to this goal" in model.seen[2]
     assert outcome.report is not None and outcome.report.ok
     assert "induction m with" in outcome.text
     # the other gaps were not asked for

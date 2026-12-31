@@ -1,0 +1,77 @@
+// The process enters the workspace once, before the task pool starts.
+// This also gives editors, tools, sessions and the file picker the same root.
+namespace prover
+
+extern service LaunchDirectory {
+    fn enter(path: std.ffi.CStr) -> i32 = "chdir"
+}
+
+priv fn reserved_command(name: str) -> bool {
+    name == "version" || name == "help" || !flag_list(name).is_empty()
+}
+
+priv fn launch_path(argv: Vec<str>) -> bool needs { std.sys.Fs } {
+    let first = argv.get(0) ?? ""
+    if first.is_empty() || first.starts_with("-") || reserved_command(first) { return false }
+    // No lookup for commands. A directory with a reserved name needs ./name.
+    first == "." || first == ".." || first.contains("/") || first.ends_with(".lean") || exists(first)
+}
+
+priv fn launch_absolute(input: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let _ = clean_text(input)?
+    if input.is_empty() || input.contains("\n") || input.contains("\t") { fail problem("invalid workspace path") }
+    let path = absolute(input)?
+    let _ = clean_text(path)?
+    if path.contains("\n") || path.contains("\t") { fail problem("invalid workspace path") }
+    path
+}
+
+// Resolve both file arguments against the invoking shell's directory.
+// Only a file remains positional by the time the dashboard starts.
+priv fn workspace_root(mut cli: Cli) -> str needs { std.sys.Fs } fails { Problem } {
+    if has(cli,"cwd") && !cli.args.is_empty() { fail problem("choose a project path or --cwd DIR") }
+    if cli.args.is_empty() && !has(cli,"cwd") {
+        if has(cli,"against") { fail problem("--against needs a Lean file to preview") }
+        return ""
+    }
+    let input = cli.args.get(0) ?? opt(cli,"cwd")
+    let path = launch_absolute(input)?
+    let .Ok(info) = (try std.sys.Fs.stat(path)) else { fail problem("cannot open $path") }
+    if info.kind is .Dir {
+        if has(cli,"against") { fail problem("--against needs a Lean file to preview") }
+        cli.args = []
+        return path
+    }
+    if has(cli,"cwd") || !(info.kind is .File) || !path.ends_with(".lean") || path.ends_with("/lakefile.lean") {
+        fail problem("expected a project directory or a .lean source file")
+    }
+    for key in ["mode","prompt","continue","session-id","problems","browse","line"] {
+        if has(cli,key) { fail problem("open a Lean file separately from --$key") }
+    }
+    cli.args = [path.clone()]
+    if has(cli,"against") {
+        let spec = launch_absolute(opt(cli,"against"))?
+        if spec == path { fail problem("use a separate reference file with --against") }
+        cli.options.insert("against",move spec)
+    }
+    let dir = lake_root(path)?
+    if dir.is_empty() { parent(path) } else { dir }
+}
+
+test "workspace entry keeps commands and short flags unambiguous" {
+    provide { std.sys.Host } {
+        assert !launch_path([]) && !launch_path(["check"]) && !launch_path(["project"])
+        assert launch_path(["./check"]) && launch_path(["Test.lean"]) && launch_path(["."])
+        let c = parse_cli([".", "-c", "-m", "fixture", "--offline"],true,true)?
+        assert c.command == "tui" && opt(c,"model") == "fixture" && has(c,"continue")
+        assert workspace_root(mut c)? == absolute(".")? && c.args.is_empty()
+        assert opt(parse_cli(["-s","saved"])?, "session-id") == "saved"
+        assert parse_cli(["--offline","--help"])?.args.is_empty()
+        assert (try parse_cli(["-c","--continue"])).is_err()
+        assert (try parse_cli(["check","-m","a"])).is_err()
+        let pair = parse_cli(["--cwd", ".", "./other"])?
+        assert (try workspace_root(mut pair)).is_err()
+        let lone = parse_cli(["--against","reference.lean"])?
+        assert (try workspace_root(mut lone)).is_err()
+    }
+}

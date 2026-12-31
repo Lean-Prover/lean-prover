@@ -1,0 +1,207 @@
+namespace prover
+
+priv fn seq_index(period: u64, k: str, shift: u64) -> str {
+    let base = if period == 1 { k.clone() } else { "$period * $k" }
+    if shift == 0 { base } else { "$base + $shift" }
+}
+
+priv fn seq_claim(seq: Recurrence, pattern: SequencePattern, k: str, i: u64) -> str fails { Problem } {
+    let index = seq_index(pattern.period, k, seq.start+i)
+    let suffix = if pattern.modulus > 0 { " % ${pattern.modulus}" } else { "" }
+    "${seq.name} ($index)$suffix = ${sequence_text(pattern, seq.kind, i, k)?}"
+}
+
+priv fn seq_names(start: u64, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in start..start+count { out.push("val$i") }
+    out
+}
+
+priv fn seq_joined(start: u64, count: u64) -> str {
+    if count == 1 { "val$start" } else { "⟨${std.text.join(seq_names(start, count), ", ")}⟩" }
+}
+
+priv fn seq_take(start: u64, count: u64, expr: str) -> str {
+    let tactic = if count == 1 { "have" } else { "obtain" }
+    "$tactic ${seq_joined(start, count)} := $expr"
+}
+
+priv fn seq_projection(i: u64, length: u64) -> str {
+    if length == 1 { return "" }
+    let suffix = if i+1 < length { ".1" } else { "" }
+    "${".2".repeat(i)}$suffix"
+}
+
+priv fn seq_at(order: u64, period: u64, k: str, i: u64) -> str {
+    if i < order { return "(key $k)${seq_projection(i, order)}" }
+    let inputs: Vec<str> = []
+    for j in 0..order { inputs.push("(key $k)${seq_projection(j, order)}") }
+    "(step $k ${std.text.join(inputs, " ")})${seq_projection(i-order, period)}"
+}
+
+priv fn sequence_induction(seq: Recurrence, shape: SequencePattern, k: str) -> Vec<str> fails { Problem } {
+    let period = shape.period
+    let order = seq.order
+    let given: Vec<str> = []
+    let next: Vec<str> = []
+    for i in 0..order { given.push(seq_claim(seq, shape, k, i)?) }
+    for i in order..order+period { next.push(seq_claim(seq, shape, k, i)?) }
+    let steps = std.text.join(seq_names(0, order), " ")
+    let lines: Vec<str> = ["have step : ∀ $k : ℕ, ${std.text.join(given, " → ")} → (${std.text.join(next, " ∧ ")}) := by",
+                            "  intro $k $steps"]
+    for j in 0..period {
+        let i = j+order
+        let n = seq_index(period, k, seq.start+j+16-seq.low)
+        let same: Vec<str> = []
+        for ix in seq.indices {
+            let index = seq_index(period, k, seq.start+j+ix.position-seq.low)
+            let before = "$n${ix.suffix}"
+            if before != index { same.push("show $before = $index from by omega") }
+        }
+        lines.push("  have val$i : ${next[j]} := by")
+        lines.push("    have now := ${seq.rule} ($n)${" (by omega)".repeat(seq.guards)}")
+        if !same.is_empty() { lines.push("    try simp only [${std.text.join(same, ", ")}] at now") }
+        let prior = seq_names(j, order)
+        if shape.modulus > 0 {
+            lines.push("    clear * - now ${std.text.join(prior, " ")}\n    omega")
+        } else {
+            lines.push("    simp only [${std.text.join(prior, ", ")}] at now")
+            lines.push("    try push_cast at now ⊢")
+            lines.push("    first | (refine now.trans ?_; norm_num; done) | linarith | (rw [now]; norm_num; done) | (rw [now]; field_simp; ring; done) | (simp only [pow_succ] at *; nlinarith)")
+        }
+    }
+    lines.push("  exact ${seq_joined(order, period)}")
+    let holes = if order == 1 { "?_" } else { "⟨${"?_, ".repeat(order-1)}?_⟩" }
+    let known = [x.fact.clone() for x in seq.known if x.index >= seq.start && x.index < seq.start+order]
+    let base = if known.is_empty() { "norm_num" } else { "norm_num [${std.text.join(known, ", ")}]" }
+    lines.push("have key : ∀ $k : ℕ, ${std.text.join(given, " ∧ ")} := by")
+    lines.push("  intro $k\n  induction $k with\n  | zero => refine $holes <;> $base\n  | succ $k ih =>")
+    lines.push("    ${seq_take(0, order, "ih")}")
+    lines.push("    ${seq_take(order, period, "step $k $steps")}")
+    lines.push("    refine $holes")
+    for i in 0..order {
+        let left = seq_index(period, if period == 1 { "$k + 1" } else { "($k + 1)" }, seq.start+i)
+        let right = seq_index(period, k, seq.start+i+period)
+        let same = if left == right { "" } else { "show $left = $right from by first | rfl | omega, " }
+        lines.push("    · simp only [${same}val${i+period}]")
+        lines.push("      try (push_cast; ring)")
+    }
+    lines
+}
+
+priv fn seq_formula_script(aim: Aim, seq: Recurrence, k: str) -> str fails { Problem } {
+    if seq.wanted.is_empty() { fail problem("no term to compute") }
+    let terms = sequence_terms(seq, 48)?
+    let shape = sequence_pattern(terms, seq.kind)?
+    let lines = sequence_induction(seq, shape, k)?
+    let names: Vec<str> = []
+    for n in seq.wanted {
+        let offset = n-seq.start
+        let proof = seq_at(seq.order, shape.period, "${offset/shape.period}", offset%shape.period)
+        let value = show_poly(sequence_value(shape, offset)?)
+        names.push("at$n")
+        lines.push("have at$n : ${seq.name} $n = $value := by\n  have now := $proof")
+        lines.push("  first | exact now | (norm_num at now ⊢; linarith) | (norm_num at now ⊢; exact now)")
+    }
+    let used = std.text.join(names, ", ")
+    lines.push("first\n| linarith\n| (simp only [$used]; norm_num; done)\n| (simp only [$used]; decide +kernel)")
+    lines.push("| (norm_num [$used] at *; linarith)\n| (simp only [$used] at *; norm_num at *; nlinarith)")
+    "${goal_split(aim)}${std.text.join(lines, "\n")}"
+}
+
+priv fn seq_remainder_script(aim: Aim, seq: Recurrence, k: str) -> str fails { Problem } {
+    let target = goal_words(aim.target)
+    let modulus = 0u64
+    let indices: Vec<str> = []
+    for i in 0..target.len() {
+        if target[i] != seq.name || i+3 >= target.len() || target[i+2] != "%" { continue }
+        let m = std.num.parse_u64(target[i+3]) ?? 0
+        if m < 2 || m > 1000 || (modulus != 0 && modulus != m) { continue }
+        modulus = m
+        indices.push(target[i+1].clone())
+    }
+    if indices.is_empty() { fail problem("no remainders") }
+    let shape = remainder_pattern(seq, modulus)?
+    let p = shape.period
+    let lines = sequence_induction(seq, shape, k)?
+    let used = false
+    for name in indices {
+        if small_literal(name) {
+            let n = std.num.parse_u64(name) ?? 0
+            let proof = seq_at(seq.order, p, "${n/p}", n%p)
+            lines.push("have at$name : ${seq.name} $name % $modulus = ${show_poly(shape.forms[n%p])} := $proof")
+            used = true
+        } else if bound_name(name) {
+            for h in aim.facts {
+                let parts = goal_words(h.kind)
+                if parts.len() < 5 || parts[0] != name { continue }
+                let (base, rest) = if parts.len() == 7 && parts[1] == "≡" && parts[4] == "MOD" {
+                    (parts[5].clone(), parts[2].clone())
+                } else if parts.len() == 5 && parts[1] == "%" && parts[3] == "=" {
+                    (parts[2].clone(), parts[4].clone())
+                } else { continue }
+                let q = std.num.parse_u64(base) ?? 0
+                if q == 0 || q%p != 0 || !small_literal(rest) { continue }
+                let i = (std.num.parse_u64(rest) ?? 0)%p
+                let same = seq_index(p, "($name / $p)", i)
+                let proof = seq_at(seq.order, p, "($name / $p)", i)
+                lines.push("have at_$name : ${seq.name} $name % $modulus = ${show_poly(shape.forms[i])} := by")
+                lines.push("  have same : $name = $same := by\n    simp only [Nat.ModEq] at *\n    omega\n  rw [same]\n  exact $proof")
+                used = true
+                break
+            }
+        }
+    }
+    if !used { fail problem("no known index") }
+    lines.push("omega")
+    "${goal_split(aim)}${std.text.join(lines, "\n")}"
+}
+
+priv fn sequence_scripts(aim: Aim) -> Vec<str> {
+    let out: Vec<str> = []
+    if aim.facts.len() > 64 || goal_context(aim).len() > 4096 { return out }
+    let taken = goal_names(aim)
+    let k = goal_fresh(mut taken, "k")
+    let types: Vec<str> = ["ℕ", "ℤ", "ℝ", "ℂ", "ℚ"]
+    let attempted = 0u64
+    for f in aim.facts {
+        let kind = f.kind.strip_prefix("ℕ → ") ?? ""
+        if !types.contains(kind) { continue }
+        for rule in aim.facts {
+            if !rule.kind.starts_with("∀ ") || !mentions(rule.kind, f.name) { continue }
+            let .Ok(seq) = (try read_recurrence(aim, f.name, kind, rule)) else { continue }
+            if (try seq_formula_script(aim, seq, k)) is .Ok(s) { out.push(s.clone()) }
+            if (try seq_remainder_script(aim, seq, k)) is .Ok(s) { out.push(s.clone()) }
+            attempted += 1
+            if attempted >= 3 { return out }
+        }
+    }
+    out
+}
+
+test "recurrence proof scripts retain symbolic values and guarded indices" {
+    let a = goal_scripts("p q : ℝ\na : ℕ → ℝ\nh : ∀ (n : ℕ), a (n + 2) - a (n + 1) = a (n + 1) - a n\nh₁ : a 1 = p\nh₂ : a 2 = 9\n⊢ a 2010 = 8041", [])
+    assert a.any({ s => s.contains("have at2010 : a 2010 = -2008 * p + 18081") && s.contains("induction k with") })
+    let b = goal_scripts("a : ℕ → ℝ\nh : ∀ (n : ℕ), a (n + 1) = a n + 2\n⊢ a 50 = a 0 + 100", [])
+    assert b.any({ s => s.contains("have at50 : a 50 = (a 0) + 100") })
+    let c = goal_scripts("t : ℕ → ℚ\nh₀ : t 1 = 20\nh₁ : t 2 = 21\nh₂ : ∀ n ≥ 3, t n = (5 * t (n - 1) + 1) / (25 * t (n - 2))\n⊢ (t 2020).num = 101", [])
+    assert c.any({ s => s.contains("have now := h₂ (5 * k + 3) (by omega)") && s.contains("have at2020 : t 2020 = 101 / 525") })
+}
+
+test "periodic recurrence scripts preserve the supplied index condition" {
+    let g = "a : ℕ\nt : ℕ → ℕ\nh₀ : t 0 = 0\nh₁ : t 1 = 1\nh₂ : ∀ n > 1, t n = t (n - 2) + t (n - 1)\nh₃ : a ≡ 5 [MOD 16]\n⊢ t a % 7 = 5"
+    let scripts = sequence_scripts(goal_parts(g))
+    assert scripts.len() == 1
+    assert scripts[0].contains("t (16 * k + 2) % 7 = 1") && scripts[0].contains("a = 16 * (a / 16) + 5")
+    assert scripts[0].ends_with("omega")
+    assert goal_scripts(g, []).contains(scripts[0])
+}
+
+test "sequence search skips unrelated and undetermined rules" {
+    for g in ["a : ℕ → ℝ\nh : ∀ (n : ℕ), a (2 * n) = a n + 1\nh₀ : a 1 = 1\n⊢ a 64 = 7",
+              "a : ℕ → ℝ\nh : ∀ (n : ℕ), a (n + 1) = a n ^ 2 + 1\nh₀ : a 0 = 1\n⊢ a 9 = 1",
+              "a : ℕ → ℝ\nh : ∀ (n : ℕ), a (n + 1) = a n + 1\nh₀ : a 0 = 1\n⊢ ∀ m, a m = m + 1",
+              "a : ℕ → ℝ\nh : ∀ (n : ℕ), a n = 2 * ↑n\n⊢ a 9 = 18"] {
+        assert sequence_scripts(goal_parts(g)).is_empty()
+    }
+}

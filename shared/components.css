@@ -1,0 +1,18 @@
+/* Shared, opt-in controls. Native buttons keep the same hierarchy. */
+.lp-brand,.lp-button,.lp-badge,.lp-controls{display:inline-flex;align-items:center;gap:.55rem}
+.lp-brand{color:var(--lp-text);font-weight:650;letter-spacing:-.03em;text-decoration:none;white-space:nowrap}
+.lp-brand img,.lp-brand svg{width:2rem;height:2rem}
+.lp-button{justify-content:center;border:1px solid var(--lp-border);background:var(--lp-toolbar);color:var(--lp-text);border-radius:7px;padding:.63rem 1rem;font:inherit;font-size:.925rem;font-weight:590;line-height:1.35;text-decoration:none;cursor:pointer;transition:background .12s,color .12s}
+.lp-button:hover{border-color:var(--lp-gold);color:var(--lp-gold)}
+.lp-button[data-primary]{color:var(--lp-ink);background:var(--lp-button);border-color:transparent}
+.lp-button[data-primary]:hover{background:#ffe39a;color:var(--lp-ink)}
+.lp-button:disabled{opacity:.65;cursor:default}
+.lp-badge{font-size:.72rem;background:color-mix(in srgb,currentColor 9%,transparent);font-weight:600;line-height:1.55;padding:.06rem .45rem;border-radius:5px;letter-spacing:.01em;color:var(--lp-success)}
+.lp-badge[data-paid]{color:var(--lp-secondary)}
+.lp-badge[data-preview]{color:var(--lp-gold)}
+.lp-controls{flex-wrap:wrap}
+.lp-code{font: .92rem/1.8 var(--lp-mono);tab-size:2;color:var(--lp-identifier);white-space:pre;overflow-x:auto}
+.lp-code .kw{color:var(--lp-keyword)}.lp-code .ty{color:var(--lp-type)}.lp-code .tac{color:var(--lp-tactic)}.lp-code .com{color:var(--lp-comment)}
+.lp-code .cur{background:var(--lp-line)}
+:focus-visible{outline:2px solid var(--lp-gold);outline-offset:3px}
+@media(prefers-reduced-motion:reduce){.lp-button{transition:none}}

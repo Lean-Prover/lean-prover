@@ -40,7 +40,7 @@ def test_what_a_look_says() -> None:
 def test_doubts_about_a_statement() -> None:
     assert Look("", gaps=[gap()]).doubt == "" and Look("", gaps=[gap()]).refuted is None
     false = Look("", gaps=[gap(), gap(refutation=FALSE)])
-    assert false.refuted is false.gaps[1] and false.doubt.startswith("it is false: ") and "n = 5" in false.doubt
+    assert false.refuted is false.gaps[1] and false.doubt.startswith("possible counterexample to this goal: ") and "n = 5" in false.doubt
     empty = Look("", gaps=[gap(solution="omega", contradiction="omega")]).doubt
     assert "contradict each other (`omega` shows it)" in empty and "says nothing" in empty
 

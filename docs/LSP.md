@@ -96,6 +96,50 @@ changes against a valid saved specification, `fixed.review()` invokes
 `review_patch`. A broken original or a renamed declaration can prevent
 this comparison.
 
+## Persistent native document queries
+
+The Blood client starts one `prover rpc --offline --no-model` process
+per trusted workspace. Use a separate process per client. To keep the Lean
+document alive, send a `tools/call` line with `params.session` set to
+`document`. The following Python example sends two goal requests on one
+pipe. Run it at the trusted project root with the file above saved.
+
+```python
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+path = Path("Demo/TestPosition.lean")
+saved = path.read_bytes()
+base = hashlib.sha256(saved).hexdigest()
+frames = []
+for seq, col in enumerate((3, 16), start=1):
+    args = {
+        "action": "goals", "path": path.as_posix(), "base_sha256": base,
+        "source": saved.decode("utf-8"), "line": 4, "column": col,
+    }
+    frames.append(json.dumps({
+        "id": seq, "type": "tools/call",
+        "params": {"session": "document", "name": "inspect_position", "arguments": args}
+    }))
+run = subprocess.run(
+    ["prover", "rpc", "--offline", "--no-model"],
+    input="\n".join(frames) + "\n", text=True, capture_output=True,
+    check=True, timeout=210,
+)
+for reply in run.stdout.splitlines():
+    print(json.loads(reply))
+```
+
+The base digest always covers the saved bytes. Unsaved text belongs in
+`source`. Recompute the base after saving. Check the result's source digest
+and current editor revision before displaying it. The server checks path
+and revision on every frame and invalidates a session on a change or error.
+Closing the pipe releases the document. Normal calls without this option
+retain their one-shot behavior. For a cancellable host integration see
+[proofkit's session adapter](../agent/proofkit/session.py).
+
 ## Checking the integration
 
 Run `python -m pytest tests/test_inspection.py` to exercise isolation,

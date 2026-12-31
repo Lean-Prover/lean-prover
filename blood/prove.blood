@@ -1,0 +1,303 @@
+namespace prover
+
+priv struct Run {
+    attempts: u64 = 1, statement: str, proof: str = "", refutation: std.json.Value, best: str = "", goals: str = "",
+    budget: Budget = Budget {}, seconds: f64 = 0.0, error: str = "", session: str = "",
+    events: Vec<std.json.Value> = [], route_info: std.json.Value = .Null, attempt_usage: Vec<std.json.Value> = [],
+    check: std.json.Value = .Null, reference_sha256: str = "",
+}
+
+priv fn outcome(run: Run) -> str {
+    if !run.error.is_empty() { return "error" }
+    if !run.proof.is_empty() && certified_theorem(run.check, run.proof) &&
+       text(field(run.check, "certificate"), "spec_sha256") == run.reference_sha256 { return "verified" }
+    if certified_refutation(run.refutation, run.statement, run.reference_sha256) { "refuted" } else { "unresolved" }
+}
+
+priv fn usage_fields(opts: Options, budget: Budget) -> std.json.Value {
+    let details = object([("model_calls", number(budget.calls)),
+            ("pricing_status", string(price_state(budget))),
+            ("cost_usd", price_total(budget)), ("budget_stop", optional_string(stop_reason(budget.stop))),
+            ("cached_tokens", number(budget.cached)), ("cache_write_tokens", number(budget.stored)),
+            ("tokens", number(budget.input + budget.output)), ("total_tokens", number(budget.input + budget.output)),
+            ("prompt_tokens", number(budget.input)),
+            ("completion_tokens", number(budget.output))])
+    merged(details, route_details(opts))
+}
+
+priv fn payload(run: Run, opts: Options) -> std.json.Value {
+    let answer = std.json.object()
+    let status = outcome(run)
+    answer.push("outcome", string(status))
+    answer.push("statement", string(run.statement))
+    answer.push("statement_sha256", string(digest(run.statement.trim())))
+    answer.push("check", run.check)
+    answer.push("verified", boolean(status == "verified"))
+    answer.push("proved", boolean(status == "verified"))
+    answer.push("steps", number(run.budget.calls))
+    answer.push("attempts", number(run.attempts))
+    answer.push("seconds", std.json.Value.from_f64(run.seconds))
+    answer.push("proof", optional_string(run.proof))
+    answer.push("session", optional_string(run.session))
+    if !run.error.is_empty() { answer.push("error", string(run.error)) }
+    if status == "refuted" { answer.push("false", run.refutation) }
+    if run.proof.is_empty() && !run.refutation.is_object() && (!run.goals.is_empty() || !run.best.is_empty()) {
+        answer.push("best_attempt", optional_string(run.best))
+        answer.push("open_goals", string(run.goals))
+    }
+    if !(run.budget.stop is .None) { answer.push("termination", string(stop_reason(run.budget.stop))) }
+    if run.attempt_usage.len() > 1 { answer.push("attempt_usage", encode(run.attempt_usage)) }
+    let payload = merged(answer.finish(), usage_fields(opts, run.budget))
+    if run.route_info.is_object() { merged(payload, run.route_info) } else { payload }
+}
+
+priv fn trial(p: Project, source: str, gap: Gap, proofs: Vec<str>, seconds: u64 = 20)
+    -> Vec<Attempt> needs { Runtime } fails { Problem } {
+    let session = LeanSession { disabled: true }
+    defer close_helper(move session)
+    trial_in(mut session, p, source, gap, proofs, seconds)?
+}
+
+priv fn trial_in(mut session: LeanSession, p: Project, source: str, gap: Gap, proofs: Vec<str>, seconds: u64 = 20)
+    -> Vec<Attempt> needs { Runtime } fails { Problem } {
+    let tries = array([array([number(gap.index), encode(proofs)])])
+    let result = session_scan(mut session, p, Target { path: "proof" }, source,
+                              object([("tries", tries), ("seconds", number(seconds))]))?
+    require_clean(result.messages)?
+    if gap.index >= result.sorries.len() { fail problem("gap disappeared during tactic check") }
+    let site = result.sorries[gap.index]
+    if site.start != gap.site.start || site.stop != gap.site.stop || site.attempts.len() != proofs.len() {
+        fail problem("Lean returned inconsistent tactic results")
+    }
+    site.attempts.clone()
+}
+
+priv fn proof_project(opts: Options) -> Project needs { Runtime } fails { Problem } {
+    if !opts.standard { return open_project("",opts.timeout)? }
+    let setup = local_setup()
+    if !setup.blocked.is_empty() { fail problem(setup.blocked) }
+    let p = standard_project(setup.pin,opts.timeout)?
+    errdefer discard_dir(p.root)
+    let _ = checked_version(p,setup.pin)?
+    p
+}
+
+priv fn solve(mut run: Run, opts: Options, signals: RunSignals, writer: McpWriter) needs { Runtime } fails { Problem } {
+    signals.phase.store(1,.Release)
+    let sig = signature(run.statement)?
+    guard_source(sig, true)?
+    let prefix = if opts.preamble.is_empty() { header() } else { opts.preamble.clone() }
+    let original = "$prefix$sig\n  sorry\n"
+    run.reference_sha256 = digest(original)
+    let p = proof_project(opts)?
+    let cleanup = if opts.standard { p.root.clone() } else { p.dir.clone() }
+    defer discard_dir(cleanup)
+    if !opts.tactic.is_empty() {
+        signals.phase.store(3,.Release)
+        let candidate = "$prefix$sig\n  ${opts.tactic.replace("\n", "\n  ")}\n"
+        guard_source(candidate, true)?
+        let report = verify(p, "Proof.lean", candidate, .Some(original), true, false, audit_progress(run.events,signals))?
+        run.check = encode(report)
+        if report.verified && !report.theorems.is_empty() { run.proof = move candidate }
+        else { run.goals = proof_failure(report) }
+        return
+    }
+    signals.phase.store(2,.Release)
+    let retry = !opts.resume.body.is_empty() && !opts.full_file
+    if !opts.standard && !retry && !opts.skip_hammers && (env("PROVER_AUTOMATION") == "0" || !env("PROVER_SEARCH").is_empty()) {
+        support_prepass(mut run, p, original, sig, opts, signals)?
+        if !run.proof.is_empty() || verification_blocked(run.check) || signals.stop.load(.Acquire) != 0 { return }
+    }
+    let session = LeanSession {}
+    defer close_helper(move session)
+    let chosen = Target { path: "proof", strict: true }
+    let plain = retry || opts.skip_hammers || (!opts.standard && (env("PROVER_AUTOMATION") == "0" || !env("PROVER_SEARCH").is_empty()))
+    let result = if plain {
+        let answer = session_scan(mut session, p, chosen, original, object([]))?
+        require_clean(answer.messages)?
+        move answer
+    } else { automated_scan(mut session, p, chosen, original, 2000, false, opts.jobs)? }
+    if !signals.finish_local && signals.stop.load(.Acquire) != 0 { return }
+    let gaps = if plain { select_gaps(chosen, original, result) }
+               else { automatic_gaps(mut session, p, chosen, original, result, opts.jobs)? }
+    if gaps.len() != 1 || !gaps[0].site.proof { fail problem("expected exactly one theorem proof goal") }
+    let g = gaps[0].clone()
+    if !signals.finish_local && signals.stop.load(.Acquire) != 0 { return }
+    signals.phase.store(3,.Release)
+    if !g.solution.is_empty() { report_progress(opts, signals, writer, "checking ${g.solution}") }
+    else { report_progress(opts, signals, writer, "checking open goals") }
+    let working = original.clone()
+    run.events.push(object([("event", string("automation")), ("line", number(g.line)), ("status", string(gap_status(g))),
+                            ("tactic", optional_string(g.solution)), ("goals", encode(g.site.goals))]))
+    publish_events(mut run.events, opts, signals)
+    if g.site.refutation.is_object() {
+        let evidence = checked_refutation(p, run.statement, original, prefix, g.site.refutation)?
+        if !signals.finish_local && signals.stop.load(.Acquire) != 0 { return }
+        if evidence.is_object() {
+            run.refutation = move evidence
+            run.events.push(merged(run.refutation, object([("event", string("refuted"))])))
+        } else {
+            run.goals = "Possible counterexample to this goal. The negation of the whole theorem remains unchecked."
+        }
+        return
+    }
+    if retry {
+        let script = opts.resume.body.clone()
+        let attempts = trial_in(mut session, p, original, g, [script.clone()])?
+        if opts.setup_probe && (attempts[0].ok || attempts[0].error.trim().is_empty() || attempts[0].sketch) {
+            fail problem("Lean did not report an error for the deliberately incorrect proof. No model request was sent.")
+        }
+        let (a, verified) = assess_tactic(mut session, p, original, opts, mut g, mut run.events, attempts[0],
+                                           script, 0, 1, env("PROVER_AUTOMATION") != "0", true, signals)?
+        run.check = g.check.clone()
+        if !verified.is_empty() { run.proof = move verified; return }
+        if verification_blocked(run.check) { run.goals = text(run.check, "reason"); return }
+        let progress = feedback_for(a, opts.feedback)
+        remember_best(mut g, a, progress.score)
+        g.error = progress.feedback.clone()
+    } else if !g.solution.is_empty() {
+        let (candidate, error, check) = verify_tactic(p, original, g, g.solution, audit_progress(run.events,signals))?
+        run.check = move check
+        hammer_event(mut run, g.solution, 1, 1, !candidate.is_empty(), error)
+        if !candidate.is_empty() { run.proof = candidate.clone(); return }
+        if verification_blocked(run.check) { run.goals = error.clone(); return }
+        g.error = error.clone()
+        g.best_goals = error.clone()
+        g.best = g.solution.clone()
+        g.solution = ""
+    } else if !opts.skip_hammers {
+        hammer_event(mut run, "automation", 1, 1, false, std.text.join(g.site.goals, "\n"))
+    }
+    if opts.route.is_some() && signals.stop.load(.Acquire) == 0 {
+        signals.phase.store(6,.Release)
+        run.events.push(object([("event", string("llm_start"))]))
+        if !retry {
+            run.events.push(object([("event", string("build")), ("step", number(0)), ("ok", boolean(false)),
+                                    ("report", string(g.error)), ("summary", string("open goals"))]))
+            if opts.feedback && !g.site.goals.is_empty() {
+                run.events.push(object([("event", string("goals")), ("step", number(0)),
+                                        ("goals", string(std.text.join(g.site.goals, "\n")))]))
+            }
+        }
+        let context = opts.clone()
+        let summary = summarize_branch(p, opts, mut run, signals)
+        if !summary.is_empty() { context.hint.push("\nSummary of the previous exploration (unverified):\n$summary") }
+        let bank = if opts.setup_probe { "" } else { lemma_plan(mut session, p, sig, opts, mut run, signals) }
+        if !bank.is_empty() {
+            let planned = "$prefix$bank$sig\n  sorry\n"
+            if (try session_scan(mut session, p, chosen, planned, object([]))) is .Ok(scan) &&
+               (try require_clean(scan.messages)).is_ok() {
+                let sites = select_gaps(chosen, planned, scan)
+                if sites.len() == 1 && sites[0].site.proof {
+                    working = planned.clone()
+                    g = sites[0].clone()
+                }
+            }
+        }
+        if signals.stop.load(.Acquire) != 0 { return }
+        let hints = if opts.standard { "" } else { retrieve_hints(p, sig, opts, mut run.events) ?? "" }
+        if !hints.is_empty() { context.hint.push("\n$hints") }
+        if opts.full_file { repair_file(p, original, context, mut run, signals, writer)?; return }
+        let proof = repair(mut session, p, working, context, mut g, mut run.budget, mut run.events, signals, true, writer)?
+        if g.check.is_object() { run.check = g.check.clone() }
+        if verification_blocked(run.check) { run.goals = text(run.check, "reason"); return }
+        if !proof.is_empty() && working != original {
+            let audit = verify(p, "Proof.lean", proof, .Some(original.clone()), true, false, audit_progress(run.events,signals))?
+            run.check = encode(audit)
+            if !audit.verified || audit.theorems.is_empty() { run.goals = proof_failure(audit); return }
+        }
+        run.proof = move proof
+        if !run.proof.is_empty() { return }
+    }
+    run.goals = if g.best_goals.is_empty() { std.text.join(g.site.goals, "\n") } else { g.best_goals.clone() }
+    if !g.best.is_empty() { run.best = partial_solution(working, [g])? }
+}
+
+priv fn prove(statement: str, opts: Options, id: str = "proof", signals: RunSignals = RunSignals {},
+              writer: McpWriter = McpWriter {}) -> Run needs { Runtime } {
+    let start = std.sys.Clock.now()
+    let run = Run { statement: statement.clone(), refutation: .Null }
+    let config = opts.clone()
+    if opts.record {
+        if (try begin_transcript(id)) is .Ok(output) {
+            run.session = output.path.clone()
+            config.transcript = .Some(output.clone())
+        } else { std.sys.Stdio.eprintln("could not create proof transcript") }
+    }
+    let identity = object([("session_id", optional_string(session_id(run.session)))])
+    run.events.push(merged(start_event(statement, id, opts), identity))
+    resume_events(mut run, opts.resume)
+    publish_events(mut run.events, config, signals)
+    try { solve(mut run, config, signals, writer)? } catch {
+        Problem { message } => {
+            run.error = message.clone()
+            if toolchain_unavailable(message) && !run.reference_sha256.is_empty() && !run.check.is_object() {
+                let prefix = if opts.preamble.is_empty() { header() } else { opts.preamble.clone() }
+                let original = "$prefix${signature(statement) ?? ""}\n  sorry\n"
+                if (try unavailable_report("Proof.lean", "", .Some(original), message)) is .Ok(report) {
+                    run.check = encode(report)
+                }
+            }
+        }
+    }
+    // No consumer (including model races and training) may see an unbound proof.
+    if !run.proof.is_empty() && outcome(run) != "verified" {
+        run.proof = ""
+        run.error = "proof does not match its verification evidence"
+    }
+    for e in run.events { run.attempts = std.num.max(run.attempts, count(e, "pass")) }
+    run.seconds = elapsed(start)
+    if run.attempts > 1 { run.attempt_usage = attempts_used(run.events, opts) }
+    let end = object([("event", string("result")), ("refutation", run.refutation.clone()),
+                      ("stopped", boolean(signals.stop.load(.Acquire) != 0 && run.proof.is_empty()))])
+    run.events.push(merged(payload(run, opts), merged(end, identity)))
+    publish_events(mut run.events, config, signals)
+    index_run(run)
+    grow_corpus(run, config) ?? ()
+    run
+}
+
+priv fn run_text(run: Run) -> str {
+    let summary = "${outcome(run)}  steps=${run.budget.calls}  tokens=${run.budget.input + run.budget.output}"
+    if !(run.budget.stop is .None) { summary.push("  stopped=${stop_reason(run.budget.stop)}") }
+    if !run.proof.is_empty() { return "$summary\n\n${run.proof.trim_end()}" }
+    if run.refutation.is_object() { return "$summary\n${text(run.refutation, "lean")}" }
+    if !run.best.is_empty() { return "$summary\n\nBest attempt:\n${run.best}\nStill open:\n${run.goals}" }
+    if !run.goals.is_empty() { return "$summary\n\nStill open:\n${run.goals}" }
+    summary
+}
+
+priv fn prove_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    signing_options(cli)?
+    let mode = opt(cli, "output", "text")
+    if mode != "json" && mode != "transcript" && mode != "text" { fail problem("invalid output mode $mode") }
+    let opts = options(cli)?
+    let run = if has(cli, "models") { race_models(cli.args[0], model_list(opt(cli, "models"))?, mut opts) }
+              else { prove(cli.args[0], opts) }
+    if has(cli, "save-certificate") && outcome(run) == "verified" {
+        let reference = proof_reference(run.statement,opts.preamble)?
+        save_record(opt(cli, "save-certificate"), proof_record(run.check, run.proof, reference)?, opt(cli, "sign-key"))?
+    }
+    if cli.command == "ask" {
+        put_line(payload(run, opts).encode())?
+        std.sys.Stdio.eprintln("ask: ${outcome(run)} steps=${run.budget.calls} tokens=${run.budget.input+run.budget.output}")
+    } else if mode == "json" {
+        if !opts.stream { for event in run.events { put_line(event.encode())? } }
+    } else {
+        put_line("Proving:\n${run.statement}\n")?
+        if mode == "transcript" {
+            for event in run.events {
+                if text(event, "event") == "attempt" { put_line("Try ${count(event, "step")}: ${text(event, "tactic")}")? }
+            }
+        }
+        put_line(run_text(run))?
+        if !run.session.is_empty() { put_line("session: ${run.session}")? }
+        if has(cli, "link") && !run.proof.is_empty() {
+            let url = "https://live.lean-lang.org/#code="
+            std.enc.push_percent(mut url, run.proof, .Component)
+            put_line(url)?
+        }
+    }
+    if !run.error.is_empty() { std.sys.Stdio.eprintln("prover: ${run.error}"); return 2 }
+    if run.proof.is_empty() { 1 } else { 0 }
+}

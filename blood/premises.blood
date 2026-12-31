@@ -1,0 +1,261 @@
+// ProverTool reports goal constants, imported declarations, earlier theorems
+// and their citations. Keep the index local to the active proof's imports.
+namespace prover
+
+priv fn lemma_words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) {
+            if i > start { out.push(name[start..i].lower()) }
+            start = i+1
+        } else if i > start && std.text.is_ascii_upper(b) && !std.text.is_ascii_upper(name.byte(i-1)) {
+            out.push(name[start..i].lower())
+            start = i
+        }
+    }
+    if start < name.len() { out.push(name[start..name.len()].lower()) }
+    out
+}
+
+// A bar closing the binder in {x | ...} is not an absolute value.
+priv fn without_set_binders(target: str) -> str {
+    let out = ""
+    let start = 0u64
+    let i = 0u64
+    while i < target.len() {
+        if target.byte(i) != 123 { i += 1; continue }
+        let j = i+1
+        while j < target.len() && target.byte(j) != 123 && target.byte(j) != 125 && target.byte(j) != 124 {
+            j += 1
+        }
+        if j < target.len() && target.byte(j) == 124 {
+            out.push(target[start..i+1])
+            start = j+1
+        }
+        i = j
+    }
+    out.push(target[start..target.len()])
+    out
+}
+
+// Extract the words of identifiers without treating large numerals or
+// subscripts as stand-alone name hints.
+priv fn identifier_words(text: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let i = 0u64
+    while i < text.len() {
+        let ch = text.byte(i)
+        if !std.text.is_ascii_lower(ch) && !std.text.is_ascii_upper(ch) { i += 1; continue }
+        let start = i
+        i += 1
+        while i < text.len() {
+            let next = std.text.decode_char(text, i)
+            if !std.text.is_alphanumeric(next.c) && next.c != 95 && next.c != 46 && next.c != 39 { break }
+            i += next.len
+        }
+        for word in lemma_words(text[start..i]) {
+            if word.len() > 2 { result.push(word.clone()) }
+        }
+    }
+    result
+}
+
+priv fn numeric_hints(mut words: Vec<str>, target: str) {
+    let separate = true
+    let i = 0u64
+    while i < target.len() {
+        let d = std.text.decode_char(target, i)
+        i += d.len
+        let digit = separate && d.c >= 48 && d.c <= 52
+        separate = !std.text.is_alphanumeric(d.c) && d.c != 95 && d.c != 46
+        if !digit { continue }
+        if i < target.len() {
+            let next = std.text.decode_char(target, i)
+            if std.text.is_alphanumeric(next.c) || next.c == 95 || next.c == 46 { continue }
+        }
+        let word = match d.c { 48 => "zero", 49 => "one", 50 => "two", 51 => "three", _ => "four" }
+        words.push(word.clone())
+    }
+}
+
+priv fn goal_vocabulary(goal: str) -> (Vec<str>, Vec<str>) {
+    let pair = goal.rsplit_once("⊢") ?? std.text.Pair { before: "", after: goal.clone() }
+    let target = without_set_binders(pair.after)
+    let named = identifier_words(target)
+    let symbols = [
+        ("≤", "le"), ("<", "lt"), ("≥", "le"), (">", "lt"), ("≠", "ne"), ("+", "add"), ("*", "mul"),
+        ("•", "smul"), ("-", "sub"), ("/", "div"), ("^", "pow"), ("⁻¹", "inv"), ("∣", "dvd"), ("%", "mod"),
+        ("∑", "sum"), ("∏", "prod"), ("∈", "mem"), ("∉", "mem"), ("⊆", "subset"), ("∩", "inter"),
+        ("∪", "union"), ("∅", "empty"), ("∘", "comp"), ("√", "sqrt"), ("|", "abs"), ("‖", "norm"),
+        ("∧", "and"), ("∨", "or"), ("¬", "not"), ("↔", "iff"), ("∃", "exists"), ("⌊", "floor"), ("⌈", "ceil"),
+        ("!", "factorial"), ("≡", "modeq"), ("∫", "integral"), ("φ", "totient"), ("^ 2", "sq"), ("=", "eq"),
+    ]
+    for (sign, word) in symbols {
+        if target.contains(sign) { named.push(word.clone()) }
+    }
+    if named.len() < 3 { numeric_hints(mut named, target) }
+    let words: Vec<str> = []
+    for word in named { if !words.contains(word) { words.push(word.clone()) } }
+    let hypotheses: Vec<str> = []
+    for line in pair.before.lines() {
+        if line.contains("✝") { continue }
+        if (try line.split_once(" : ")) is .Ok(entry) {
+            for word in identifier_words(entry.after) {
+                if word != "nat" && word != "int" && word != "real" &&
+                   !words.contains(word) && !hypotheses.contains(word) {
+                    hypotheses.push(word.clone())
+                }
+            }
+        }
+    }
+    (move words, move hypotheses)
+}
+
+// Match the declaration filter used by the Python name index. Some valid
+// display names still need quoting and cannot be inserted as tactics.
+priv fn indexed_lemma(name: str) -> bool {
+    if name.is_empty() { return false }
+    for prefix in ["Lean.", "Lake.", "Aesop.", "Qq.", "Plausible.", "ProofWidgets.", "Mathlib.Tactic.", "Mathlib.Meta.",
+                   "Mathlib.Util.", "Batteries.Tactic.", "Batteries.Util."] {
+        if name.starts_with(prefix) { return false }
+    }
+    let tail = if (try name.rsplit_once(".")) is .Ok(pair) { pair.after.clone() } else { name.clone() }
+    if name.contains("inst") || name.contains("match_") {
+        for part in name.split(".") {
+            if part.starts_with("inst") && part.len() > 4 && (std.text.is_ascii_upper(part.byte(4)) || part.byte(4) == 95) { return false }
+            if part.starts_with("match_") && part.len() > 6 && std.text.is_ascii_digit(part.byte(6)) { return false }
+        }
+    }
+    for stem in ["eq_", "congr_", "hcongr_"] {
+        if !tail.starts_with(stem) || tail.len() == stem.len() { continue }
+        let i = stem.len()
+        while i < tail.len() && std.text.is_ascii_digit(tail.byte(i)) { i += 1 }
+        if i == tail.len() { return false }
+    }
+    let internal: Vec<str> = ["casesOn", "recOn", "noConfusion", "noConfusionType", "brecOn", "below", "injEq", "inj", "ctorIdx",
+                              "ctorElim", "eq_def", "formatter", "parenthesizer", "congr_simp", "binductionOn", "ibelow",
+                              "sizeOf_spec", "toCtorIdx", "ctorElimType"]
+    !internal.contains(tail)
+}
+
+priv fn usable_lemma(name: str) -> bool {
+    indexed_lemma(name) && simple_query(name)
+}
+
+priv struct Premise {
+    name: str, module: str = "", cited: str = "", start: u64 = 0, end: u64 = 0, score: u64,
+    has_lines: bool = false,
+}
+
+priv struct PremiseQuery {
+    name: str, words: Vec<str>, says: Vec<str>, given: Vec<str>, hypotheses: Vec<str> = [], parsed: bool = true,
+}
+
+priv fn best_names(mut items: Vec<Premise>, n: u64) {
+    items.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.name.len() != b.name.len() { a.name.len().cmp(b.name.len()) }
+        else { a.name.cmp(b.name) }
+    }
+    if items.len() > n { items.truncate(n) }
+}
+
+priv fn premise_query(goal: str, declaration: str, parts: std.json.Value) -> PremiseQuery {
+    let (words, hypotheses) = goal_vocabulary(goal)
+    PremiseQuery {
+        name: declaration.clone(), words, hypotheses, parsed: parts.is_array() && parts.len() == 2,
+        says: decode<Vec<str>>(parts.at(0) ?? .Null) ?? [], given: decode<Vec<str>>(parts.at(1) ?? .Null) ?? [],
+    }
+}
+
+priv fn selected_names(listing: str, gap: Gap, above: std.json.Value) -> Selection {
+    if gap.site.goals.is_empty() { return Selection {} }
+    let parts = gap.site.parts.at(0) ?? .Null
+    let query = premise_query(gap.site.goals[0], gap.site.decl, parts)
+    nearby(listing, query, above, gap.site.start, 48)
+}
+
+priv fn lemma_index(mut session: LeanSession, p: Project, source: str) needs { Runtime } fails { Problem } {
+    if session.indexed { return }
+    let req = request_for(p, "names", Target { path: "proof" }, source)?
+    let modules = field(call_helper(mut session, p, req)?, "modules")
+    let names = decode<Vec<str>>(modules)?
+    let cache = lemma_cache(p, names)
+    let cached = cached_listing(cache.path)
+    if !cached.is_empty() {
+        session.listing = move cached
+        session.cache = cache.clone()
+        session.indexed = true
+        return
+    }
+    let path = "${p.dir}/names.txt"
+    let _ = call_helper(mut session, p, merged(req, object([("modules", modules), ("out", string(path))])))?
+    session.listing = read(path)?
+    if !cache.path.is_empty() && lemma_cache(p, names).path == cache.path {
+        store_listing(cache, session.listing)
+    }
+    session.cache = cache.clone()
+    session.indexed = true
+}
+
+priv fn show_lemmas(mut session: LeanSession, p: Project, source: str, names: Vec<str>)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    if names.is_empty() { return object([]) }
+    let req = request_for(p, "signatures", Target { path: "proof" }, source)?
+    field(call_helper(mut session, p, merged(req, object([("names", encode(names))])))?, "signatures")
+}
+
+priv fn unknown_names(errors: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in errors.lines() {
+        let s = line.replace("‘", "\x60").replace("’", "\x60").replace("'", "\x60")
+        let pieces = s.split("\x60")
+        for i in 1..pieces.len() {
+            let intro = pieces[i-1].trim_end().lower()
+            let word = pieces[i]
+            if (intro.ends_with("unknown identifier") || intro.ends_with("unknown constant") ||
+                intro.ends_with("unknown constant name") || intro.ends_with("environment does not contain")) &&
+                simple_query(word) && !found.contains(word) {
+                found.push(word.clone())
+                if found.len() == 3 { return found }
+            }
+        }
+    }
+    found
+}
+
+priv fn name_advice(mut session: LeanSession, p: Project, source: str, errors: str)
+    -> str needs { Runtime } fails { Problem } {
+    let unknown = unknown_names(errors)
+    if unknown.is_empty() { return "" }
+    lemma_index(mut session, p, source)?
+    let hints = ""
+    for name in unknown {
+        let guesses = [hit.name.clone() for hit in rank_names(session.listing, name, 4, false) if usable_lemma(hit.name)]
+        let shown = show_lemmas(mut session, p, source, guesses)?
+        if guesses.is_empty() { continue }
+        hints.push("\nUnknown name $name. Similar declarations in scope:")
+        for guess in guesses { hints.push("\n  ${excerpt(field(shown, guess).as_str() ?? guess.clone(), 300)}") }
+    }
+    hints
+}
+
+test "goal ranking uses name components and available earlier theorems" {
+    assert lemma_words("Nat.succLeIff") == lemma_words("Nat.succ_le_iff")
+    let (add, _) = goal_vocabulary("n : Nat\n⊢ n + 0 = n")
+    assert add.contains("zero")
+    let (types, context) = goal_vocabulary("hp : Nat.Prime p\n⊢ p ∣ a")
+    assert types == ["dvd"] && context == ["prime"]
+    let (digits, _) = goal_vocabulary("⊢ x1 + 12345 = 2")
+    assert digits == ["add", "eq", "two"]
+    assert unknown_names("Unknown identifier 'Nat.oddity'\nunknown constant \x60nope\x60") == ["Nat.oddity", "nope"]
+    let listing = "> Nat\nNat.add_zero\tNat.add Eq\t\tNat.add_comm Not.in_scope\t10 20\nNat.eq\tEq\t\t\t1 2\nNat.add_comm\tUnrelated\t\t\t22 24\nLean.rec\tEq\t\t\t\n"
+    let q = PremiseQuery { name: "t", words: ["add", "zero"], says: ["Nat.add", "Eq"], given: [] }
+    let rows = parse(r#"[["soon","120","Eq","",""],["earlier","100","Nat.add Eq","",""],["first",50,"Eq","",""],["bad","?","Eq","",""]]"#)?
+    let names = [it.name.clone() for it in nearby(listing, q, rows, 100, 8).likely]
+    assert names.contains("Nat.add_zero") && names.contains("earlier") && names.contains("Nat.add_comm")
+    assert names.contains("first") && !names.contains("bad")
+    assert !names.contains("soon") && !names.contains("Lean.rec") && !names.contains("Not.in_scope")
+}

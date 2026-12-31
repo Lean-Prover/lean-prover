@@ -806,7 +806,7 @@ where go (token : IO.CancelToken) : IO (Option String) := do
   catch _ => return none
 
 def Refutation.toJson (r : Refutation) : Json := Json.mkObj [
-  ("proof", r.proof),
+  ("statement", r.statement), ("proof", r.proof),
   ("lean", if r.statement.isEmpty then .null else s!"example : ¬ ({r.statement}) :=\n  {r.proof}"),
   ("values", .arr (r.values.map fun (name, value) => .arr #[name, value]))]
 
@@ -911,7 +911,7 @@ partial def leavesGap (env : Environment) (name : Name) (seen : NameSet := {}) :
       isHelper c && !seen.contains c && env.getModuleIdxFor? c == env.getModuleIdxFor? name
         && leavesGap env c seen
 
-def constantJson (env : Environment) (own : ModuleIdx) (info : ConstantInfo) : Json :=
+def constantJson (env : Environment) (own : ModuleIdx) (negate : Bool) (info : ConstantInfo) : Json :=
   -- Universe names are arbitrary: number them.
   let numbered := (List.range info.levelParams.length).map fun i => Level.param (.mkSimple s!"u{i}")
   let writeOut (e : Expr) : Json :=
@@ -934,17 +934,31 @@ def constantJson (env : Environment) (own : ModuleIdx) (info : ConstantInfo) : J
     | .thmInfo _ | .defnInfo _ | .opaqueInfo _ | .axiomInfo _ =>
       ((collectAxioms info.name : StateM Environment _).run env).1
     | _ => #[]
+  -- Use the original elaborated theorem, never the pretty-printed goal, to
+  -- determine which type a proposed refutation has to prove.
+  let negation := match info with
+    | .thmInfo v => if negate && v.levelParams.isEmpty then writeOut (mkNot v.type) else Json.null
+    | _ => Json.null
+  -- A gap in a helper, a type, or part of a value must not open the whole
+  -- definition. getSorry? keeps Lean's label but strips further applications.
+  let openValue := match value with
+    | some body =>
+      let v := body.consumeMData
+      !info.type.hasSorry && v.isNonSyntheticSorry && v.getSorry? == some v
+    | none => false
   Json.mkObj [
+    ("negation", negation),
     ("name", toString (privateToUserName info.name)), ("private", isPrivateName info.name),
     ("kind", kindOf info), ("levels", info.levelParams.length),
     ("shape", shape), ("parts", Lean.toJson (parts.map (toString ∘ privateToUserName))), ("line", Lean.toJson (lineOf env info.name)),
     ("type", writeOut info.type), ("value", (value.map writeOut).getD .null),
-    ("hole", leavesGap env info.name),
+    ("hole", leavesGap env info.name), ("open_value", openValue),
     ("axioms", Lean.toJson (axioms.map toString))]
 
 /-- Everything a compiled module declares, with the axioms each part rests on. -/
 def inspect (request : Json) : IO Json := do
   let .ok module := request.getObjValAs? String "module" | throw <| .userError "missing module"
+  let negate := (request.getObjValAs? Bool "negate").toOption.getD false
   let env ← importModules #[{ module := module.toName }] {}
   let some own := env.getModuleIdx? module.toName | throw <| .userError "module did not load"
   let some data := env.header.moduleData[own.toNat]? | throw <| .userError "module has no data"
@@ -953,7 +967,7 @@ def inspect (request : Json) : IO Json := do
     ("axioms", Lean.toJson ((reachableAxioms env data.constNames).map toString)),
     ("constants", .arr (data.constNames.filterMap fun name =>
       if isHelper name && (lineOf env name).isNone then none
-      else (env.find? name).map (constantJson env own)))]
+      else (env.find? name).map (constantJson env own negate)))]
 
 /-! ### The state of a project -/
 

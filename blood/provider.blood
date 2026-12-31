@@ -1,0 +1,229 @@
+// Model access is opt-in. Keep secrets and prompts out of process arguments and Lean's environment.
+namespace prover
+
+priv struct Route { name: str, model: str, base: str, prefix: str, local: bool, price: Option<Price> = .None,
+                    wire: str = "", custom: std.json.Value = .Null, thinking: str = "", temperature: Option<f64> = .None,
+                    anonymous_local: bool = false }
+@derive(Copy)
+priv struct Budget { calls: u64 = 0, input: u64 = 0, output: u64 = 0,
+                     cached: u64 = 0, stored: u64 = 0, cost: f64 = 0.0, price_known: bool = true, usage_known: bool = true, stop: Stop = .None }
+priv struct Options {
+    standard: bool = false, setup_probe: bool = false,
+    offline: bool = false, skip_hammers: bool = false, feedback: bool = true, adaptive: bool = false, full_file: bool = false,
+    attempts: u64 = 1, width: u64 = 1,
+    max_calls: Option<u64> = .None, cost_limit: Option<f64> = .None, token_limit: Option<u64> = .None, reserve_input: bool = false,
+    direct: bool = false, default_model: bool = false, deadline: u64 = 0, overlay: str = "",
+    route: Option<Route> = .None, max_steps: u64 = 20, timeout: u64 = 600,
+    tactic: str = "", preamble: str = "", hint: str = "", record: bool = false, jobs: u64 = 4,
+    resume: ProofSeed = ProofSeed {}, stream: bool = false, tiered: bool = false,
+    transcript: Option<ProofOutput> = .None,
+    holdout: bool = false, progress_token: std.json.Value = .Null,
+}
+
+priv fn enabled(name: str) -> bool needs { std.sys.Env } {
+    let value = env(name).trim().lower()
+    value == "1" || value == "true" || value == "yes" || value == "on"
+}
+
+priv fn configuration() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PROVER_CONFIG_DIR") ?? "${env("HOME")}/.prover"
+}
+
+priv fn local_url(base: str) -> bool {
+    let parts = base.split("://")
+    if parts.len() != 2 || (parts[0] != "http" && parts[0] != "https") { return false }
+    let authority = parts[1].split("/").get(0) ?? ""
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        if authority == host { return true }
+        if authority.starts_with("$host:") {
+            let port = authority[host.len()+1..authority.len()].clone()
+            if port.is_empty() { return false }
+            for i in 0..port.len() { if !std.text.is_ascii_digit(port.byte(i)) { return false } }
+            return (try natural(port, "port", 65535)).is_ok()
+        }
+    }
+    false
+}
+
+priv fn options(cli: Cli) -> Options needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let initial = if cli.command == "synth-data" { 15u64 }
+                  else if has(cli, "max-steps") || cli.command == "fill" { 8u64 }
+                  else { setting("max_steps", 20)? }
+    let steps = if opt(cli, "max-steps") == "0" { 0u64 } else { numeric(cli, "max-steps", initial, 10000)? }
+    let single = cli.command == "prove" || cli.command == "ask"
+    let standard = has(cli,"stdlib")
+    if single && has(cli,"reserve-input") && !has(cli,"token-budget") && !has(cli,"cost-budget-usd") {
+        fail problem("--reserve-input requires --token-budget or --cost-budget-usd")
+    }
+    let hints: Vec<str> = []
+    if has(cli, "hint") { hints.push(opt(cli, "hint")) }
+    for path in repeated(cli, "context") {
+        let body = read(path)?
+        let end = body.floor_char_boundary(std.num.min(body.len(), 20000))
+        hints.push("$path:\n${body[0..end]}")
+    }
+    Options {
+        standard, preamble:if standard { std_header() } else { "" },
+        max_calls:if single { optional_limit(cli,"max-model-calls")? } else { .None },
+        token_limit:if single { optional_limit(cli,"token-budget")? } else { .None },
+        cost_limit:if single { dollar_limit(cli)? } else { .None },
+        reserve_input:single && has(cli,"reserve-input"),
+        tiered: cli.command == "bench" && !has(cli, "no-model") && !enabled("PROVER_NO_MODEL") && steps > 0,
+        stream: cli.command == "prove" && opt(cli, "output") == "json" && !has(cli, "models"),
+        offline: has(cli, "offline") || enabled("PROVER_OFFLINE"), skip_hammers: has(cli, "no-hammers"), feedback: !has(cli, "no-goal-feedback"),
+        adaptive: has(cli, "adaptive"), full_file: has(cli, "full-file"),
+        attempts: numeric(cli, "n-attempts", 1, 100)?, width: numeric(cli, "beam", 1, 16)?,
+        route: if steps == 0 { .None } else { route(cli)? }, max_steps: steps,
+        hint: std.text.join(hints, "\n\n"), timeout: numeric(cli, "timeout", 600)?,
+        record: !has(cli, "no-record") && !enabled("PROVER_NO_SESSIONS"),
+        jobs: numeric(cli, "parallel", 4, 32)?,
+    }
+}
+
+priv fn proof_instructions() -> str {
+    "Complete the indicated Lean 4 goal. Return only a single Lean tactic block, without the theorem header or by. Use names available in the file. Fix syntax and type errors first and close all open goals. Avoid repeating a failed proof. Do not use sorry, admit, native_decide, set_option, new axioms or executable commands."
+}
+
+priv fn sketch_instructions() -> str {
+    "${proof_instructions()}\nFor an unfinished plan only, leave sorry in the proof of a smaller have step. Lean will try to close each step and report the remaining goals. Never use a bare sorry as the entire answer."
+}
+
+priv fn model_payload(r: Route, prompt: str, instructions: str = "", history: Vec<std.json.Value> = []) -> std.json.Value {
+    let system = if !instructions.is_empty() { instructions.clone() } else { proof_instructions() }
+    let user = object([("role", string("user")), ("content", string(prompt))])
+    let messages = history.clone()
+    messages.push(user)
+    if wire_name(r) == "anthropic" {
+        return object([("model", string(r.model)), ("max_tokens", number(4096)), ("system", string(system)), ("messages", array(move messages))])
+    }
+    if wire_name(r) == "responses" {
+        let turns = if history.is_empty() { string(prompt) } else { array(move messages) }
+        return object([("model", string(r.model)), ("instructions", string(system)), ("input", turns), ("store", boolean(false))])
+    }
+    let instruction = object([("role", string("system")), ("content", string(system))])
+    let turns: Vec<std.json.Value> = [instruction]
+    turns.append_move(move messages)
+    object([("model", string(r.model)), ("messages", array(move turns))])
+}
+
+priv fn add_tokens(name: str, usage: std.json.Value, mut budget: Budget) fails { Problem } {
+    let incoming = field(usage, "input_tokens").as_u64() ?? count(usage, "prompt_tokens")
+    let outgoing = field(usage, "output_tokens").as_u64() ?? count(usage, "completion_tokens")
+    let details = usage.get("input_tokens_details") ?? field(usage, "prompt_tokens_details")
+    let cached = field(usage, "cached_input_tokens").as_u64() ?? count(details, "cached_tokens")
+    let stored = 0u64
+    if name == "anthropic" || name == "claude" {
+        cached = count(usage, "cache_read_input_tokens")
+        stored = count(usage, "cache_creation_input_tokens")
+        incoming = incoming.saturating_add(cached).saturating_add(stored)
+    }
+    if incoming > 1000000000 || outgoing > 1000000000 || cached > incoming { fail problem("invalid token usage from $name") }
+    budget.input += incoming
+    budget.output += outgoing
+    budget.cached += cached
+    budget.stored += stored
+}
+
+priv fn reply_text(name: str, response: std.json.Value, mut budget: Budget) -> str fails { Problem } {
+    add_tokens(name, field(response, "usage"), mut budget)?
+    let first = field(response, "choices").at(0) ?? .Null
+    let finish = text(first, "finish_reason")
+    if finish == "length" || text(response, "stop_reason") == "max_tokens" || text(response, "status") == "incomplete" {
+        fail problem("model reply was truncated")
+    }
+    if finish == "content_filter" || text(response, "stop_reason") == "refusal" ||
+       (name == "responses" && has_key(response, "status") && text(response, "status") != "completed") {
+        fail problem("model request did not complete")
+    }
+    let reply = ""
+    if name == "anthropic" {
+        for block in elements(field(response, "content"))? {
+            if text(block, "type") == "text" { reply.push(text(block, "text")) }
+        }
+    } else if name == "responses" {
+        for item in elements(field(response, "output"))? {
+            if text(item, "type") != "message" { continue }
+            for block in elements(field(item, "content"))? {
+                if text(block, "type") == "output_text" { reply.push(text(block, "text")) }
+            }
+        }
+    } else {
+        let choice = field(response, "choices").at(0) ?? .Null
+        reply = text(field(choice, "message"), "content")
+    }
+    if reply.trim().is_empty() { fail problem("$name returned no text") }
+    reply.trim()
+}
+
+priv fn complete(p: Project, r: Route, prompt: str, mut budget: Budget, instructions: str = "", ceiling: Option<u64> = .None) -> str needs { Runtime } fails { Problem } {
+    complete_at(p.dir, p.timeout, r, prompt, mut budget, instructions, ceiling)?
+}
+
+priv fn complete_at(dir: str, timeout: u64, r: Route, prompt: str, mut budget: Budget, instructions: str, ceiling: Option<u64> = .None,
+                    history: Vec<std.json.Value> = [], retry: bool = true, signals: RunSignals = RunSignals {})
+    -> str needs { Runtime } fails { Problem } {
+    if client_provider(wire_name(r)) {
+        if ceiling.is_some() { fail problem("provider clients cannot enforce a token or cost ceiling") }
+        let text = if history.is_empty() { prompt.clone() } else { "Earlier turns:\n${encode(history).encode()}\n$prompt" }
+        return client_completion(r, text, instructions, std.num.min(timeout, configured_timeout("PROVER_LLM_TIMEOUT", 600)?), mut budget)?
+    }
+    let before = budget
+    let response = model_request(dir, timeout, r, model_payload(r, prompt, instructions, history), mut budget, ceiling, retry, signals)?
+    let answer = try reply_text(wire_name(r), response, mut budget)
+    charge(r, before, mut budget)
+    match answer { .Ok(s) => s.clone(), .Err(e) => fail problem(e.message) }
+}
+
+priv fn model_request(dir: str, timeout: u64, r: Route, body: std.json.Value, mut budget: Budget, ceiling: Option<u64> = .None,
+                      retry: bool = true, signals: RunSignals = RunSignals {})
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let config = curl_config(r, completion_endpoint(r))?
+    let level = if r.thinking.is_empty() { thinking_level(display_setting("thinking", "off"))? } else { r.thinking.clone() }
+    let request = request_options(r, level, setting("max_tokens", 4096)?, ceiling)
+    let payload = merged(body, request)
+    config.push("data-binary = ${std.json.encode(payload.encode())}\n")
+    budget.calls += 1
+    errdefer { budget.usage_known = false }
+    let limit = std.num.min(timeout, configured_timeout("PROVER_LLM_TIMEOUT", 600)?)
+    let raw = provider_body(config, dir, limit, retry && ceiling.is_none(), signals)?
+    let .Ok(data) = (try parse(raw)) else { fail problem("model returned invalid JSON") }
+    data
+}
+
+priv fn curl_config(r: Route, endpoint: str, anonymous: bool = false) -> str needs { Runtime } fails { Problem } {
+    if client_provider(wire_name(r)) { fail problem("this provider uses its installed CLI and has no HTTP discovery endpoint") }
+    if enabled("PROVER_NO_MODEL") { fail problem("model requests disabled by PROVER_NO_MODEL") }
+    if anonymous && (!r.local || !local_url(r.base) || endpoint != "models") { fail problem("anonymous detection is local only") }
+    if r.anonymous_local && (!r.local || !local_url(r.base)) { fail problem("local model test requires loopback") }
+    let key = if anonymous || r.anonymous_local { "" } else if r.name == "llama.cpp" && !r.custom.is_object() { llama_key(r)? } else { key_for_endpoint(r)? }
+    if key.is_empty() && !r.local {
+        if r.prefix.is_empty() { fail problem("configure an API key for ${r.name}") }
+        fail problem("set ${r.prefix}_API_KEY for ${r.name}")
+    }
+    if !safe_header_value(key) { fail problem("invalid provider key") }
+    let config = "url = ${std.json.encode("${r.base}/$endpoint")}\nheader = \"Content-Type: application/json\"\n"
+    if !key.is_empty() {
+        let auth = if wire_name(r) == "anthropic" { "x-api-key: $key" } else { "Authorization: Bearer $key" }
+        config.push("header = ${std.json.encode(auth)}\n")
+    }
+    if wire_name(r) == "anthropic" { config.push("header = \"anthropic-version: 2023-06-01\"\n") }
+    if !anonymous && !r.anonymous_local { config.push(extra_headers(r.custom)?) }
+    config
+}
+
+priv fn completion_endpoint(r: Route) -> str {
+    match wire_name(r) { "anthropic" => "messages", "responses" => "responses", _ => "chat/completions" }
+}
+
+priv fn provider_json(config: str, base: str, timeout: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    parse(provider_body(config, base, timeout)?)?
+}
+
+priv fn provider_body(config: str, base: str, timeout: u64, retry: bool = false, signals: RunSignals = RunSignals {})
+    -> str needs { Runtime } fails { Problem } {
+    let dir = scratch(base)?
+    defer discard_dir(dir)
+    let output = "$dir/reply.json"
+    curl_request(config, output, timeout, retry, signals)?
+    bounded_read(output, 4194304)?
+}

@@ -35,6 +35,8 @@ from pathlib import Path
 from . import events, mcp_files, operations
 from .leantool import LeanToolError
 from .loop import Result
+from .prover_loop import proof_outcome
+from .provider_config import models_disabled
 from .version import current_version
 
 SERVER_INFO = {"name": "lean-prover", "version": current_version()}
@@ -45,20 +47,14 @@ MAX_CALLS = 4                # tool calls at the same time
 TOOLS = [
     {
         "name": "prove_theorem",
-        "description": (
-            "Write and verify a Lean 4 proof for a theorem statement about Mathlib. "
-            "Lean's kernel checks the result — returns verified proof text. "
-            "A false statement is answered with a counterexample, a failed run with "
-            "the best attempt and its open goals. "
-            "Statement may be given with or without `:= by` / trailing sorry."
-        ),
+        "description": "Try local automation for a reviewed Lean theorem. A verified result requires statement agreement, an axiom audit and kernel replay. Model use requires explicit permission.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "statement": {"type": "string", "description": "Lean theorem statement"},
                 "max_steps": {"type": "integer", "default": 20, "minimum": 1},
                 "goal_feedback": {"type": "boolean", "default": True},
-                "use_model": {"type": "boolean", "default": True},
+                "use_model": {"type": "boolean", "default": False},
                 "hint": {"type": "string", "maxLength": 20000},
                 "statement_sha256": {"type": "string", "description": "Reject any change to this reviewed statement."},
             },
@@ -67,16 +63,14 @@ TOOLS = [
     },
     {
         "name": "benchmark_score",
-        "description": (
-            "Run some problems of a benchmark, five unless told otherwise, and report the "
-            "score. Takes minutes, and calls the model where automation is not enough."
-        ),
+        "description": "Run up to five benchmark problems by default. Model use requires explicit permission. Unjudged tasks and refutations do not increase the score.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "problems": {"type": "string", "default": "benchmark/problems.json"},
                 "max_steps": {"type": "integer", "default": 20, "minimum": 1},
                 "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 100},
+                "use_model": {"type": "boolean", "default": False},
             },
         },
     },
@@ -95,10 +89,7 @@ TOOLS = [
     },
     {
         "name": "validate_proof",
-        "description": (
-            "Check a proof that is not in a project: no `sorry`, no new axioms, the expected "
-            "statement if one is given, and accepted by Lean's kernel."
-        ),
+        "description": "Check proof text against a separately reviewed statement. Verification requires the original target, an axiom audit and kernel replay.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -133,9 +124,10 @@ _EFFECTS = {
     "workflow": ["nested"], "code_mode": ["nested"],
 }
 _OUTPUTS = {
-    "prove_theorem": {"proved": "boolean", "outcome": "string", "proof": "string", "steps": "integer"},
-    "benchmark_score": {"score": "integer", "total": "integer", "results": "array"},
-    "problems": {"problems": "array"}, "validate_proof": {"ok": "boolean"},
+    "prove_theorem": {"proved": "boolean", "verified": "boolean", "outcome": "string", "proof": "string", "steps": "integer"},
+    "benchmark_score": {"score": "integer", "total": "integer", "results": "array", "unjudged": "integer",
+                        "complete": "boolean", "refuted": "integer", "model_calls": "integer"},
+    "problems": {"problems": "array"}, "validate_proof": {"ok": "boolean", "verified": "boolean"},
     "loogle_search": {"hits": "array"}, "project_status": {"gaps": "array"},
     "fill_gaps": {"gaps": "array", "written": "boolean"}, "try_proofs": {
         "results": "array", "base_sha256": "string", "source": "string", "termination": "string", "attempts_used": "integer"},
@@ -162,39 +154,38 @@ for _spec in TOOLS:
     if _name in ("prove_theorem", "fill_gaps"):
         _spec["inputSchema"]["properties"].update(_LIMITS)
         _OUTPUTS[_name].update(budget="object", termination="string")
-    _spec["_meta"] = {"effects": _EFFECTS.get(_name, ["lean"]), "version": "1"}
+    _spec["effects"] = _EFFECTS.get(_name, ["lean"])
+    _spec["_meta"] = {"effects": _spec["effects"], "version": "1"}
     _spec["outputSchema"] = {"type": "object", "properties": {
         key: {"type": kind} for key, kind in _OUTPUTS[_name].items()}}
     _spec["inputSchema"]["additionalProperties"] = False
 
 
-def proof_outcome(r: Result) -> str:
-    if getattr(r, "stopped", False):
-        return "cancelled"
-    if getattr(r, "error", ""):
-        return "error"
-    if r.proved:
-        return "verified"
-    return "refuted" if getattr(r, "refutation", None) else "unresolved"
-
-
-
 def _result_json(r: Result, statement: str) -> dict:
     from .prover_loop import run_metadata
 
+    outcome = proof_outcome(r, statement)
+    verified = outcome == "verified"
+    hint = (getattr(r, "refutation", None)
+            if outcome in ("refuted", "unresolved") and getattr(r, "statement", None) == statement else None)
     return {
-        "outcome": proof_outcome(r),
+        "outcome": outcome,
+        **({"refutation_check": r.refutation, "reference_sha256": r.refutation["original_sha256"]}
+           if outcome == "refuted" else {}),
+        **({"counterexample_scope": "theorem" if outcome == "refuted" else "goal"} if hint else {}),
         **run_metadata(r),
         "session": Path(r.session_path).stem if r.session_path else None,
         "statement_sha256": operations.digest(statement),
-        "proved": r.proved,
+        "proved": verified,
+        "verified": verified,
+        **({"check": r.check, "reference_sha256": r.check["spec_sha256"]} if verified else {}),
         "steps": r.steps,
         "seconds": round(r.seconds, 1),
         "tokens": r.total_tokens,
-        "proof": r.proof if r.proved else "",
+        "proof": r.proof if verified else "",
         "statement": statement,
         **{key: value for key, value in (
-            ("counterexample", r.refutation and {k: r.refutation.get(k) for k in ("values", "lean")}), ("error", r.error),
+            ("counterexample", hint and {k: hint.get(k) for k in ("values", "lean")}), ("error", r.error),
             ("stopped", r.stopped), ("best_attempt", r.best_attempt), ("open_goals", r.open_goals)) if value},
     }
 
@@ -331,7 +322,7 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         r = prove(
             statement,
             notes=args.get("hint", ""),
-            max_steps=int(args.get("max_steps", 20)) if args.get("use_model", True) else 0,
+            max_steps=int(args.get("max_steps", 20)) if args.get("use_model") is True else 0,
             verbose=False,
             **options,
             goal_feedback=bool(args.get("goal_feedback", True)),
@@ -348,23 +339,32 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
         if problems_path is None or not problems_path.exists():
             return {"error": f"problems file not found (must be under benchmark/): {args.get('problems', 'benchmark/problems.json')}"}, True
         from .loop import prove
-        from .problems import active_problems, load_problems
+        from .problems import active_problems, load_problems, outcome_counts
 
         results = []
-        for p in active_problems(load_problems(problems_path))[: int(args.get("limit", 5))]:
+        before = operations.digest(problems_path.read_bytes().decode("utf-8"))
+        tasks = active_problems(load_problems(problems_path))
+        for p in tasks[: int(args.get("limit", 5))]:
             if stop():
                 break
             r = prove(
                 p.statement,
-                max_steps=int(args.get("max_steps", 20)),
+                max_steps=int(args.get("max_steps", 20)) if args.get("use_model") is True else 0,
                 verbose=False,
                 problem_id=p.id,
                 should_stop=stop,
             )
-            results.append({"id": p.id, "proved": r.proved, "steps": r.steps, **({"error": r.error} if r.error else {})})
-            progress(f"{p.id}: {'proved' if r.proved else 'not proved'}")
-        solved = sum(1 for x in results if x["proved"])
-        return {"score": solved, "total": len(results), "results": results}, False
+            row = _result_json(r, p.statement)
+            results.append({"id": p.id, "difficulty": p.difficulty, **row})
+            progress(f"{p.id}: {row['outcome']}")
+        if stop():
+            return {"error": "cancelled", "outcome": "cancelled"}, True
+        if operations.digest(problems_path.read_bytes().decode("utf-8")) != before:
+            return {"error": "benchmark inputs changed while solving"}, True
+        return {**outcome_counts(results, len(tasks), finished=True),
+                "results": results, "problems_sha256": before,
+                "total_tokens": sum(r["tokens"] for r in results),
+                "model_calls": sum(r["model_calls"] for r in results)}, False
 
     if name == "problems":
         problems_path = _benchmark_path("benchmark/problems.json")
@@ -378,13 +378,18 @@ def _handle_tool(name: str, args: dict, progress: Callable[[str], None] = lambda
 
     if name == "validate_proof":
         from .prover_loop import _resolve_lean_dir
-        from .validate import validate_text
+        from .validate import matches_proof, validate_text, validation_source
 
         lean_code = args.get("lean_code", "")
         statement = args.get("statement")
         lean_dir = _resolve_lean_dir()
         r = validate_text(lean_code, lean_dir, expected_signature=statement)
-        return {"ok": r.ok, "reason": r.reason, "axioms_found": r.axioms_found}, r.ok is False
+        verified = r.ok is True and matches_proof(statement, validation_source(lean_code), r.evidence)
+        return {"ok": verified, "verified": verified, "check": r.evidence if verified else None,
+                "input_sha256": operations.digest(lean_code),
+                "statement_sha256": operations.digest(statement) if statement else None,
+                "reason": r.reason if verified or not r.ok else "missing verification evidence",
+                "axioms_found": r.axioms_found}, not verified
 
     if name == "loogle_search":
         from .loogle import lookup
@@ -524,7 +529,7 @@ def _call_tool(name, args, progress: Callable[[str], None] = lambda _: None,
             return {"error": "permission denied for reading this file"}, True
         if _acl_denies(name, args, root):
             return {"error": f"permission denied for tool {name!r}"}, True
-        if os.getenv("PROVER_NO_MODEL") == "1" and args.get("use_model"):
+        if models_disabled() and args.get("use_model"):
             return {"error": "server started with --no-model"}, True
         if any(t["name"] == name for t in operations.TOOLS):
             return operations.handle(name, args, progress, stop, root), False
@@ -572,7 +577,9 @@ def _handle_message(msg, stop: Callable[[], bool] = lambda: False) -> dict | Non
     if method == "ping":
         return _reply(rid, {})
     if method == "tools/list":
-        return _reply(rid, {"tools": TOOLS})
+        from .sdk import _server_capabilities
+
+        return _reply(rid, {"tools": _server_capabilities()["tools"]})
     if method == "tools/call":
         name = params.get("name", "")
         args = {} if params.get("arguments") is None else params["arguments"]
@@ -636,7 +643,8 @@ def serve() -> int:
 
 
 def main() -> None:
-    # MCP server must not print anything else to stdout.
+    # The bare module entry point accepts no owner permission flags.
+    os.environ.update(PROVER_NO_MODEL="1", PROVER_OFFLINE="1")
     sys.exit(serve())
 
 

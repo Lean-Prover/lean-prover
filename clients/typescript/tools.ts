@@ -7,7 +7,7 @@ export interface ToolArguments {
 }
 export interface StdioArguments {
   prove_theorem: { statement: string; max_steps?: number; goal_feedback?: boolean; use_model?: boolean; hint?: string; statement_sha256?: string; seconds?: number; max_model_calls?: number; token_budget?: number; cost_budget_usd?: number; reserve_input?: boolean }
-  benchmark_score: { problems?: string; max_steps?: number; limit?: number }
+  benchmark_score: { problems?: string; max_steps?: number; limit?: number; use_model?: boolean }
   problems: { difficulty?: "trivial" | "easy" | "medium" | "hard" }
   validate_proof: { lean_code: string; statement?: string }
   loogle_search: { query: string; limit?: number }

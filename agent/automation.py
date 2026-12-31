@@ -36,6 +36,7 @@ class Look:
     gaps: list[Gap] = field(default_factory=list)
     corrections: str = ""                                 # real names close to those Lean did not know
     stopped: bool = False                                 # Lean did not finish: the error is about that
+    stop_reason: str = ""
 
     @property
     def done(self) -> bool:
@@ -57,7 +58,7 @@ class Look:
         """Why a statement that compiles may still not say what was meant."""
         for g in self.gaps:
             if g.refutation is not None:
-                return f"it is false: {counterexample(g.refutation)}"
+                return f"possible counterexample to this goal: {counterexample(g.refutation)}"
             if g.contradiction is not None:
                 return f"its assumptions contradict each other (`{g.contradiction}` shows it), so it says nothing"
         return ""
@@ -79,7 +80,7 @@ class Automation:
 
     def __init__(self, lean_dir: Path, *, hammers: tuple[str, ...] = HAMMERS) -> None:
         self.lean_dir, self.hammers = lean_dir, hammers
-        self.available = os.environ.get("PROVER_AUTOMATION", "1") != "0"
+        self.available = self.enabled()
         self.problem = ""
 
     def ready(self) -> bool:
@@ -90,6 +91,10 @@ class Automation:
             except leantool.LeanToolError as exc:
                 self.available, self.problem = False, str(exc)
         return self.available
+
+    @staticmethod
+    def enabled() -> bool:
+        return os.environ.get("PROVER_AUTOMATION", "1") != "0"
 
     def look(self, text: str, *, cases: int = REFUTE_FUEL, total: int = 45, vacuous: bool = False) -> Look | None:
         """Work on every `sorry` of a file. None when automation cannot run here.
@@ -108,7 +113,8 @@ class Automation:
                 corrections = session.corrections(text, "\n".join(e["text"] for e in errors))
         except (leantool.LeanTimeout, leantool.LeanCrash) as exc:
             return Look(text, [{"line": 1, "col": 0, "text": f"{exc}. Some step is too much for Lean: "
-                                "avoid `decide` and `simp` on large terms, or split the step."}], stopped=True)
+                                "avoid `decide` and `simp` on large terms, or split the step."}], stopped=True,
+                        stop_reason="timed_out" if isinstance(exc, leantool.LeanTimeout) else "unavailable")
         except leantool.LeanToolError as exc:
             self.available, self.problem = False, str(exc)
             return None

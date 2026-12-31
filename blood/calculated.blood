@@ -1,0 +1,146 @@
+namespace prover
+
+priv fn arithmetic_field(aim: Aim) -> str {
+    let all = goal_context(aim)
+    for (kind, name) in [("ℂ", "Complex"), ("ℝ", "Real"), ("ℚ", "Rat")] {
+        if all.contains(kind) || all.contains("$name.") || aim.variables.any({ v => v.kind == kind || v.kind == name }) { return kind.clone() }
+    }
+    if aim.variables.is_empty() { "" } else { "ℤ" }
+}
+
+priv struct AlgebraFact { name: str, body: Vec<Monomial> }
+priv struct AlgebraGoal {
+    kind: str,
+    prefix: str,
+    sign: str = "",
+    rest: Vec<Monomial> = [],
+    equations: Vec<AlgebraFact> = [],
+    bounds: Vec<Vec<Monomial>> = [],
+}
+
+priv fn read_algebra(aim: Aim, kind: str) -> AlgebraGoal fails { Problem } {
+    let g = AlgebraGoal { kind: kind.clone(), prefix: goal_split(aim) }
+    if (try relation(aim.target, kind)) is .Ok(t) {
+        g.sign = t.sign.clone()
+        g.rest = add_poly(t.right, t.left, whole_q(-1))?
+    }
+    for h in aim.facts {
+        for part in goal_cut(h.kind, " ∧ ") {
+            let .Ok(r) = (try relation(part, kind)) else { continue }
+            if r.sign == "=" && g.equations.len() < 6 {
+                let body = add_poly(r.left, r.right, whole_q(-1))?
+                if !body.is_empty() {
+                    let name = if h.kind == part { h.name.clone() } else { "‹$part›" }
+                    g.equations.push(AlgebraFact { name, body })
+                }
+            } else if r.sign != "=" && g.bounds.len() < 5 {
+                g.bounds.push(add_poly(r.right, r.left, whole_q(-1))?)
+            }
+        }
+        if g.equations.len()+g.bounds.len() >= 10 { break }
+    }
+    g
+}
+
+priv fn eliminate_one(aim: Aim, mut g: AlgebraGoal) -> bool fails { Problem } {
+    for i in 0..g.equations.len() {
+        let p = g.equations[i].body
+        for name in poly_variables(p) {
+            if !aim.variables.any({ v => v.name == name && (v.kind == g.kind ||
+                (v.kind == "Int" && g.kind == "ℤ") || (v.kind == "Real" && g.kind == "ℝ") ||
+                (v.kind == "Rat" && g.kind == "ℚ")) }) { continue }
+            let c = poly_coeff(p, [name.clone()])
+            if c.top.is_zero() || p.any({ t => t.powers.len() > 1 && t.powers.contains(name) }) { continue }
+            let other = [t.clone() for t in p if !t.powers.contains(name)]
+            let value = add_poly([], other, div_q(whole_q(-1), c)?)?
+            if g.kind == "ℤ" && value.any({ t => t.coeff.bottom != std.bigint.BigInt.one() }) { continue }
+            let shown = show_poly(value)
+            if shown.len() > 512 { continue }
+            g.prefix.push("obtain rfl : $name = $shown := by linarith\n")
+            let .Ok(_) = (try g.equations.remove(i)) else { fail problem("unknown equation") }
+            for eq in mut g.equations { eq.body = subst_poly(eq.body, name, value)? }
+            for j in 0..g.bounds.len() { g.bounds[j] = subst_poly(g.bounds[j], name, value)? }
+            g.rest = subst_poly(g.rest, name, value)?
+            return true
+        }
+    }
+    false
+}
+
+priv fn prove_by_squares(g: AlgebraGoal) -> str fails { Problem } {
+    if g.sign != "<" && g.sign != "≤" { fail problem("expected a bound") }
+    let strict = g.sign == "<"
+    if (try square_hints(g.rest, strict)) is .Ok(s) { return "${g.prefix}$s" }
+    if g.rest.is_empty() && !strict { return "${g.prefix}linarith" }
+    let sizes = [div_q(whole_q(1), whole_q(2))?, whole_q(1), whole_q(2), whole_q(3), whole_q(4), whole_q(6)]
+    for e in g.equations {
+        for size in sizes {
+            for sign in [1i64, -1i64] {
+                let p = add_poly(g.rest, e.body, mul_q(size, whole_q(sign))?)?
+                if (try square_hints(p, strict)) is .Ok(s) { return "${g.prefix}$s" }
+            }
+        }
+    }
+    let bounds = g.bounds.clone()
+    for i in 0..g.bounds.len() {
+        for j in i..g.bounds.len() {
+            if (try mul_poly(g.bounds[i], g.bounds[j])) is .Ok(b) { bounds.push(b.clone()) }
+        }
+    }
+    for b in bounds {
+        for size in sizes {
+            let p = add_poly(g.rest, b, minus_q(size))?
+            if (try square_hints(p, strict)) is .Ok(s) { return "${g.prefix}$s" }
+        }
+    }
+    fail problem("no nonnegative remainder found")
+}
+
+priv fn zero_squares(p: Vec<Monomial>) -> str fails { Problem } {
+    let forms = complete_squares(p)?
+    if !forms.rest.top.is_zero() { fail problem("nonzero constant") }
+    let shown: Vec<str> = []
+    for f in forms.forms { shown.push(show_poly(integer_form(f.body)?)) }
+    let hints = std.text.join(["sq_nonneg ($x)" for x in shown], ", ")
+    let lines: Vec<str> = []
+    for i in 0..shown.len() {
+        let x = shown[i]
+        lines.push("have k$i : $x = 0 := pow_eq_zero_iff two_ne_zero |>.mp (by nlinarith [$hints] : ($x) ^ 2 = 0)")
+    }
+    lines.push("first | linarith | nlinarith | (simp_all; done)")
+    std.text.join(lines, "\n")
+}
+
+priv fn calculated_scripts(aim: Aim) -> Vec<str> fails { Problem } {
+    let kind = arithmetic_field(aim)
+    if kind.is_empty() || aim.variables.len() > 12 || goal_context(aim).len() > 4096 { return [] }
+    let g = read_algebra(aim, kind)?
+    let out: Vec<str> = []
+    if (try algebra_certificate(aim, g)) is .Ok(proof) { out.push(proof.clone()) }
+    if kind == "ℂ" { return out }
+    for _ in 0..4 { if !eliminate_one(aim, mut g)? { break } }
+    if (try prove_by_squares(g)) is .Ok(s) { out.push(s.clone()) }
+    if g.prefix.contains("obtain rfl") { out.push("${g.prefix}first | linarith | nlinarith | (norm_num at *; done) | (simp_all; done)") }
+    for e in g.equations {
+        if poly_variables(e.body).len() < 2 {
+            if (try root_script(aim, g, e.body)) is .Ok(tactic) { out.push(tactic.clone()) }
+            continue
+        }
+        for sign in [1i64, -1i64] {
+            let p = add_poly([], e.body, whole_q(sign))?
+            if (try zero_squares(p)) is .Ok(s) { out.push("${g.prefix}$s") }
+        }
+    }
+    out
+}
+
+test "calculated hints use hypotheses and complete squares before nlinarith" {
+    let a = goal_scripts("a c : ℝ\n⊢ 2 * a * (2 + c) ≤ a ^ 2 + c ^ 2 + 4 * (1 + c)", [])
+    assert a.contains("nlinarith [sq_nonneg (a - c - 2)]")
+    let b = goal_scripts("a b c : ℝ\nh : a ^ 2 + b ^ 2 + c ^ 2 = 3\n⊢ a + b + c ≤ 3", [])
+    assert b.contains("nlinarith [sq_nonneg (a - 1), sq_nonneg (b - 1), sq_nonneg (c - 1)]")
+    let c = goal_scripts("x y : ℝ\nh : y = x ^ 2 - 6 * x + 13\n⊢ 4 ≤ y", [])
+    assert c.any({ s => s.contains("obtain rfl : y = x ^ 2 - 6 * x + 13") && s.contains("sq_nonneg (x - 3)") })
+    let d = goal_scripts("x y : ℝ\nh : x ^ 2 + y ^ 2 = 2 * x - 1\n⊢ x = 1", [])
+    assert d.any({ s => s.contains("x - 1 = 0") && s.contains("y = 0") })
+}

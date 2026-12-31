@@ -1,0 +1,190 @@
+// Lean arithmetic as printed by the helper. The reader consumes the entire
+// input or fails. Uninterpreted function applications are atomic factors.
+namespace prover
+
+priv struct ValueAt { name: str, value: Vec<Monomial> }
+priv struct PolyReader {
+    words: Vec<str>,
+    at: u64 = 0,
+    kind: str = "",
+    values: Vec<ValueAt> = [],
+    sequence: str = "",
+    terms: Vec<Vec<Monomial>> = [],
+}
+
+priv fn peek_math(r: PolyReader) -> str {
+    if r.at < r.words.len() { r.words[r.at].clone() } else { "" }
+}
+
+priv fn expect_math(mut r: PolyReader, word: str) fails { Problem } {
+    if peek_math(r) != word { fail problem("expected $word in expression") }
+    r.at += 1
+}
+
+priv fn cast_poly(p: Vec<Monomial>, kind: str) -> Vec<Monomial> fails { Problem } {
+    if kind.is_empty() { fail problem("unknown cast") }
+    if (try poly_constant(p)).is_ok() { return p.clone() }
+    var_poly("(${show_poly(p)} : $kind)")
+}
+
+priv fn math_arg_start(token: str) -> bool {
+    token == "(" || token == "√" || token == "↑" || bound_name(token) ||
+        (!token.is_empty() && std.text.is_ascii_digit(token.byte(0)))
+}
+
+priv fn math_atom(mut r: PolyReader, depth: u64) -> Vec<Monomial> fails { Problem } {
+    if depth > 24 || r.at >= r.words.len() { fail problem("invalid arithmetic expression") }
+    let x = peek_math(r)
+    r.at += 1
+    if x == "(" {
+        let p = math_sum(mut r, depth+1)?
+        if peek_math(r) == ":" {
+            r.at += 1
+            let kind = peek_math(r)
+            let types: Vec<str> = ["ℕ", "ℤ", "ℝ", "ℂ", "ℚ", "Nat", "Int", "Real", "Rat", "Complex"]
+            if !types.contains(kind) { fail problem("unknown numeric type") }
+            r.at += 1
+            expect_math(mut r, ")")?
+            return cast_poly(p, kind)?
+        }
+        expect_math(mut r, ")")?
+        return p
+    }
+    if x == "↑" {
+        let arg = math_atom(mut r, depth+1)?
+        return cast_poly(arg, r.kind)?
+    }
+    if x == "|" {
+        let arg = math_sum(mut r, depth+1)?
+        expect_math(mut r, "|")?
+        return var_poly("|${show_poly(arg)}|")
+    }
+    if x == "√" {
+        let arg = math_atom(mut r, depth+1)?
+        let shown = show_poly(arg)
+        return var_poly(if shown.contains(" ") { "√($shown)" } else { "√$shown" })
+    }
+    if !x.is_empty() && std.text.is_ascii_digit(x.byte(0)) { return constant_poly(literal_q(x)?) }
+    if (!bound_name(x) && x != "Complex.I") || x == "fun" || x == "by" || x == "let" { fail problem("unknown arithmetic atom") }
+    for v in r.values { if x == v.name { return v.value.clone() } }
+    var_poly(x)
+}
+
+priv fn math_power(mut r: PolyReader, depth: u64) -> Vec<Monomial> fails { Problem } {
+    let first = peek_math(r)
+    let p = math_atom(mut r, depth)?
+    if bound_name(first) && math_arg_start(peek_math(r)) {
+        let args: Vec<str> = []
+        while math_arg_start(peek_math(r)) {
+            let arg = math_atom(mut r, depth+1)?
+            if first == r.sequence {
+                let i = as_natural(poly_constant(arg)?)?
+                if i >= r.terms.len() { fail problem("sequence term unavailable") }
+                p = r.terms[i].clone()
+                break
+            }
+            let shown = show_poly(arg)
+            args.push(if shown.contains(" ") || shown.starts_with("-") { "($shown)" } else { shown.clone() })
+            if args.len() > 4 { fail problem("too many arguments") }
+        }
+        if !args.is_empty() { p = var_poly("($first ${std.text.join(args, " ")})") }
+    }
+    if peek_math(r) != "^" { return p }
+    r.at += 1
+    let e = math_atom(mut r, depth+1)?
+    if (try poly_constant(e)) is .Ok(n) { return power_poly(p, as_natural(n)?)? }
+    let base = show_q(poly_constant(p)?)
+    let exponent = show_poly(e)
+    let left = if r.kind.is_empty() { base.clone() } else { "($base : ${r.kind})" }
+    let right = if exponent.contains(" ") { "($exponent)" } else { exponent.clone() }
+    var_poly("($left ^ $right)")
+}
+
+priv fn math_product(mut r: PolyReader, depth: u64) -> Vec<Monomial> fails { Problem } {
+    let result = constant_poly(whole_q(1))
+    let divide = false
+    loop {
+        if peek_math(r) == "-" {
+            r.at += 1
+            result = mul_poly(result, constant_poly(whole_q(-1)))?
+        }
+        let p = math_power(mut r, depth)?
+        if divide {
+            let factor = div_q(whole_q(1), poly_constant(p)?)?
+            result = mul_poly(result, constant_poly(factor))?
+        } else { result = mul_poly(result, p)? }
+        let op = peek_math(r)
+        if op != "*" && op != "/" { break }
+        divide = op == "/"
+        r.at += 1
+    }
+    result
+}
+
+priv fn math_sum(mut r: PolyReader, depth: u64) -> Vec<Monomial> fails { Problem } {
+    let result = math_product(mut r, depth)?
+    loop {
+        let op = peek_math(r)
+        if op != "+" && op != "-" { break }
+        r.at += 1
+        let more = math_product(mut r, depth)?
+        result = add_poly(result, more, whole_q(if op == "+" { 1 } else { -1 }))?
+    }
+    result
+}
+
+priv fn read_poly(mut r: PolyReader) -> Vec<Monomial> fails { Problem } {
+    if r.words.len() > 160 { fail problem("long arithmetic expression") }
+    let result = math_sum(mut r, 0)?
+    if r.at != r.words.len() { fail problem("trailing tokens in arithmetic expression") }
+    result
+}
+
+priv fn polynomial(s: str, kind: str = "") -> Vec<Monomial> fails { Problem } {
+    if s.len() > 2048 { fail problem("long arithmetic expression") }
+    let r = PolyReader { words: goal_words(s), kind: kind.clone() }
+    read_poly(mut r)?
+}
+
+priv struct Relation { left: Vec<Monomial>, sign: str, right: Vec<Monomial> }
+
+priv fn relation(s: str, kind: str = "") -> Relation fails { Problem } {
+    for op in ["=", "≤", "<", "≥", ">"] {
+        let sides = goal_cut(s, " $op ")
+        if sides.len() != 2 { continue }
+        let left = polynomial(sides[0], kind)?
+        let right = polynomial(sides[1], kind)?
+        if op == "≥" || op == ">" {
+            return Relation { left: right, sign: if op == ">" { "<" } else { "≤" }, right: left }
+        }
+        return Relation { left, sign: op.clone(), right }
+    }
+    fail problem("expected an arithmetic relation")
+}
+
+test "polynomial reader follows Lean precedence and combines like terms" {
+    try {
+        for (s, expected) in [("x ^ 2 - 6 * x + 13", "x ^ 2 - 6 * x + 13"), ("2 * a * (2 + c) - 4 * a", "2 * a * c"),
+                              ("-x ^ 2", "-x ^ 2"), ("(-x) ^ 2", "x ^ 2"), ("2.5 + x / 2", "1 / 2 * x + 5 / 2"),
+                              ("x - x", "0"), ("(4 : ℝ) * x", "4 * x"), ("√x * √x", "√x ^ 2"),
+                              ("2 ^ (n + 1) * 2 ^ (n + 1)", "(2 ^ (n + 1)) ^ 2")] {
+            let result = polynomial(s)?
+            assert show_poly(result) == expected
+            assert show_poly(polynomial(expected)?) == expected
+        }
+        assert show_poly(polynomial("↑n + 1", "ℝ")?) == "(n : ℝ) + 1"
+        assert show_poly(polynomial("4 ^ x", "ℝ")?) == "((4 : ℝ) ^ x)"
+        let rel = relation("x ≥ 2 * y")?
+        assert rel.sign == "≤" && show_poly(rel.left) == "2 * y" && show_poly(rel.right) == "x"
+        assert show_poly(subst_poly(polynomial("a * a + 1")?, "a", polynomial("x + 1")?)?) == "x ^ 2 + 2 * x + 2"
+    } catch { _ => assert false }
+}
+
+test "polynomial reader refuses incomplete or costly calculations" {
+    for bad in ["x / y", "x ^ y", "x ^ 1000", "a ∧ b", "fun x => x", "x +", "(x", "1 / 0", "↑n", "9 ^ 9999", ""] {
+        assert (try polynomial(bad)).is_err()
+    }
+    assert (try polynomial("${"(".repeat(90)}x${")".repeat(90)}")).is_err()
+    assert (try relation("x ≤ 2 ∧ y ≤ 2")).is_err()
+    assert (try relation("a ∣ b")).is_err()
+}

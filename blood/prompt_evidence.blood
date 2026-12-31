@@ -1,0 +1,214 @@
+namespace prover
+
+priv fn panel_line(mut lines: Vec<ThreadLine>, value: str, tone: str = "sidebar") {
+    lines.push(ThreadLine { body:screen_text(excerpt(value,1536)),tone:tone.clone() })
+}
+
+priv fn panel_field(mut lines: Vec<ThreadLine>, label: str, value: str, tone: str = "sidebar") {
+    let shown = if value.is_empty() { "—" } else { value.clone() }
+    panel_line(mut lines,"${cell(label,15)}  $shown",tone)
+}
+
+priv fn proof_flags(mut lines: Vec<ThreadLine>, report: Report) {
+    let target = if report.target_matched { "matched" } else { "not established" }
+    let audit = if report.audit_ok { "completed" } else { "incomplete" }
+    let replay = match report.replayed {
+        .Some(true) => "passed", .Some(false) => "failed", .None => "not run",
+    }
+    panel_field(mut lines,"Statement",target)
+    panel_field(mut lines,"Axiom audit",audit)
+    panel_field(mut lines,"Kernel replay",replay)
+    if report.partial { panel_line(mut lines,"Partial preview  ·  gaps remain","failed") }
+    for i in 0..std.num.min(report.checkers.len(),10) {
+        let c = report.checkers[i]
+        let extra = if c.independent { "  ·  independent" } else { "" }
+        panel_field(mut lines,c.name,"${c.status}$extra",if c.status == "passed" { "sidebar" } else { "failed" })
+        if !c.message.is_empty() && c.message != report.reason { panel_line(mut lines,c.message,"subtle") }
+    }
+    for i in 0..std.num.min(report.findings.len(),6) {
+        let f = report.findings[i]
+        let place = if f.line is .Some(n) { "  ·  line $n" } else { "" }
+        panel_line(mut lines,"${f.kind}$place   ${f.text}","failed")
+    }
+    if report.findings.len() > 6 { panel_line(mut lines,"${report.findings.len()-6} more findings","subtle") }
+    if !report.theorems.is_empty() {
+        let names = [report.theorems[i].name.clone() for i in 0..std.num.min(report.theorems.len(),16)]
+        panel_field(mut lines,"Theorems",std.text.join(names,", "))
+    }
+    let axioms = if report.axioms.is_empty() && report.audit_ok { "none" } else { std.text.join(report.axioms,", ") }
+    panel_field(mut lines,"Axioms used",axioms)
+    panel_field(mut lines,"Allowed",std.text.join(report.allowed_axioms,", "),"subtle")
+}
+
+priv fn proof_evidence(run: Run, state: str) -> Vec<ThreadLine> {
+    let lines: Vec<ThreadLine> = []
+    let proof = state == "verified"
+    let label = proof_label(run,state)
+    let result = if proof { "Lean 4  ·  verified" } else { "Lean 4  ·  $label" }
+    panel_line(mut lines,result,if proof { "solved" } else { "failed" })
+    if !run.error.is_empty() { panel_line(mut lines,run.error) }
+    if (try decode<Report>(run.check)) is .Ok(report) {
+        if !proof && report.verdict == "verified" {
+            panel_line(mut lines,"The returned evidence does not certify this proof and goal.","failed")
+        } else if !report.reason.is_empty() && report.reason != run.error { panel_line(mut lines,report.reason) }
+        panel_line(mut lines,"")
+        let profile = text(report.certificate,"profile")
+        panel_line(mut lines,if profile.is_empty() { "Checks" } else { "Checks  ·  $profile" },"section")
+        proof_flags(mut lines,report)
+    } else {
+        panel_line(mut lines,"No completed checker report. No proof was certified.","subtle")
+        if !run.goals.is_empty() { panel_line(mut lines,run.goals) }
+        if !run.error.is_empty() { panel_line(mut lines,"Use 1 Status to inspect the local checker.","section") }
+    }
+    panel_line(mut lines,"")
+    panel_line(mut lines,"Submitted goal","section")
+    panel_line(mut lines,run.statement)
+    let seconds = std.text.fmt_f64_fixed(run.seconds,2)
+    panel_line(mut lines,"$seconds s  ·  ${run.budget.calls} model calls  ·  ${run.budget.input+run.budget.output} tokens","subtle")
+    let cert = field(run.check,"certificate")
+    if !run.reference_sha256.is_empty() {
+        panel_line(mut lines,"")
+        panel_line(mut lines,"SHA-256","section")
+        panel_field(mut lines,"Reference",run.reference_sha256)
+        for (label,key) in [("Source","source_sha256"),("Declarations","declarations_sha256"),("Evidence","sha256")] {
+            let value = text(cert,key)
+            if key == "source_sha256" && value == digest("") { continue }
+            if value.len() == 64 { panel_field(mut lines,label,value) }
+        }
+    }
+    lines
+}
+
+priv fn evidence_lines(view: Inspector) -> Vec<ThreadLine> {
+    let lines: Vec<ThreadLine> = []
+    if view.selected >= view.history.len() {
+        panel_line(mut lines,"No proof checked in this session","section")
+        panel_line(mut lines,"Submit a theorem in Check or a goal in Prove.")
+        panel_line(mut lines,"Chat replies and local checker tests never count as proofs.","subtle")
+        return lines
+    }
+    let item = view.history[view.selected]
+    if item.state == "running" {
+        panel_line(mut lines,"Awaiting Lean 4","section")
+        panel_line(mut lines,"Follow progress in 2 Trace. A proposed tactic is not a verdict.")
+    } else if item.state == "saved" {
+        panel_line(mut lines,"Saved  ·  not rechecked","failed")
+        panel_line(mut lines,"Use /fork for a fresh run. Recorded results cannot be exported as live evidence.")
+    } else {
+        lines = item.evidence.clone()
+        if view.selected+1 == view.history.len() && view.record.is_object() {
+            panel_line(mut lines,"")
+            panel_line(mut lines,"/certificate FILE   Save this unsigned proof record","section")
+        }
+        return lines
+    }
+    panel_line(mut lines,"")
+    panel_line(mut lines,item.statement)
+    lines
+}
+
+priv fn show_checker_test(mut lines: Vec<ThreadLine>, view: Inspector, tick: u64) {
+    let diagnosis = view.diagnostic
+    let tone = match diagnosis.status {
+        "passed" => "solved", "idle" | "running" | "cancelled" => "section", _ => "failed",
+    }
+    if diagnosis.status == "idle" {
+        panel_line(mut lines,"Checker self-test  ·  v run","section")
+        if !view.setup.blocked.is_empty() {
+            if view.setup.lean.is_empty() || view.setup.lake.is_empty() { panel_line(mut lines,"Waiting for installation.","subtle") }
+            else { panel_line(mut lines,view.setup.blocked,"failed") }
+        }
+        else { panel_line(mut lines,"Check six cases in a temporary project. No model calls.","subtle") }
+        return
+    }
+    if diagnosis.status == "running" {
+        let cases = checker_cases()
+        let n = view.current_case
+        let step = if n > 0 && n <= cases.len() { "$n/${cases.len()}  ${cases[n-1].name}" } else { "Preparing Lean" }
+        let pulse = ["∙  ","∙∙ ","∙∙∙"," ∙∙","  ∙"]
+        panel_line(mut lines,"${pulse[tick%pulse.len()]}  Checker self-test  ·  $step",tone)
+        panel_line(mut lines,"No model calls. Press x to stop after the current case.","subtle")
+        return
+    }
+    panel_line(mut lines,"Checker self-test  ·  ${diagnosis.status}  ·  ${diagnosis.model_calls} model calls",tone)
+    if !diagnosis.reason.is_empty() { panel_line(mut lines,diagnosis.reason) }
+    for row in diagnosis.cases {
+        let mark = if row.ok { "pass" } else { "FAIL" }
+        let right = if row.ok { row.actual.clone() } else { "${row.actual}  expected ${row.expected}" }
+        panel_line(mut lines,"$mark   ${cell(row.name,18)}  $right",if row.ok { "sidebar" } else { "failed" })
+    }
+    if !diagnosis.version.is_empty() { panel_line(mut lines,diagnosis.version,"subtle") }
+}
+
+// Never render arbitrary content from a project's pin as a shell command.
+priv fn release_pin(pin: str) -> bool {
+    let .Ok(version) = (try pin.strip_prefix("leanprover/lean4:v4.")) else { return false }
+    let parts = version.split(".")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 5 { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return false } }
+    }
+    true
+}
+
+priv fn status_lines(ui: Screen, t: Terminal, usage: Budget) -> Vec<ThreadLine> {
+    let lines: Vec<ThreadLine> = []
+    let view = ui.prompt.inspector
+    let setup = view.setup
+    if no_lean(ui) {
+        panel_line(mut lines,"Set up Lean 4","label")
+        panel_line(mut lines,"Prove and Check need Lean and Lake.")
+        if !t.disabled && !ui.probing && ui.prompt.file.name.is_empty() { panel_line(mut lines,"c   Open Chat with the current draft. Nothing is sent.","section") }
+        panel_line(mut lines,"")
+        if setup.pin == lean_pin() {
+            panel_line(mut lines,"Install Lean for Prover from your shell.","section")
+            panel_line(mut lines,"   prover setup --install-lean","label")
+            panel_line(mut lines,"Add --local to try a model running on this computer.","subtle")
+        } else if release_pin(setup.pin) {
+            if !setup.elan { panel_line(mut lines,"Install Lean and Elan   https://lean-lang.org/install/","section") }
+            panel_line(mut lines,"Run this in a shell with Elan on PATH.","section")
+            panel_line(mut lines,"   elan toolchain install ${setup.pin}","label")
+        } else if setup.pin.is_empty() { panel_line(mut lines,setup.blocked,"failed") }
+        else { panel_field(mut lines,"   Toolchain",setup.pin) }
+        panel_line(mut lines,"Reopen prover and press v here to test Lean.","section")
+        panel_line(mut lines,"")
+    }
+    show_checker_test(mut lines,view,ui.tick)
+    panel_line(mut lines,"")
+    panel_line(mut lines,"Local toolchain","section")
+    if !setup.project.is_empty() { panel_field(mut lines,"Lake project",setup.project) }
+    panel_field(mut lines,"Project pin",setup.pin)
+    for (label,path) in [("Lean",setup.lean.clone()),("Lake",setup.lake.clone())] {
+        if path.is_empty() { panel_field(mut lines,label,"missing from PATH","failed") }
+        else { panel_field(mut lines,label,path) }
+    }
+    let mathlib = if setup.mathlib { "local build found" } else { "no local build found" }
+    if t.opts.standard && (ui.prompt.file.name.is_empty() || view.standard) {
+        panel_field(mut lines,"Library","Lean standard library")
+    } else {
+        panel_field(mut lines,"Mathlib",mathlib,"subtle")
+        if !setup.mathlib && ui.prompt.file.name.is_empty() {
+            panel_line(mut lines,"Use prover --stdlib for goals that only need Lean and Std.","section")
+        }
+    }
+    panel_field(mut lines,"Replay",setup.profile)
+    panel_field(mut lines,"Isolation",setup.sandbox)
+    panel_line(mut lines,"")
+    if !ui.prompt.file.name.is_empty() {
+        panel_line(mut lines,"File preview   ·   no model calls","section")
+        panel_field(mut lines,"Source",ui.prompt.file.name)
+        panel_field(mut lines,"Reference",ui.prompt.file.other)
+        return lines
+    }
+    panel_line(mut lines,"Session  ·  ${ui.prompt.mode}","section")
+    panel_field(mut lines,"Route",prompt_route(ui,t))
+    let online = if t.opts.offline { "offline" } else { "online allowed" }
+    let recording = if t.opts.record { "recording" } else { "no recording" }
+    panel_field(mut lines,"Policy","$online  ·  $recording")
+    let worker = if t.workers == 1 { "worker" } else { "workers" }
+    panel_field(mut lines,"Proofs","${t.solved} of ${t.runs} verified  ·  ${t.workers} $worker  ·  ${ui.queued.len()} queued")
+    panel_field(mut lines,"Usage","${t.calls+usage.calls} calls  ·  ${t.tokens+usage.input+usage.output} tokens${terminal_cost(t,usage)}")
+    panel_field(mut lines,"Directory",ui.prompt.dir,"subtle")
+    lines
+}

@@ -16,12 +16,11 @@ from agent.session_usage import collect_session_usage
 
 
 @pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
+def isolated(tmp_path, monkeypatch, scripted_audit):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PROVER_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("PROVER_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("PROVER_LOGS_DIR", str(tmp_path / "logs"))
-    monkeypatch.setenv("PROVER_SKIP_AXIOM_AUDIT", "1")
     monkeypatch.setenv("PROVER_MODEL", "alias")
     monkeypatch.setenv("PROVER_PROVIDER", "gateway")
     for key in ("PROVER_NO_MODEL", "PROVER_PROVIDERS_PATH", "PROVER_LEMMA_PLAN"):
@@ -102,12 +101,14 @@ def test_automation_cost_is_known():
     }
 
 
-def test_bench_reports_and_resume_keep_unknown_costs(tmp_path, monkeypatch, capsys):
+def test_bench_reports_and_resume_keep_unknown_costs(tmp_path, monkeypatch, capsys, scripted_audit):
     def simulate(statement, **kwargs):
         assert models.provider_for_model("alias").name == "ollama"
         unknown = kwargs["problem_id"] == "a"
+        proof = prover_loop.HEADER + statement + " := by trivial"
         return prover_loop.Result(
-            statement, True, 1, 0.1, model="alias" if unknown else "other", model_calls=1,
+            statement, True, 1, 0.1, proof=proof, check=scripted_audit(statement, proof),
+            model="alias" if unknown else "other", model_calls=1,
             provider=llm.provider_for_run("alias").public_info(),
             pricing_status="unknown_usage" if unknown else "estimated", total_tokens=0 if unknown else 10,
             estimated_cost_usd=None if unknown else 0.01)
@@ -132,6 +133,7 @@ def test_bench_reports_and_resume_keep_unknown_costs(tmp_path, monkeypatch, caps
             assert data["model_calls"] == 2 and data["model"] == "mixed"
             assert data["models"] == ["alias", "other"] and data["provider"]["name"] == "ollama"
             a, b = data["results"]
+            assert a["proved"] and b["proved"]
             assert a["cost_usd"] is None and a["pricing_status"] == "unknown_usage"
             assert b["cost_usd"] == 0.01 and b["pricing_status"] == "estimated"
             assert a["provider"] == b["provider"] == data["provider"]

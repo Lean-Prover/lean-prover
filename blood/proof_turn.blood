@@ -1,0 +1,146 @@
+namespace prover
+
+// Keep repair history in complete request/response pairs. A new pass gets a
+// fresh history, while token accounting and user budgets span every pass.
+priv struct ProofMemory {
+    tried: Set<str>, turns: Vec<std.json.Value> = [], note: str = "", summary: str = "",
+    rounds: u64, extensions: u64 = 0, stalled: u64 = 0, previous: u64 = 1000000,
+    window: u64, full_file: bool, sketches: bool, system: str,
+}
+
+priv fn proof_memory(opts: Options, full_file: bool) -> ProofMemory needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let file_prompt = "Complete the Lean 4 file below. Return only the complete Lean file in a lean code block. Keep all original declarations unchanged. You may add imports and helper theorems. Do not use sorry, admit, native_decide, axioms or executable commands."
+    let sketches = !opts.setup_probe && !full_file && env("PROVER_AUTOMATION") != "0"
+    let system = if opts.setup_probe { "Repair this Lean 4 exercise. Return only one of rfl, decide, simp or omega. No explanation." }
+                 else if full_file { file_prompt } else if sketches { sketch_instructions() } else { proof_instructions() }
+    let window = model_window(opts.route)?
+    let tried = Set.new<str>()
+    let _ = tried.insert("sorry")
+    ProofMemory { tried, full_file, sketches, system, rounds: opts.max_steps,
+                  window: if window == 0 { 196608u64 } else { std.num.min(196608u64, window*21/10) } }
+}
+
+priv fn record_progress(mut m: ProofMemory, rank: u64, step: u64, opts: Options, mut events: Vec<std.json.Value>) {
+    let improving = rank < m.previous
+    m.previous = rank
+    m.stalled = if improving { 0u64 } else { m.stalled+1 }
+    if m.stalled >= 4 {
+        m.stalled = 0
+        m.note.push("\nSeveral attempts have stalled. Start from a different idea, such as induction, a contradiction, a stronger claim or a helper lemma.")
+        events.push(object([("event", string("replan")), ("step", number(step))]))
+    }
+    if opts.adaptive && improving && step == m.rounds && m.extensions < 2 {
+        let before = m.rounds
+        let after = std.num.min(opts.max_steps*4, before*3/2)
+        if after <= before { return }
+        m.extensions += 1
+        m.rounds = after
+        events.push(object([("event", string("extend")), ("from_steps", number(before)), ("to_steps", number(after)),
+                            ("reason", string("fewer errors or open goals on step $step"))]))
+    }
+}
+
+priv fn compact_turns(mut m: ProofMemory, prompt: str, mut events: Vec<std.json.Value>) {
+    let old = m.turns.len()
+    let total = prompt.len() + m.system.len() + m.summary.len()
+    for turn in m.turns { total += text(turn, "content").len()+32 }
+    if old <= 16 && total <= m.window { return }
+    let offset = 0u64
+    while offset+1 < old && (old-offset > 12 || total > m.window) {
+        let first = text(m.turns[offset], "content")
+        let second = text(m.turns[offset+1], "content")
+        total -= first.len()+second.len()+64
+        if m.summary.len() < 1200 {
+            let tactic = excerpt(second.replace("\n", " "), 100)
+            m.summary.push("\nAlready attempted: $tactic")
+        }
+        offset += 2
+    }
+    if offset > 0 {
+        m.turns.drop_front(offset)
+        events.push(object([("event", string("compaction")), ("dropped", number(offset))]))
+    }
+}
+
+priv fn usage_since(before: Budget, after: Budget) -> Budget {
+    Budget { calls: after.calls-before.calls, input: after.input-before.input, output: after.output-before.output,
+             cached: after.cached-before.cached, stored: after.stored-before.stored, cost: after.cost-before.cost,
+             price_known: after.price_known, usage_known: after.usage_known }
+}
+
+priv fn proof_turn(mut m: ProofMemory, p: Project, r: Route, opts: Options, prompt: str, pass: u64,
+                   mut budget: Budget, mut events: Vec<std.json.Value>, signals: RunSignals, writer: McpWriter) -> Option<str> needs { Runtime } fails { Problem } {
+    let question = "$prompt\n${m.note}"
+    compact_turns(mut m, question, mut events)
+    question.push(m.summary)
+    let reserved = if m.turns.is_empty() || !opts.reserve_input { question.clone() } else { "${encode(m.turns).encode()}\n$question" }
+    let allowed = allowance(opts, r, budget, reserved, m.system)
+    if !(allowed.stop is .None) { budget.stop = allowed.stop; return .None }
+    let before = budget
+    let step = before.calls+1
+    signals.phase.store(4,.Release)
+    report_progress(opts, signals, writer, "requesting model step $step")
+    events.push(object([("event", string("llm_request")), ("step", number(step)), ("pass", number(pass))]))
+    publish_events(mut events, opts, signals)
+    let raw = try {
+        let cap: Option<u64> = if opts.setup_probe { .Some(512) } else { allowed.ceiling }
+        complete_at(p.dir, p.timeout, r, question, mut budget, m.system, cap, m.turns, retryable_completion(opts), signals)?
+    } catch {
+        Problem { message } => {
+            count_progress(signals, usage_since(before, budget))
+            if !events.is_empty() && text(events[0], "event") == "start" && signals.stop.load(.Acquire) == 0 {
+                log_proof_failure(events[0], p.root, r.model, step, message) ?? ()
+            }
+            events.push(merged(object([("event", string("llm_error")), ("step", number(step)), ("pass", number(pass)), ("error", string(message))]),
+                               usage_fields(opts, usage_since(before, budget))))
+            fail problem(message)
+        },
+    }
+    count_progress(signals, usage_since(before, budget))
+    signals.phase.store(5,.Release)
+    let response = if m.full_file { try file_reply(raw) } else { try extract_tactics(raw, m.sketches) }
+    let body = ""
+    m.note = ""
+    let duplicate = false
+    match response {
+        .Ok(code) => {
+            if opts.setup_probe && !probe_tactic(code) {
+                m.note = "That answer was outside the allowed set. Reply with just rfl, decide, simp or omega."
+            } else if !m.tried.insert(code.clone()) {
+                duplicate = true
+                m.note = "This exact attempt has already been tried. Change the strategy or use smaller steps."
+            } else { body = code.clone() }
+        },
+        .Err(e) => { m.note = "The previous reply was rejected. ${e.message}. Return one Lean code block." },
+    }
+    m.turns.push(chat_message("user", question))
+    // Preserve the answer, excluding any private reasoning before it.
+    m.turns.push(chat_message("assistant", if body.is_empty() { excerpt(lean_reply(raw), 2000) } else { body.clone() }))
+    let result = object([("event", string("llm_response")), ("step", number(step)), ("pass", number(pass)),
+                         ("body", string(body)), ("accepted", boolean(!body.is_empty()))])
+    events.push(merged(result, usage_fields(opts, usage_since(before, budget))))
+    publish_events(mut events, opts, signals)
+    if body.is_empty() {
+        events.push(object([("event", string("rejected")), ("step", number(step)), ("pass", number(pass)),
+                            ("duplicate", boolean(duplicate)), ("error", string(m.note))]))
+        return .None
+    }
+    .Some(move body)
+}
+
+test "adaptive search makes two bounded extensions and requests a replan after four stalls" {
+    let opts = Options { adaptive: true, max_steps: 4 }
+    let m = ProofMemory { tried: Set.new<str>(), window: 1000, full_file: false, sketches: true, system: "", rounds: 4 }
+    let events: Vec<std.json.Value> = []
+    record_progress(mut m, 4, 4, opts, mut events)
+    record_progress(mut m, 3, 6, opts, mut events)
+    record_progress(mut m, 2, 9, opts, mut events)
+    assert m.rounds == 9 && events.len() == 2
+    for i in 1..5 { record_progress(mut m, 2, i, opts, mut events) }
+    assert events.len() == 3 && text(events[2], "event") == "replan"
+    m.turns = [chat_message("user", "x".repeat(900)), chat_message("assistant", "simp"),
+               chat_message("user", "try again"), chat_message("assistant", "rfl")]
+    compact_turns(mut m, "theorem t : True", mut events)
+    assert m.turns.len() == 2 && m.summary.contains("simp")
+    assert count(events[3], "dropped") == 2
+}

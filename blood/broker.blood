@@ -1,0 +1,68 @@
+namespace prover
+
+priv fn trusted_project(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let path = "${configuration()}/trust.json"
+    if exists("$path.pending") { return false }
+    let trusted = (std.sys.Env.var_non_empty("PROVER_TRUST") ?? "always") == "always"
+    if !exists(path) { return trusted }
+    let store = json_document(path)?
+    if count(store, "version") != 1 || store.len() != 2 { return false }
+    let longest = 0u64
+    let seen = Set.new<str>()
+    for row in elements(field(store, "decisions"))? {
+        let dir = text(row, "path")
+        let decision = text(row, "decision")
+        if !std.path.is_abs(dir) || row.len() != 2 || !seen.insert(dir.clone()) ||
+           (decision != "trusted" && decision != "untrusted") { return false }
+        if (root == dir || dir == "/" || root.starts_with("$dir/")) && dir.len() > longest {
+            trusted = decision == "trusted"
+            longest = dir.len()
+        }
+    }
+    trusted
+}
+
+priv fn script_allowed(root: str, name: str, args: std.json.Value) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if name == "workflow" || name == "code_mode" || name == "build_project" || name == "compare_challenge" || flag(args, "write") {
+        fail problem("nested workflows, builds and writes are disabled")
+    }
+    if name == "problems" || env("PROVER_SANDBOX").trim().lower() == "strict" { return }
+    let restricted = name == "loogle_search" || flag(args, "use_model") || name == "benchmark_score" || name == "formalize" || !trusted_project(root)?
+    for key in ["source", "statement", "lean_code", "proof"] {
+        if has_key(args, key) { restricted = true }
+    }
+    if name == "find_lemmas" && text(args, "query").split_whitespace().len() > 1 { restricted = true }
+    if name == "try_proofs" && has_key(args, "proofs") {
+        let simple: Vec<str> = ["rfl", "simp", "simp_all", "omega", "grind", "aesop", "assumption",
+                                "decide", "trivial", "ring", "linarith", "nlinarith", "exact?"]
+        for proof in decode<Vec<str>>(field(args, "proofs"))? {
+            if !simple.contains(proof) { restricted = true }
+        }
+    }
+    if restricted { fail problem("$name requires PROVER_SANDBOX=strict for this Code Mode call") }
+}
+
+priv fn code_mode(source: str, root: str, access: Options, signals: RunSignals, writer: McpWriter)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let program = parse_script(source)?
+    let previous: Vec<std.json.Value> = []
+    let trace: Vec<std.json.Value> = []
+    let start = std.sys.Clock.now()
+    loop {
+        if elapsed(start) > 300.0 { fail problem("script exceeded its time budget") }
+        try {
+            let value = evaluate_script(program, previous)?
+            return object([("value", value), ("trace", array(move trace))])
+        } catch {
+            NeedTool { name, args } => {
+                script_allowed(root, name, args)?
+                let result = operate(name, args, root, Options { direct: false, ..access.clone() }, signals, writer)?
+                if has_key(result, "error") { fail problem("$name: ${text(result, "error")}") }
+                let _ = script_size(result)?
+                trace.push(object([("name", string(name)), ("outcome", field(result, "outcome")), ("ok", field(result, "ok"))]))
+                previous.push(move result)
+            },
+            _ => ?
+        }
+    }
+}

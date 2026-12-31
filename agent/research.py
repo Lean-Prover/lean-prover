@@ -15,8 +15,12 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from . import lean, llm, retrieval, sdk
+from .check import verified_reply
 from .cli.bench import _atomic_write_text
+from .disprove import is_refuted
 from .operations import digest
+from .provider_config import models_disabled
+from .validate import matches_proof, validation_source
 
 
 def add_commands(sub) -> None:
@@ -125,6 +129,19 @@ def _conjuncts(task):
     return [f"{head[1]} {head[2]}_part{i}{head[3]} : {part}" for i, part in enumerate(parts, 1)]
 
 
+def _replay(statement, source, stopped):
+    """Trust only fresh, consistent evidence from this process for the supplied text."""
+    reply = sdk.call("validate_proof", {"statement": statement, "lean_code": source}, cancelled=stopped)
+    result = reply.get("result")
+    if (reply.get("ok") is True and isinstance(result, dict)
+            and result.get("ok") is True and result.get("verified") is True
+            and result.get("input_sha256") == digest(source)
+            and result.get("statement_sha256") == digest(statement)
+            and matches_proof(statement, validation_source(source), result.get("check"))):
+        return result["check"]
+    return None
+
+
 def _combine(task, by_id, stopped):
     """Reassemble only the tactic bodies. Lean judges the original reviewed statement."""
     from .prover_loop import HEADER
@@ -140,10 +157,10 @@ def _combine(task, by_id, stopped):
     for tactic in reversed(tactics):
         proof = "constructor\n· " + textwrap.indent(tactic, "  ").lstrip() + "\n· " + textwrap.indent(proof, "  ").lstrip()
     source = HEADER + lean.split_signature(task["statement"]) + "\n" + textwrap.indent(proof, "  ") + "\n"
-    checked = sdk.call("validate_proof", {"statement": task["statement"], "lean_code": source}, cancelled=stopped)
-    if not checked["ok"] or not checked["result"]["ok"]:
-        return {"status": "unresolved", "error": checked.get("error") or "combined proof failed verification"}
-    return {"status": "verified", "proof": source, "check": checked["result"]}
+    check = _replay(task["statement"].strip(), source, stopped)
+    if not check:
+        return {"status": "unresolved", "error": "combined proof failed verification"}
+    return {"status": "verified", "proof": source, "check": check}
 
 
 def tasks_for(source: Path, *, decompose=False) -> list[dict]:
@@ -264,6 +281,8 @@ def _run(task, args, cached, stopped, progress):
         reply = sdk.call(name, values, cancelled=stopped, progress=progress)
         if not reply["ok"]:
             raise ValueError(reply["error"])
+        if name == "review_patch" and not isinstance(reply["result"].get("check"), dict):
+            raise ValueError("review_patch returned no check")
         return reply["result"]
 
     if path := task.get("path"):
@@ -293,24 +312,46 @@ def _run(task, args, cached, stopped, progress):
         elif proposal and proposal.get("source"):
             result = call("review_patch", path=path, source=proposal["source"], base_sha256=task["path_sha256"])
             report = result["check"]
+        elif task.get("against"):
+            report = call("check_file", path=path, against=task["against"])
         else:
-            report = call("check_file", path=path, **({"against": task["against"]} if "against" in task else {}))
+            snapshot = _file(path).read_bytes().decode()
+            report = call("review_patch", path=path, source=snapshot, base_sha256=task["path_sha256"])["check"]
         for key in ("path", "against"):
             if key in task and digest(_file(task[key]).read_bytes().decode()) != task[key + "_sha256"]:
                 raise ValueError("source changed during project run")
-        return {"status": "verified" if report["ok"] else "unresolved", "check": report, **usage,
+        checked = digest(proposal["source"]) if proposal and proposal.get("source") else task["path_sha256"]
+        verified = verified_reply(report, checked, task.get("against_sha256", task["path_sha256"]))
+        return {"status": "verified" if verified else "unresolved", "check": report, **usage,
                 **({"candidate": proposal, "resumed": resumed} if proposal else {})}
-    statement = task["statement"]
-    # Checkpoints are user-editable. A cached proof must pass Lean again.
+    statement = task["statement"].strip()
+    # A checkpoint supplies candidate text only. Even a positive saved result needs replay.
     if cached.get("revision") == task["revision"] and isinstance(cached.get("proof"), str) and cached["proof"]:
-        checked = sdk.call("validate_proof", {"statement": statement, "lean_code": cached["proof"]}, cancelled=stopped)
-        if checked["ok"] and checked["result"]["ok"]:
-            return {"status": "verified", "proof": cached["proof"], "resumed": True}
+        check = _replay(statement, cached["proof"], stopped)
+        if check:
+            return {"status": "verified", "proof": cached["proof"], "check": check, "resumed": True}
+        if stopped():
+            return {"status": "cancelled"}
     result = call("prove_theorem", statement=statement, statement_sha256=task["statement_sha256"],
-                  hint=task.get("hint", ""), max_steps=args.max_steps, use_model=os.getenv("PROVER_NO_MODEL") != "1")
-    return {"status": result["outcome"], **{k: result[k] for k in
-            ("proof", "steps", "tokens", "cost_usd", "counterexample", "open_goals", "session", "error",
-             "model", "provider", "model_calls", "pricing_status", "termination") if k in result}}
+                  hint=task.get("hint", ""), max_steps=args.max_steps, use_model=not models_disabled())
+    payload = {k: result[k] for k in ("steps", "tokens", "cost_usd", "open_goals", "session", "error",
+                                      "model", "provider", "model_calls", "pricing_status", "termination") if k in result}
+    status = result.get("outcome")
+    if status in {"unresolved", "error", "cancelled", "timed_out", "unavailable", "rejected"}:
+        return {"status": status, **payload}
+    if (result.get("statement_sha256") == task["statement_sha256"] and result.get("statement") == statement
+            and not result.get("error")):
+        check = result.get("check")
+        if (status == "verified" and result.get("proved") is True and result.get("verified") is True
+                and not result.get("refutation_check") and matches_proof(statement, result.get("proof"), check)
+                and check["spec_sha256"] == result.get("reference_sha256")):
+            return {"status": status, "proof": result["proof"], "check": check, **payload}
+        refutation = result.get("refutation_check")
+        if (status == "refuted" and result.get("proved") is False and result.get("verified") is False
+                and not result.get("proof") and is_refuted(statement, refutation)
+                and result.get("reference_sha256") == refutation["original_sha256"]):
+            return {"status": status, "counterexample": refutation, **payload}
+    return {**payload, "status": "unresolved", "error": "missing or inconsistent theorem evidence"}
 
 
 def _control(path, by_id):
@@ -333,7 +374,7 @@ def command(args: argparse.Namespace) -> int:
         raise ValueError("use a new .jsonl file for exported traces")
     if args.seconds < 1 or not 1 <= args.max_steps <= 1000:
         raise ValueError("expected positive seconds and 1 to 1000 steps")
-    if args.use_model and (not args.fill or os.getenv("PROVER_NO_MODEL") == "1"):
+    if args.use_model and (not args.fill or models_disabled()):
         raise ValueError("--use-model requires --fill without --no-model")
     limits = (args.max_model_calls, args.token_budget, args.cost_budget_usd)
     metered = args.reserve_input or any(limit is not None for limit in limits)

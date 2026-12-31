@@ -215,7 +215,7 @@ def test_coding_review_tools_share_workspace_policy(monkeypatch, project):
 
 
 @pytest.mark.parametrize(("outcome", "reported"), [
-    ({"refutation": {"values": [["n", 2]]}}, "REFUTED\n\ncounterexample n = 2"),
+    ({"refutation": {"values": [["n", 2]]}}, "UNRESOLVED after 1 step"),
     ({"error": "Lean missing"}, "error: Lean missing"),
     ({"open_goals": "⊢ False"}, "UNRESOLVED after 1 step\n\n⊢ False"),
 ])

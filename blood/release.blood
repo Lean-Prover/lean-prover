@@ -1,0 +1,82 @@
+namespace prover
+
+priv struct ReleaseEntry { path: str, sha256: str }
+priv struct NativeRelease { version: str, manifest: str, id: str, entries: Vec<ReleaseEntry> }
+
+priv fn bundle_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 || path.starts_with("/") || path.ends_with("/") { return false }
+    let parts = path.split("/")
+    let trees: Vec<str> = ["agent", "benchmark", "blood", "data", "lean", "notices"]
+    if path != "bin/prover" && path != "README.md" && (parts.len() < 2 || !trees.contains(parts[0])) { return false }
+    for part in parts {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 46 && b != 95 && b != 45 { return false }
+        }
+    }
+    true
+}
+
+priv fn release_manifest(raw: str, pin: str, version: str) -> NativeRelease fails { Problem } {
+    let id = digest(raw)
+    if !pin.is_empty() && id != pin.lower() { fail problem("release manifest SHA-256 mismatch") }
+    let lines = raw.lines()
+    if lines.is_empty() || lines.len() > 4097 { fail problem("invalid release manifest") }
+    let tag = lines[0].strip_prefix("lean-prover-blood ") ?? ""
+    if !pin_syntax(tag) { fail problem("invalid native release version") }
+    if !version.is_empty() && tag != version { fail problem("the native release version differs from --version") }
+    let seen = Set.new<str>()
+    let items: Vec<ReleaseEntry> = []
+    for i in 1..lines.len() {
+        let .Ok(pair) = (try lines[i].split_once("  ")) else { fail problem("invalid manifest entry") }
+        if pair.before.len() != 64 || !std.enc.is_lower_hex(pair.before) || !bundle_path(pair.after) ||
+           !seen.insert(pair.after.clone()) { fail problem("invalid or repeated release path on line ${i+1}") }
+        items.push(ReleaseEntry { path: pair.after.clone(), sha256: pair.before.clone() })
+    }
+    for required in ["bin/prover", "agent/leantools/ProverTool.lean", "benchmark/problems.json",
+                     "blood/templates.json", "lean/lean-toolchain", "lean/lakefile.toml"] {
+        if !seen.contains(required) { fail problem("missing $required from native release") }
+    }
+    NativeRelease { version: tag, manifest: raw.clone(), id, entries: items }
+}
+
+priv fn release_files(src: str, release: NativeRelease, dest: str = "") needs { std.sys.Fs } fails { Problem } {
+    let size = 0u64
+    for item in release.entries {
+        let path = "$src/${item.path}"
+        if absolute(path)? != path { fail problem("unexpected link in native release") }
+        let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 134217728)) else {
+            fail problem("cannot read release file ${item.path}")
+        }
+        size += bytes.len()
+        if size > 536870912 { fail problem("native release exceeds 512 MiB") }
+        if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != item.sha256 {
+            fail problem("release file SHA-256 mismatch for ${item.path}")
+        }
+        if item.path == "bin/prover" && (bytes.len() < 20 || std.enc.hex_str(bytes.view_range(0, 6)) != "7f454c460201") {
+            fail problem("expected a native 64-bit Linux executable")
+        }
+        if dest.is_empty() { continue }
+        let target = "$dest/${item.path}"
+        mkdir(parent(target))?
+        let executable = item.path == "bin/prover" || item.path == "benchmark/finetune_lora.sh"
+        let mode = if executable { 493u32 } else { 420u32 }
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, mode)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+        } catch { std.sys.IoError { .. } => fail problem("could not stage ${item.path}") }
+    }
+    if !dest.is_empty() { write_mode("$dest/BLOOD-RELEASE", release.manifest, 420)? }
+}
+
+test "native releases allow only relative bundle paths and reject a wrong manifest pin" {
+    for path in ["README.md", "bin/prover", "agent/leantools/ProverTool.lean", "benchmark/sets/core.toml"] {
+        assert bundle_path(path)
+    }
+    for path in ["", "/bin/prover", "bin/other", "agent/../file", "lean/.config", "data//x", "data/ab\ncd"] {
+        assert !bundle_path(path)
+    }
+    assert (try release_manifest("lean-prover-blood 1.0\n", "wrong", "")).is_err()
+}

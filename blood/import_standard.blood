@@ -1,0 +1,221 @@
+// Import local Lean sources without copying any of the target proofs.
+namespace prover
+
+// Keep offsets and newlines intact while ignoring comments and string literals.
+// Tokens already account for nested Lean comments and escaped quotes.
+priv fn visible_lean(source: str) -> str {
+    let result = ""
+    let pos = 0u64
+    for t in tokens(source) {
+        if t.word.starts_with("\"") { continue }
+        if pos < t.start {
+            for i in pos..t.start { result.push(if source.byte(i) == 10 { "\n" } else { " " }) }
+        }
+        result.push(t.word)
+        pos = t.stop
+    }
+    if pos < source.len() {
+        for i in pos..source.len() { result.push(if source.byte(i) == 10 { "\n" } else { " " }) }
+    }
+    result
+}
+
+priv fn putnam_id(id: str) -> bool {
+    if id.len() < 14 || !id.starts_with("putnam_") || id.byte(11) != 95 ||
+       (id.byte(12) != 97 && id.byte(12) != 98) { return false }
+    for i in 7..11 { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    for i in 13..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    true
+}
+
+// In PutnamBench the answer following an unfinished abbrev is part of the
+// statement. Replace only that expression, never the theorem proof.
+priv fn putnam_answers(source: str) -> str {
+    let rows = source.split("\n")
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows[i].trim_end()
+        if row.starts_with("abbrev putnam_") { row = "noncomputable $row" }
+        i += 1
+        if row.ends_with(":=") && i < rows.len() && rows[i].trim() == "sorry" {
+            row.push(" sorry")
+            i += 1
+        }
+        if row.ends_with("sorry") && i < rows.len() && rows[i].trim_start().starts_with("--") {
+            let stem = row[0..row.len()-5].trim_end()
+            let answer = (rows[i].trim_start().strip_prefix("--") ?? "").trim()
+            if stem.ends_with(":=") && !answer.is_empty() { row = "$stem $answer"; i += 1 }
+        }
+        out.push(move row)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn import_signature(source: str, name: str) -> str fails { Problem } {
+    let words = tokens(source)
+    if words.len() < 3 || words[0].word != "theorem" || words[1].word != name { fail problem("cannot parse theorem name") }
+    let end = 0u64
+    for i in 2..words.len() {
+        if words[i].depth != 0 || words[i].word != ":=" { continue }
+        end = words[i].start
+        let next = if i+1 < words.len() && words[i+1].word == "by" { i+2 } else { i+1 }
+        if next < words.len() && words[next].word == "sorry" { break }
+    }
+    if end == 0 { fail problem("theorem signature missing ':='") }
+    let offset = words[1].start
+    "${source[0..offset]}prover_${source[offset..end].trim_end()} := by\n  sorry"
+}
+
+priv struct ImportSource { kind: str, split: str = "test", folder: str = "" }
+
+priv fn parse_import(source: str, context: ImportSource) -> std.json.Value fails { Problem } {
+    let ImportSource { kind, split, folder } = context
+    let formal = kind == "formalqual"
+    let putnam = kind == "putnam"
+    let raw = source.replace("\r\n", "\n")
+    let lines = raw.split("\n")
+    let visible = visible_lean(raw).split("\n")
+    let at = lines.len()
+    let name = ""
+    for i in 0..lines.len() {
+        let row = visible[i].trim()
+        if !row.starts_with("theorem ") { continue }
+        let words = tokens(row)
+        if words.len() < 2 { fail problem("missing theorem name") }
+        if formal && words[1].word != "MainTheorem" { continue }
+        if at != lines.len() { fail problem("expected exactly one target theorem") }
+        name = words[1].word.clone()
+        at = i
+    }
+    if at == lines.len() { fail problem(if formal { "expected exactly one MainTheorem" } else { "expected exactly one theorem" }) }
+    if !simple_name("prover_$name") || (putnam && !putnam_id(name)) { fail problem("unexpected theorem name $name") }
+    let before: Vec<str> = []
+    for i in 0..at {
+        let row = visible[i].trim()
+        if row.starts_with("import ") { continue }
+        if formal {
+            if !before.is_empty() || !lines[i].trim().is_empty() { before.push(lines[i].trim_end()) }
+            continue
+        }
+        if putnam {
+            if row.starts_with("lemma ") || row.starts_with("example ") { fail problem("unexpected declaration before theorem") }
+            if row.len() >= 2 && row.byte(0) == 35 && std.text.is_ascii_lower(row.byte(1)) { continue }
+        }
+        if row.is_empty() && !(putnam && lines[i].trim_start().starts_with("--")) { continue }
+        before.push(if putnam { lines[i].trim_end() } else { lines[i].trim() })
+    }
+    let preamble = std.text.join(before, "\n").trim_end()
+    if putnam {
+        let filled: Vec<str> = []
+        for line in putnam_answers(preamble).lines() {
+            if !line.trim_start().starts_with("--") { filled.push(line.clone()) }
+        }
+        preamble = std.text.join(filled, "\n")
+    }
+    let part = std.text.join([lines[i].trim_end() for i in at..lines.len()], "\n")
+    let signature = import_signature(part, name)?
+    let statement = if preamble.is_empty() { signature.clone() } else { "$preamble\n\n$signature" }
+    let id = if formal { "formalqual_$folder" } else if putnam { name.clone() } else { "minif2f_$name" }
+    let level = if formal { "formalqual" } else if putnam { "putnam_${name[7..11]}" } else { "minif2f_$split" }
+    let label = if formal { "formalqualbench" } else if putnam { "putnambench" } else { "minif2f" }
+    object([("id", string(id)), ("difficulty", string(level)), ("statement", string(statement)),
+            ("source", string(label)), ("source_name", string(if formal { folder.clone() } else { name.clone() }))])
+}
+
+priv fn import_paths(root: str, kind: str, split: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let subdir = match kind {
+        "minif2f" => if split == "test" { "MiniF2F/Test" } else { "MiniF2F/Valid" },
+        "putnam" => "lean4/src",
+        "formalqual" => "FormalQualBench",
+        _ => fail problem("expected minif2f, putnam or formalqual"),
+    }
+    let dir = within_workspace(root, subdir)?
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail problem("expected directory $dir") }
+    let paths: Vec<str> = []
+    for file in entries {
+        let path = "$dir/${file.name}"
+        if kind == "formalqual" {
+            if file.kind is .Dir && exists("$path/Main.lean") { paths.push(within_workspace(root, "$path/Main.lean")?) }
+        } else if file.kind is .File && file.name.ends_with(".lean") {
+            if kind == "putnam" && !putnam_id(file.name.strip_suffix(".lean") ?? "") { continue }
+            paths.push(path.clone())
+        }
+    }
+    if paths.is_empty() && kind != "minif2f" { fail problem("no $kind problems found in $dir") }
+    paths.sort()
+    paths
+}
+
+priv fn import_standard(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let kind = cli.args[0]
+    let root = absolute(opt(cli, "src"))?
+    let split = opt(cli, "split", "test")
+    if has(cli, "split") && (kind != "minif2f" || (split != "test" && split != "valid")) {
+        fail problem("--split is test or valid and only applies to minif2f")
+    }
+    let paths = import_paths(root, kind, split)?
+    let limit = if has(cli, "limit") {
+        let cap: Option<u64> = try std.num.parse_u64(opt(cli, "limit"))
+        let .Some(n) = cap else { fail problem("invalid problem limit") }
+        std.num.min(n, paths.len())
+    } else { paths.len() }
+    let seconds = numeric(cli, "timeout", 180)?
+    let jobs = numeric(cli, "parallel", 1, 3)?
+    let file = if kind == "minif2f" { "minif2f_$split.json" } else { "$kind.json" }
+    let dest = opt(cli, "dest", "benchmark/$file")
+    let rows: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    for i in 0..limit {
+        let path = paths[i]
+        may_read(root, path)?
+        distinct_paths(path, dest)?
+        let folder = std.path.file_name(parent(path)) ?? ""
+        let context = ImportSource { kind: kind.clone(), split: split.clone(), folder }
+        let row = try { parse_import(read(path)?, context)? } catch {
+            Problem { message } => fail problem("$path: $message"),
+        }
+        if !seen.insert(text(row, "id")) { fail problem("duplicate input theorem: ${text(row, "id")}") }
+        rows.push(move row)
+    }
+    put_line("parsed ${rows.len()} problems ($kind)")?
+    if has(cli, "verify") && !rows.is_empty() {
+        let lean = if has(cli, "lean-dir") { absolute(opt(cli, "lean-dir"))? } else { bundled()? }
+        if !trusted_project(root)? || !trusted_project(lean)? { fail problem("verification requires trusted local sources") }
+        rows = verify_imports(rows, lean, seconds, jobs)?
+        let failed = [text(row, "id") for row in rows if !flag(row, "compiles")]
+        put_line("compile check: ${rows.len()-failed.len()}/${rows.len()} type-check on our Mathlib")?
+        if !failed.is_empty() {
+            let shown = failed.slice(0, std.num.min(failed.len(), 10u64))
+            put_line("non-compiling (${failed.len()}): ${std.text.join(shown, ", ")}")?
+        }
+    }
+    data_write(dest, "${encode(rows).encode()}\n")?
+    put_line("wrote $dest")?
+    0
+}
+
+test "MiniF2F preserves the declaration and drops nested comments and original proof" {
+    let source = "import Mathlib\n/-\ntheorem ignored : True := sorry\n/- nested -/\n-/\nopen Real\n\ntheorem demo (x : ℕ) :\n  (let a := x; a = x) := by sorry\nend Example\n"
+    let row = parse_import(source, ImportSource { kind: "minif2f", split: "valid" })?
+    assert text(row, "id") == "minif2f_demo"
+    assert text(row, "statement") == "open Real\n\ntheorem prover_demo (x : ℕ) :\n  (let a := x; a = x) := by\n  sorry"
+    assert (try parse_import("$source\ntheorem next : True := sorry", ImportSource { kind: "minif2f" })).is_err()
+}
+
+test "Putnam answers and set cardinality survive import" {
+    let source = "import Mathlib\nabbrev putnam_1962_a2_solution : ℕ := sorry\n-- 5\n#eval 1\ndef n :=\n  #{i ∈ Finset.range 3 | i < 1}\ntheorem putnam_1962_a2 : n = 1 := sorry"
+    let row = parse_import(source, ImportSource { kind: "putnam" })?
+    let statement = text(row, "statement")
+    assert statement.contains("noncomputable abbrev putnam_1962_a2_solution : ℕ := 5")
+    assert statement.contains("  #{i ∈") && !statement.contains("#eval")
+    assert text(row, "difficulty") == "putnam_1962" && holes(statement).len() == 1
+    assert (try parse_import("theorem bad : True := sorry", ImportSource { kind: "putnam" })).is_err()
+}
+
+test "FormalQualBench keeps the namespace, helpers and docstrings of MainTheorem" {
+    let source = "import Mathlib\n\nnamespace MySet\n/-- A helper. -/\ndef f := 1\n\ntheorem MainTheorem : f = 1 := by rfl\nend MySet"
+    let row = parse_import(source, ImportSource { kind: "formalqual", folder: "MySet" })?
+    assert text(row, "statement") == "namespace MySet\n/-- A helper. -/\ndef f := 1\n\ntheorem prover_MainTheorem : f = 1 := by\n  sorry"
+    assert text(row, "id") == "formalqual_MySet"
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "prover"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "prover.main"
+    ffi: Ffi { symbols: ["chdir"] }
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock, .Net, .Tty, .Scheduler]
+}

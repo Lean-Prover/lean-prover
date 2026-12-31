@@ -1,0 +1,61 @@
+// Saved pins only change display order. Selecting a model remains explicit.
+namespace prover
+
+priv fn pin_key(name: str) -> str {
+    if name == "Models" { "pinned_models" } else { "pinned_sessions" }
+}
+
+priv fn pin_ids(name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    decode<Vec<str>>(field(tui_preferences(),pin_key(name))) ?? []
+}
+
+priv fn pinned_choices(name: str, move items: Vec<Choice>) -> Vec<Choice> needs { std.sys.Fs, std.sys.Env } {
+    let pins = pin_ids(name)
+    let top: Vec<Choice> = []
+    let rest: Vec<Choice> = []
+    for row in move items {
+        if name == "Sessions" { row.pin = "${row.category}/${row.value}" }
+        if !row.pin.is_empty() && pins.contains(row.pin) {
+            row.hint = "Pinned  ${row.hint}"
+            top.push(move row)
+        } else { rest.push(move row) }
+    }
+    top.append_move(move rest)
+    top
+}
+
+priv fn toggle_pin(mut ui: Screen, t: Terminal, row: Choice) needs { Runtime } fails { Problem } {
+    if row.pin.is_empty() { fail problem("select a saved model to pin") }
+    let name = ui.prompt.picker.name.clone()
+    let query = ui.prompt.picker.query.clone()
+    let before = pin_ids(name)
+    let ids = [p.clone() for p in before if p != row.pin]
+    if ids.len() == before.len() {
+        if ids.len() >= 100 { fail problem("unpin an entry first") }
+        ids.push(row.pin.clone())
+    }
+    save_preference(pin_key(name),encode(ids))?
+    open_picker(mut ui,t,name,query)?
+    let rows = select_choices(ui.prompt.picker.items,query)
+    for i in 0..rows.len() {
+        if rows[i].pin == row.pin { ui.prompt.picker.selected = i; break }
+    }
+}
+
+priv fn cycle_profile(mut ui: Screen, mut t: Terminal, reverse: bool)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if t.disabled { fail problem("model access is disabled at launch") }
+    let items = pinned_choices("Models",model_choices()?)
+    let names = [row.pin.clone() for row in items if !row.pin.is_empty()]
+    if names.is_empty() { return open_picker(mut ui,t,"Models")? }
+    let route = if ui.prompt.mode == "Chat" { chat_target(t)? } else { t.opts.route.clone() }
+    let current = if route is .Some(r) { r.model.clone() } else { "" }
+    let index = if reverse { names.len()-1 } else { 0u64 }
+    for i in 0..names.len() {
+        if names[i] == current {
+            index = picker_move(i,names.len(),if reverse { "Up" } else { "Down" })
+            break
+        }
+    }
+    prompt_command(mut ui,mut t,"/model ${names[index]}")?
+}

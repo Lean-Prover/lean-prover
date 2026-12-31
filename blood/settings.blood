@@ -1,0 +1,65 @@
+// Only user configuration may select a provider or a permission mode.
+// Never take a destination from version-controlled project defaults.
+namespace prover
+
+priv fn setting_layers(key: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let layers: Vec<std.json.Value> = []
+    let user = "${configuration()}/settings.json"
+    let workspace = ".prover/settings.json"
+    let repo = std.sys.Env.var_non_empty("PROVER_PROJECT_CONFIG") ?? ".prover.json"
+    let safe_keys: Vec<str> = ["max_steps", "workers", "context_window", "quiet"]
+    let trusted = if exists(workspace) || exists(repo) { trusted_project(absolute(".") ?? "") ?? false } else { false }
+    for path in [workspace, user.clone(), repo.clone()] {
+        if !exists(path) || (path != user && !trusted) || (path == repo && !safe_keys.contains(key)) { continue }
+        let data = config_object(path) ?? .Null
+        let value = field(data, key)
+        if value.is_null() { continue }
+        if path != user && value.is_number() {
+            let limit: u64 = match key { "max_steps" => 1000, "workers" => 64, "context_window" => 2000000, "max_tokens" => 128000, _ => 0 }
+            if (value.as_u64() ?? 10000000) > limit { continue }
+        }
+        layers.push(move value)
+    }
+    layers
+}
+
+priv fn setting(key: str, fallback: u64) -> u64 needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let variable = env("PROVER_${key.upper()}")
+    let cap = if key == "max_tokens" || key == "context_window" { 10000000u64 } else { 10000u64 }
+    if variable == "0" && key == "context_window" { return 0 }
+    if !variable.is_empty() { return natural(variable, key, cap)? }
+    for value in setting_layers(key) {
+        if value.as_u64() is .Some(n) && n <= cap && (n > 0 || key == "context_window") { return n }
+    }
+    fallback
+}
+
+priv fn configured_timeout(variable: str, fallback: u64) -> u64 needs { std.sys.Env } fails { Problem } {
+    let .Some(raw) = std.sys.Env.var_non_empty(variable) else { return fallback }
+    let value = std.num.parse_f64(raw) ?? 0.0
+    if !(value > 0.0 && value <= 86400.0) { fail problem("invalid timeout for $variable") }
+    value.ceil().to_u64()
+}
+
+// Environment and workspace settings continue to win over a profile.
+priv fn model_window(route: Option<Route>) -> u64 needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if route is .Some(r) {
+        let data = config_object("${configuration()}/models.json") ?? .Null
+        for profile in elements(field(data, "profiles")) ?? [] {
+            if text(profile, "name") != r.model { continue }
+            let provider = text(profile, "provider")
+            if !provider.is_empty() && r.name != provider { continue }
+            let value = count(profile, "context_window")
+            if value > 0 && value <= 10000000 { return setting("context_window", value)? }
+        }
+    }
+    setting("context_window", 0)?
+}
+
+priv fn quiet_mode() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !env("PROVER_QUIET").is_empty() { return enabled("PROVER_QUIET") }
+    for value in setting_layers("quiet") {
+        if value.as_bool() is .Some(quiet) { return quiet }
+    }
+    false
+}

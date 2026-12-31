@@ -1,0 +1,148 @@
+// Transport consistency only. The UI can inspect replies from a trusted local
+// invocation. A saved certificate never authorizes a live proof decision.
+namespace prover
+
+priv fn receipt_rows(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() { return .None }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..v.len() { rows.push(v.at(i) ?? .Null) }
+    .Some(move rows)
+}
+
+priv fn receipt_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    checkpoint_json(a) == checkpoint_json(b)
+}
+
+priv fn receipt_without(obj: std.json.Value, omit: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys(obj) {
+        if !omit.contains(key) { out.push(key, field(obj, key)) }
+    }
+    out.finish()
+}
+
+priv fn receipt_environment(check: std.json.Value, cert: std.json.Value) -> bool {
+    let env = field(cert, "environment")
+    let project = field(env, "project_sha256")
+    text(env, "lean") == lean_pin() && sha256_field(project, "lean-toolchain") &&
+        sha256_field(env, "lean_sha256") && sha256_field(env, "helper_sha256") &&
+        sha256_field(env, "options_sha256") &&
+        (!has_key(env, "local_imports_sha256") || sha256_field(env, "local_imports_sha256")) &&
+        keys(project).all({ name => sha256_field(project, name) }) &&
+        (!has_key(check, "environment_sha256") || text(check, "environment_sha256") == digest(checkpoint_json(env)))
+}
+
+// Use only after checking the report. Early v1 writers listed all declarations.
+// Only their intersection with the audited theorems belongs in the success panel.
+priv fn approved_names(cert: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(targets) = receipt_rows(field(cert, "targets")) else { return names }
+    let .Some(theorems) = receipt_rows(field(cert, "theorems")) else { return names }
+    let approved = Set.new<str>()
+    for target in targets { let _ = approved.insert(target.as_str() ?? "") }
+    for row in theorems {
+        let name = text(row, "name")
+        if approved.contains(name) { names.push(name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn bound_evidence(report: std.json.Value, source_hash: str, spec_hash: str) -> bool {
+    let cert = field(report,"certificate")
+    if text(report,"schema") != "lean-prover-report/v1" || text(report,"state") != "verified" ||
+       text(report,"outcome") != "verified" || text(report,"scope") != "theorem" ||
+       !sha256_field(report,"source_sha256") || !sha256_field(report,"spec_sha256") ||
+       !sha256_field(report,"environment_sha256") ||
+       text(report,"source_sha256") != source_hash || text(report,"spec_sha256") != spec_hash ||
+       !field(report,"findings").is_array() || field(report,"findings").len() != 0 ||
+       text(cert,"schema") != "lean-prover/v1" || text(cert,"verdict") != "verified" ||
+       text(cert,"source_sha256") != source_hash || text(cert,"spec_sha256") != spec_hash ||
+       !sha256_field(cert,"declarations_sha256") || !sha256_field(cert,"olean_sha256") ||
+       field(cert,"partial").as_bool() != .Some(false) ||
+       field(report,"replayed").as_bool() != .Some(true) { return false }
+    for key in ["target_matched","audit_ok"] {
+        if field(report,key).as_bool() != .Some(true) || field(cert,key).as_bool() != .Some(true) { return false }
+    }
+    for key in ["verified","ok"] {
+        if has_key(report,key) && field(report,key).as_bool() != .Some(true) { return false }
+    }
+    if has_key(report,"verdict") && text(report,"verdict") != "verified" { return false }
+    for key in ["partial","axioms","allowed_axioms","declarations_sha256"] {
+        if has_key(report,key) && !receipt_equal(field(report,key),field(cert,key)) { return false }
+    }
+    text(cert,"sha256") == receipt_digest(cert) && receipt_environment(report,cert) &&
+        receipt_equal(field(report,"theorems"),field(cert,"theorems")) &&
+        completed_checks(report,cert,"kernel") && audited_targets(report,cert,"theorem")
+}
+
+priv fn sha256_field(item: std.json.Value, key: str) -> bool {
+    let sha = text(item, key)
+    if sha.len() != 64 { return false }
+    for i in 0..64 {
+        if !std.text.is_ascii_hexdigit(sha.byte(i)) || std.text.is_ascii_upper(sha.byte(i)) { return false }
+    }
+    true
+}
+
+// Receipt consistency is separate from replay. The trusted local CLI owns
+// the proof check, and the JSON encoding is shared with that same executable.
+priv fn receipt_digest(cert: std.json.Value) -> str {
+    digest(checkpoint_json(receipt_without(cert, ["sha256", "olean_sha256"])))
+}
+
+priv fn completed_checks(check: std.json.Value, cert: std.json.Value, profile: str) -> bool {
+    if profile != "kernel" || text(cert, "profile") != profile { return false }
+    let .Some(checks) = receipt_rows(field(check, "checkers")) else { return false }
+    let .Some(saved) = receipt_rows(field(cert, "checkers")) else { return false }
+    if checks.len() != saved.len() { return false }
+    let names = Set.new<str>()
+    for i in 0..checks.len() {
+        let current = checks[i]
+        let name = text(current, "name")
+        if (name != "leanchecker" && name != "bubblewrap") || !names.insert(name.clone()) { return false }
+        if text(current, "status") != "passed" || !sha256_field(current, "sha256") { return false }
+        if name == "bubblewrap" && !sha256_field(current, "config_sha256") { return false }
+        if has_key(current, "independent") && field(current, "independent").as_bool() != .Some(false) { return false }
+        if !receipt_equal(receipt_without(current, ["message"]), saved[i]) { return false }
+    }
+    names.contains("leanchecker")
+}
+
+priv fn consistent_names(items: Vec<std.json.Value>) -> bool {
+    let names = Set.new<str>()
+    for item in items {
+        let value = item.as_str() ?? ""
+        if value.trim().is_empty() || !names.insert(value.clone()) { return false }
+    }
+    true
+}
+
+priv fn audited_targets(check: std.json.Value, cert: std.json.Value, scope: str) -> bool {
+    let .Some(targets) = receipt_rows(field(cert, "targets")) else { return false }
+    let .Some(theorems) = receipt_rows(field(check, "theorems")) else { return false }
+    let .Some(allowed) = receipt_rows(field(cert, "allowed_axioms")) else { return false }
+    let .Some(used) = receipt_rows(field(cert, "axioms")) else { return false }
+    // Extra assumptions need separate review outside the default viewer.
+    let standard: Vec<str> = ["propext", "Classical.choice", "Quot.sound"]
+    if !consistent_names(targets) || !consistent_names(allowed) || !consistent_names(used) ||
+       !allowed.all({ a => standard.contains(a.as_str() ?? "") }) ||
+       !used.all({ a => allowed.any({ b => receipt_equal(a,b) }) }) { return false }
+    let names = Set.new<str>()
+    for t in theorems {
+        let name = text(t, "name")
+        let .Some(axioms) = receipt_rows(field(t, "axioms")) else { return false }
+        if name.trim().is_empty() || !names.insert(name.clone()) || (field(t, "line").as_u64() ?? 0) == 0 ||
+           !consistent_names(axioms) || !axioms.all({ a => used.any({ b => receipt_equal(a,b) }) }) { return false }
+    }
+    let expected = [t.clone() for t in targets if names.contains(t.as_str() ?? "")]
+    if expected.is_empty() != (scope == "file") { return false }
+    // Earlier v1 writers only included the full declaration list.
+    if !has_key(cert, "scope") && !has_key(cert, "theorem_targets") && !has_key(check, "theorem_targets") {
+        return true
+    }
+    let .Some(named) = receipt_rows(field(cert, "theorem_targets")) else { return false }
+    text(cert, "scope") == scope && text(check, "scope") == scope && consistent_names(named) &&
+        receipt_equal(field(cert, "theorem_targets"), field(check, "theorem_targets")) &&
+        named.len() == expected.len() && expected.all({ item => named.any({ t => receipt_equal(t,item) }) })
+}

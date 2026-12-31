@@ -1,0 +1,103 @@
+namespace prover
+
+priv fn wire_content(wire: str, item: std.json.Value) -> std.json.Value {
+    let value = chat_content(item)
+    if message_images(item) == 0 { return string(value) }
+    let blocks: Vec<std.json.Value> = []
+    if !value.is_empty() {
+        let kind = if wire == "responses" { "input_text" } else { "text" }
+        blocks.push(object([("type", string(kind)), ("text", string(value))]))
+    }
+    for part in elements(field(item, "content")) ?? [] {
+        if text(part, "type") == "image" { blocks.push(wire_image(wire, part)) }
+    }
+    array(move blocks)
+}
+
+priv fn wire_assistant(wire: str, item: std.json.Value, mut rows: Vec<std.json.Value>) {
+    let value = chat_content(item)
+    let blocks: Vec<std.json.Value> = []
+    if !value.is_empty() {
+        if wire == "responses" { rows.push(chat_message("assistant", value)) }
+        if wire == "anthropic" { blocks.push(chat_text(value)) }
+    }
+    for part in elements(field(item, "content")) ?? [] {
+        if text(part, "type") != "toolCall" { continue }
+        let id = field(part, "id")
+        let name = field(part, "name")
+        let args = field(part, "arguments")
+        if wire == "responses" {
+            rows.push(object([("type", string("function_call")), ("name", name), ("call_id", id),
+                              ("arguments", string(args.encode()))]))
+        } else if wire == "anthropic" {
+            blocks.push(object([("type", string("tool_use")), ("name", name), ("id", id), ("input", args)]))
+        } else {
+            let entry = object([("name", name), ("arguments", string(args.encode()))])
+            blocks.push(object([("type", string("function")), ("id", id), ("function", entry)]))
+        }
+    }
+    if wire == "responses" { return }
+    if wire == "anthropic" {
+        rows.push(object([("role", string("assistant")), ("content", array(move blocks))]))
+    } else if blocks.is_empty() {
+        rows.push(chat_message("assistant", value))
+    } else {
+        rows.push(object([("role", string("assistant")), ("content", optional_string(value)),
+                          ("tool_calls", array(move blocks))]))
+    }
+}
+
+priv fn wire_results(wire: str, replies: Vec<std.json.Value>, mut rows: Vec<std.json.Value>) {
+    let blocks: Vec<std.json.Value> = []
+    for row in replies {
+        let id = field(row, "toolCallId")
+        if wire == "responses" {
+            rows.push(object([("type", string("function_call_output")), ("call_id", id),
+                              ("output", wire_content(wire, row))]))
+        } else if wire == "anthropic" {
+            blocks.push(object([("type", string("tool_result")), ("tool_use_id", id),
+                                ("is_error", boolean(flag(row, "isError"))), ("content", wire_content(wire, row))]))
+        } else {
+            rows.push(object([("role", string("tool")), ("tool_call_id", id), ("content", string(chat_content(row)))]))
+            // Chat Completions accepts images in user messages. Keep them
+            // after the entire sequence of mandatory tool replies.
+            for part in elements(field(row, "content")) ?? [] {
+                if text(part, "type") == "image" {
+                    blocks.push(chat_text("Image from tool call ${text(row, "toolCallId")}"))
+                    blocks.push(wire_image(wire, part))
+                }
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        rows.push(object([("role", string("user")), ("content", array(move blocks))]))
+    }
+}
+
+priv fn chat_payload(wire: str, model: str, system: str, messages: Vec<std.json.Value>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    if wire != "responses" && wire != "anthropic" { rows.push(chat_message("system", system)) }
+    let i = 0u64
+    while i < messages.len() {
+        let role = text(messages[i], "role")
+        if role == "toolResult" {
+            let replies: Vec<std.json.Value> = []
+            while i < messages.len() && text(messages[i], "role") == "toolResult" {
+                replies.push(messages[i].clone())
+                i += 1
+            }
+            wire_results(wire, replies, mut rows)
+            continue
+        }
+        if role == "assistant" { wire_assistant(wire, messages[i], mut rows) }
+        if role == "user" { rows.push(object([("role", string("user")), ("content", wire_content(wire, messages[i]))])) }
+        i += 1
+    }
+    let body = object([("model", string(model)), ("tools", chat_schemas(wire))])
+    let input = array(move rows)
+    if wire == "responses" {
+        return merged(body, object([("instructions", string(system)), ("input", input), ("store", boolean(false))]))
+    }
+    if wire == "anthropic" { return merged(body, object([("system", string(system)), ("messages", input)])) }
+    merged(body, object([("messages", input)]))
+}

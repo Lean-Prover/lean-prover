@@ -1,0 +1,184 @@
+// Interactive labels register only the visible cells of the current layer.
+// No model output or user-provided label is ever interpreted as an action.
+namespace prover
+
+priv struct ClickArea { y: u64, x: u64, width: u64, action: str }
+
+priv fn prompt_layer(ui: Screen) -> str {
+    if ui.prompt.secret.is_some() { return "secret" }
+    if !ui.prompt.inspector.tab.is_empty() { return "inspector" }
+    if !ui.prompt.review.change.patch.is_empty() { return "diff" }
+    if ui.prompt.form.step > 0 { return "form-${ui.prompt.form.step}" }
+    if !ui.prompt.picker.name.is_empty() { return "picker-${ui.prompt.picker.name}" }
+    if !ui.prompt.file.name.is_empty() { return "file" }
+    if ui.focus != .Browse {
+        return match ui.focus {
+            .Providers => "providers", .Discovered => "models", .Models => "profiles",
+            .Prompt => "field", _ => "manager",
+        }
+    }
+    if ui.prompt.leader != 0 { return "leader" }
+    "composer"
+}
+
+priv fn click_area(mut frame: PromptCanvas, y: u64, x: u64, width: u64, action: str) {
+    if !action.is_empty() && width > 0 {
+        frame.actions.push(ClickArea { y,x,width,action:action.clone() })
+    }
+}
+
+priv fn link_label(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64,
+                   tone: str, label: str, action: str) {
+    let w = std.num.min(width,std.text.str_width(label))
+    draw(mut frame,ui,t,y,x,w,tone,label)
+    click_area(mut frame,y,x,w,action)
+}
+
+priv fn prompt_shortcut(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, key: str, title: str, action: str) {
+    let n = std.text.str_width(key)
+    let w = n+1+std.text.str_width(title)
+    if y == 0 || y > ui.rows || x+w-1 > ui.cols { return }
+    draw(mut frame,ui,t,y,x,n,"hotkey",key)
+    draw(mut frame,ui,t,y,x+n+1,w-n-1,"muted",title)
+    click_area(mut frame,y,x,w,action)
+}
+
+priv fn no_lean(ui: Screen) -> bool {
+    let setup = ui.prompt.inspector.setup
+    !setup.blocked.is_empty() && (setup.lean.is_empty() || setup.lake.is_empty())
+}
+
+priv fn checker_badge(ui: Screen) -> (str,str) {
+    let inspector = ui.prompt.inspector
+    match inspector.diagnostic.status {
+        "passed" => ("success","● Lean tested"),
+        "running" => ("accent","◌ Testing Lean"),
+        "failed" => ("error","● Test failed"),
+        "blocked" => ("warn","● Lean blocked"),
+        _ => {
+            if no_lean(ui) { return ("warn","● Lean missing") }
+            if !inspector.setup.blocked.is_empty() { return ("warn","● Check setup") }
+            if inspector.setup.lean.is_empty() { return ("muted","○ Lean setup") }
+            ("body","○ Lean found")
+        },
+    }
+}
+
+priv fn draw_brand(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64) {
+    if ui.cols < 66 || y < 6 {
+        let title = "◆  Lean Prover"
+        draw(mut frame,ui,t,y-1,(ui.cols-std.text.str_width(title))/2+1,std.text.str_width(title),"accent",title)
+        return
+    }
+    let left = ["██","██  ▄█▀█▄  ▀▀█▄ ██▀█▄","██  ██▀▀▀ ▄█▀██ ██ ██","▀█▄ ▀█▄▄▄ ▀█▄██ ██ ██",""]
+    let right = ["","██▀█▄ ██▀▀ ▄█▀█▄ ██  ██ ▄█▀█▄ ██▀▀","██ ██ ██   ██ ██ ██  ██ ██▀▀▀ ██","██▄█▀ ██   ▀█▄█▀  ▀██▀  ▀█▄▄▄ ██","██"]
+    let x = (ui.cols-61)/2+1
+    for i in 0..5u64 {
+        if !left[i].is_empty() { draw(mut frame,ui,t,y-5+i,x,21,"brand",left[i]) }
+        if !right[i].is_empty() { draw(mut frame,ui,t,y-5+i,x+24,34,"body",right[i]) }
+    }
+    draw(mut frame,ui,t,y-2,x+59,2,"link","██")
+}
+
+priv fn draw_home_bar(mut frame: PromptCanvas, ui: Screen, t: Terminal) {
+    let (tone,status) = checker_badge(ui)
+    let y = if ui.rows >= 18 { 2u64 } else { 1u64 }
+    let pad = if ui.cols >= 64 { 3u64 } else { 2u64 }
+    let end = ui.cols-pad+2
+    let lead = if ui.cols >= 64 { "◆  Lean Prover" } else { "◆  Prover" }
+    link_label(mut frame,ui,t,y,pad,16,"bright",lead,"/commands")
+    let w = std.text.str_width(status)
+    link_label(mut frame,ui,t,y,end-w,w,tone,status,"/status")
+    if ui.cols >= 64 {
+        let size = if ui.cols >= 72 { 15u64 } else { 0u64 }
+        if size != 0 { prompt_shortcut(mut frame,ui,t,y,end-w-15,"f1","shortcuts","/help") }
+        let limit = end-w-size-(pad+20)
+        link_label(mut frame,ui,t,y,pad+16,limit,"muted","/  ${ui.prompt.dir}","/sessions")
+    }
+}
+
+priv fn sample_draft(mut ui: Screen) fails { Problem } {
+    let value = match ui.prompt.mode {
+        "Chat" => "Why does rfl prove n + 0 = n for a natural number n?",
+        "Check" => "theorem add_zero_demo (n : Nat) : n + 0 = n := by\n  rfl",
+        _ => "∀ n : Nat, n + 0 = n",
+    }
+    if !ui.line.is_empty() && ui.line != value { stash_prompt(mut ui)? }
+    input_line(mut ui,value)
+    ui.notice = "Example draft   ·   Edit or press Enter"
+}
+
+priv fn draw_home_tools(mut frame: PromptCanvas, ui: Screen, t: Terminal, y: u64, x: u64, width: u64) {
+    if y >= ui.rows { return }
+    let mode = ui.prompt.mode
+    let active = if mode == "Chat" { ui.prompt.chat_route.is_some() } else { t.opts.route.is_some() }
+    let missing = no_lean(ui) && mode != "Chat"
+    if width >= 54 {
+        let label = if mode == "Chat" { "example question" } else if mode == "Check" { "example proof" } else { "example goal" }
+        prompt_shortcut(mut frame,ui,t,y,x+1,"f3",label,"/example")
+        if width >= 66 { prompt_shortcut(mut frame,ui,t,y,x+23,"ctrl+b","problems","/browse") }
+        let action = if mode == "Check" && ui.line.is_empty() { "ctrl+x o" }
+                     else if mode == "Check" { "ctrl+x d" } else if active || t.disabled { "@" } else { "f4" }
+        let title = match action {
+            "f4" => "connect model", "@" => "insert problem", "ctrl+x o" => "open file", _ => "preview",
+        }
+        let command = match action {
+            "f4" => "/connect", "@" => "/problems", "ctrl+x o" => "/open", _ => "/diff",
+        }
+        let w = std.text.str_width(action)+std.text.str_width(title)+1
+        prompt_shortcut(mut frame,ui,t,y,x+width-w-1,action,title,command)
+    } else {
+        prompt_shortcut(mut frame,ui,t,y,x,"f3","example","/example")
+        if width >= 29 { prompt_shortcut(mut frame,ui,t,y,x+width-15,"ctrl+b","problems","/browse") }
+    }
+    if y+2 >= ui.rows-1 { return }
+    let message = if missing { if width < 48 { "/status   Set up Lean" } else { "/status   Set up Lean 4 and Lake" } }
+                  else if mode == "Chat" && t.disabled { "Chat disabled for this run" }
+                  else if mode == "Chat" && !active { "Choose a local or hosted model to chat" }
+                  else if mode == "Chat" { "Chat replies need a separate Lean check" }
+                  else if t.opts.standard { if width >= 48 { "Lean 4  ·  standard library  ·  /status" } else { "Lean 4  ·  Std" } }
+                  else if mode == "Check" { "Checks the submitted theorem locally" }
+                  else { "Type \\forall then Tab for ∀   ·   @ to insert a problem" }
+    let w = std.num.min(std.text.str_width(message),width)
+    let action = if missing { "/status" } else if mode == "Chat" { "/models" } else if t.opts.standard { "/status" } else { "/problems" }
+    link_label(mut frame,ui,t,y+2,x+(width-w)/2,w,if missing { "warn" } else { "muted" },message,action)
+}
+
+// The shortcut sheet and the key dispatcher share one table. Restrict
+// clickable entries to local navigation, without triggering a send or exit.
+priv fn leader_items() -> Vec<(str,str,str)> {
+    [
+        ("m","Models","/models"),("p","Providers","/connect"),("l","Sessions","/sessions"),
+        ("s","Status","/status"),("w","Trace","/trace"),("v","Evidence","/evidence"),
+        ("a","Mode","/mode"),("f","Search","/find"),("g","Timeline","/timeline"),
+        ("k","Fork chat","/fork-chat"),("x","Export","/transcript"),("z","Queue","/queue"),
+        ("t","Theme","/theme"),("d","Diff","/diff"),("b","Sidebar","/sidebar"),
+        ("u","Undo","/undo"),("r","Redo","/redo"),("i","Try tactic","/try"),
+        ("n","New","/new"),("e","Editor","/editor"),("y","Copy","/copy"),
+        ("o","Open file","/open"),("c","Compact","/compact"),("q","Quit","/quit"),
+    ]
+}
+
+priv fn draw_leader(mut frame: PromptCanvas, ui: Screen, t: Terminal) {
+    let width = std.num.min(76u64,ui.cols-2)
+    let cols = if width >= 63 { 4u64 } else if width >= 48 { 3u64 } else { 2u64 }
+    let items = leader_items()
+    let rows = std.num.min(ui.rows-4,(items.len()+cols-1)/cols)
+    let height = rows+4
+    let top = (ui.rows-height)/2+1
+    let left = (ui.cols-width)/2+1
+    let w = (width-2)/cols
+    for i in 0..height { draw(mut frame,ui,t,top+i,left,width,"sidebar","") }
+    draw(mut frame,ui,t,top,left+2,width-8,"label","ctrl+x  Shortcuts")
+    link_label(mut frame,ui,t,top,left+width-5,3,"subtle","esc","close")
+    for i in 0..std.num.min(items.len(),rows*cols) {
+        let (key,title,command) = items[i]
+        let x = left+2+(i%cols)*w
+        let y = top+2+i/cols
+        draw(mut frame,ui,t,y,x,1,"section",key)
+        draw(mut frame,ui,t,y,x+3,w-4,"sidebar",title)
+        if i < 14 { click_area(mut frame,y,x,w-1,command) }
+    }
+    let help = if width >= 50 { "Press a key    ·    1–9 recent sessions    ·    F1 all" } else { "Press a key   ·   F1 all" }
+    draw(mut frame,ui,t,top+height-1,left+2,width-4,"subtle",help)
+}

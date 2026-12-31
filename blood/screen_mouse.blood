@@ -1,0 +1,90 @@
+namespace prover
+
+priv fn pane_width(wanted: u64, terminal: u64) -> u64 {
+    if terminal < 76 { 0 }
+    else { std.num.min(std.num.min(400u64, terminal-40), std.num.max(20u64, wanted)) }
+}
+
+priv fn tui_preferences() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    config_object("${configuration()}/tui.json") ?? .Null
+}
+
+priv fn save_preference(name: str, value: std.json.Value, child: str = "") needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let dir = configuration()
+    let file = "$dir/tui.json"
+    mkdir(dir)?
+    try {
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let existing = config_object(file)?
+        let setting = if child.is_empty() { value.clone() }
+                      else { merged(field(existing,name),object([(child.clone(),value.clone())])) }
+        let updated = merged(existing, object([(name.clone(), setting)]))
+        write_mode(file, "${updated.encode()}\n", 384)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("could not lock the settings directory"),
+        _ => ?
+    }
+}
+
+// SGR mouse sequences are decoded separately from text. A press never
+// triggers a proof. The divider changes persisted width only on release.
+priv fn screen_mouse(mut ui: Screen, mut t: Terminal, seq: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    if !seq.starts_with("[<") || seq.len() < 8 || (!seq.ends_with("M") && !seq.ends_with("m")) { return }
+    let parts = seq[2..seq.len()-1].clone().split(";")
+    if parts.len() != 3 { return }
+    let button = std.num.parse_u64(parts[0]) ?? 1000
+    let x = std.num.parse_u64(parts[1]) ?? 0
+    let y = std.num.parse_u64(parts[2]) ?? 0
+    let width = pane_width(ui.pane, ui.cols)
+    if ui.drag && seq.ends_with("m") {
+        ui.drag = false
+        if ui.resized {
+            save_preference("problem_pane_width", number(ui.pane))?
+            ui.notice = "Problem pane  ${ui.pane} columns"
+        }
+        return
+    }
+    if ui.rows < 9 || x == 0 || y == 0 || x > ui.cols || y > ui.rows || seq.ends_with("m") { return }
+    if ui.drag && button == 32 && width > 0 {
+        ui.pane = pane_width(if x > 2 { x-2 } else { 0 }, ui.cols)
+        ui.resized = true
+        ui.last_press = 0
+        return
+    }
+    if y < 3 || y > ui.rows-4 || ui.focus != .Browse { return }
+    if button == 64 || button == 65 {
+        if width != 0 && x <= width { screen_navigate(mut ui, mut t, if button == 64 { "Up" } else { "Down" }) }
+        else if button == 65 { ui.scroll = ui.scroll.saturating_add(3) }
+        else { ui.scroll -= std.num.min(ui.scroll, 3u64) }
+        return
+    }
+    if button != 0 || width == 0 { return }
+    if x == width+2 {
+        let now = std.sys.Clock.now()
+        ui.drag = true
+        ui.resized = false
+        if ui.last_press != 0 && now >= ui.last_press && now-ui.last_press <= 400000000 {
+            ui.pane = 46
+            ui.resized = true
+            ui.last_press = 0
+        } else { ui.last_press = now }
+    } else if x <= width && y >= 4 {
+        let index = ui.first+y-4
+        if index < ui.visible.len() {
+            t.current = ui.visible[index]
+            screen_detail(mut ui)
+            ui.notice = ""
+        }
+    }
+}
+
+test "problem pane width leaves room for the selected theorem" {
+    assert pane_width(46, 105) == 46
+    assert pane_width(46, 78) == 38
+    assert pane_width(350, 100) == 60
+    assert pane_width(1, 100) == 20
+    assert pane_width(25, 72) == 0
+}

@@ -1,0 +1,143 @@
+namespace prover
+
+priv fn branch_terminal_fixture(record: bool = false) -> Terminal {
+    let t = prompt_test_terminal()
+    t.explicit_route = true
+    t.opts.record = record
+    t.opts.route = .Some(Route { name:"desk",model:"sample",base:"http://localhost:9910/v1",local:true,prefix:"" })
+    t
+}
+
+priv fn branch_reply(mut ui: Screen, mut t: Terminal, question: str, value: str) needs { Runtime } fails { Problem } {
+    submit_text(mut ui,t,question,"Chat")?
+    let job = screen_batch(mut ui,t)
+    let chat = job.chat ?? fail problem("missing chat input")
+    let r = job.options.route ?? fail problem("missing route")
+    remember_user(mut chat,question)
+    let budget = Budget { calls:1,input:10,output:6 }
+    remember_assistant(mut chat,r,ChatTurn { answer:value.clone() },Budget {},budget)
+    store_prompt_chat(mut chat)?
+    finish_prompt_chat(mut ui,mut t,ChatReply { answer:value.clone(),chat:.Some(move chat),budget })
+}
+
+test "chat undo and redo change the visible context and preserve proof history and unrelated drafts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = branch_terminal_fixture()
+            ui.prompt.mode = "Chat"
+            branch_reply(mut ui,mut t,"How do I prove True?","by trivial")?
+            post(mut ui,"Lean 4","keep this proof")
+            new_trace(mut ui.prompt.inspector,"proof","Prove","theorem g : True")
+            t.runs = 1
+            branch_reply(mut ui,mut t,"What about equality?","by rfl")?
+            prompt_press(mut ui,mut t,"unrelated notes\x18u")?
+            assert ui.line == "What about equality?" && ui.prompt.stash[0].line == "unrelated notes"
+            assert ui.prompt.edit.keep == 1 && chat_tactics(ui)? == "trivial" && ui.prompt.clipboard == "by trivial"
+            let frame = screen_frame(mut ui,t)
+            assert frame.contains("keep this proof") && !frame.contains("by rfl")
+            open_picker(mut ui,t,"Timeline")?
+            assert !ui.prompt.picker.items.any({ row => row.title.contains("by rfl") })
+            close_picker(mut ui)
+            prompt_press(mut ui,mut t,"\x18u")?
+            assert ui.prompt.edit.active && ui.prompt.edit.keep == 0 && ui.line == "How do I prove True?"
+            assert (try chat_tactics(ui)).is_err()
+            assert (try change_chat(mut ui,t,"undo")).is_err()
+            prompt_press(mut ui,mut t,"\x18r\x18r")?
+            assert !ui.prompt.edit.active && ui.line.is_empty() && ui.prompt.stash.len() == 1
+            assert ui.prompt.clipboard == "by rfl" && chat_tactics(ui)? == "rfl"
+            assert ui.prompt.inspector.history.len() == 1 && t.runs == 1 && t.calls == 2 && t.tokens == 32
+            assert (try change_chat(mut ui,t,"redo")).is_err()
+            assert !exists("${dir.path()}/chats")
+        }
+    }
+}
+
+test "fork picker restores a previous turn as data and does not transfer it across endpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = prompt_test_screen()
+        let t = branch_terminal_fixture()
+        ui.prompt.mode = "Chat"
+        branch_reply(mut ui,mut t,"/quit","stay here")?
+        branch_reply(mut ui,mut t,"second","not shared")?
+        prompt_press(mut ui,mut t,"/fork\r")?
+        assert ui.prompt.picker.name == "Fork chat" && ui.prompt.picker.items.len() == 3
+        prompt_press(mut ui,mut t,"quit\r")?
+        assert ui.line == "/chat /quit" && !ui.done && ui.prompt.edit.keep == 0 && ui.queued.is_empty()
+        t.opts.route = .Some(Route { name:"other",model:"sample",base:"http://localhost:9911/v1",local:true,prefix:"" })
+        assert (try prompt_press(mut ui,mut t,"\r")).is_err()
+        assert ui.line == "/chat /quit" && !ui.done && ui.queued.is_empty()
+        t = branch_terminal_fixture()
+        prompt_press(mut ui,mut t,"\r")?
+        assert !ui.done && ui.queued.len() == 1 && text(ui.queued[0].problem,"statement") == "/quit"
+        assert ui.queued[0].chat is .Some(c) && c.history.is_empty() && !c.record
+        assert (try change_chat(mut ui,t,"redo")).is_err()
+        let _ = screen_batch(mut ui,t)
+        finish_prompt_chat(mut ui,mut t,ChatReply { error:"cancelled" })
+        assert ui.prompt.edit.active && ui.prompt.chat is .Some(original) && original.history.len() == 4
+        prompt_press(mut ui,mut t,"/redo\r")?
+        assert ui.line == "second" && ui.prompt.edit.keep == 1 && !ui.done
+    }
+}
+
+test "a successful fork is a separate file with only the visible pairs and a return path to its parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = branch_terminal_fixture(true)
+            ui.prompt.mode = "Chat"
+            branch_reply(mut ui,mut t,"One","First answer")?
+            branch_reply(mut ui,mut t,"Two","Only parent")?
+            let parent = ui.prompt.chat.clone() ?? fail problem("missing original")
+            let before = read(parent.path)?
+            prompt_press(mut ui,mut t,"\x18kTwo\r")?
+            assert ui.line == "Two" && prompt_chats()?.len() == 1
+            input_line(mut ui,"")
+            branch_reply(mut ui,mut t,"Replacement","Only child")?
+            let child = ui.prompt.chat.clone() ?? fail problem("missing child")
+            assert prompt_chats()?.len() == 2 && read(parent.path)? == before
+            assert text(child.header,"parent") == parent.name && count(child.header,"parent_turns") == 1
+            assert !read(child.path)?.contains("Only parent") && read(child.path)?.contains("First answer")
+            assert !ui.prompt.edit.active && t.calls == 3 && !ui.prompt.posts.any({ row => row.body == "Only parent" })
+            prompt_press(mut ui,mut t,"/parent\r")?
+            assert ui.prompt.clipboard == "Only parent" && t.calls == 3
+            prompt_press(mut ui,mut t,"/child\r")?
+            assert ui.prompt.clipboard == "Only child" && t.calls == 3
+            let other = prompt_test_screen()
+            named_prompt(mut other,mut t,child.name)?
+            assert other.prompt.chat is .Some(c) && c.history.len() == 4 && chat_content(c.history[1]) == "First answer"
+            relative_chat(mut other,t,true)?
+            assert other.prompt.clipboard == "Only parent" && read(parent.path)? == before
+        }
+    }
+}
+
+test "forking the entire visible chat keeps its endpoint and no-record survives in-memory parent switching" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vars = std.sys.EnvMap.from([("PROVER_CONFIG_DIR",dir.path())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let ui = prompt_test_screen()
+            let t = branch_terminal_fixture()
+            ui.prompt.mode = "Chat"
+            branch_reply(mut ui,mut t,"First","A")?
+            prompt_press(mut ui,mut t,"/fork full\r")?
+            assert ui.line.is_empty() && ui.prompt.edit.active && ui.prompt.edit.keep == 1
+            branch_reply(mut ui,mut t,"Second","B")?
+            assert ui.prompt.chat is .Some(c) && !c.record && c.history.len() == 4 && c.pending.is_empty()
+            relative_chat(mut ui,t,true)?
+            assert ui.prompt.clipboard == "A"
+            relative_chat(mut ui,t,false)?
+            assert ui.prompt.clipboard == "B" && !exists("${dir.path()}/chats")
+            prompt_press(mut ui,mut t,"\x18u\x18n")?
+            assert ui.prompt.chat.is_none() && ui.prompt.relative.is_none() && !ui.prompt.edit.active
+        }
+    }
+}

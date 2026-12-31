@@ -1,0 +1,210 @@
+namespace prover
+
+priv fn prompt_event(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal, key: Key, code: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if code == "Ctrl-L" { ui.prompt.previous = []; return }
+    if code == "Ctrl-D" { screen_stop(mut ui); ui.done = true; return }
+    if code == "TooLong" { fail problem("paste too long") }
+    if !ui.prompt.inspector.tab.is_empty() {
+        if ui.prompt.inspector.tab == "Status" && code == "c" && !t.disabled && !ui.probing && ui.prompt.file.name.is_empty() {
+            set_prompt_mode(mut ui,t,"Chat")?
+            ui.prompt.inspector.tab = ""
+            ui.notice = "Chat draft   ·   Review before sending"
+            return
+        }
+        return inspector_key(mut ui,key,code)?
+    }
+    if !ui.prompt.review.change.patch.is_empty() { diff_key(mut ui.prompt.review,key,code,ui.rows); return }
+    if !ui.prompt.file.name.is_empty() && ui.prompt.picker.name.is_empty() {
+        if code == "Mouse" { return prompt_mouse(mut ui,mut t,key.value)? }
+        return file_event(mut ui,t,code)?
+    }
+    if code == "Mouse" { return prompt_mouse(mut ui,mut t,key.value)? }
+    if !ui.prompt.picker.name.is_empty() { return picker_event(mut ui,mut t,key,code)? }
+    if ui.focus != .Browse { return manager_event(mut ui,mut t,key,code)? }
+    if ui.prompt.leader != 0 {
+        ui.prompt.leader = 0
+        if code.len() == 1 && code.byte(0) >= 49 && code.byte(0) <= 57 {
+            return recent_prompt(mut ui,mut t,code.byte(0).to_u64()-49)?
+        }
+        let command = for (key_name,_,verb) in leader_items() {
+            if key_name == code.lower() { break verb.clone() }
+        } else { "" }
+        if !command.is_empty() { return prompt_command(mut ui,mut t,command)? }
+        if code == "Escape" || code == "Ctrl-X" { return }
+    }
+    if code == "Ctrl-X" { ui.prompt.leader = std.sys.Clock.now()+5000000000; return }
+    if code == "Ctrl-C" {
+        let (start,end) = edit_span(ui)
+        if start != end {
+            let part = ui.line[start..end].clone()
+            terminal_copy(mut ui,part)?
+            ui.prompt.selection = .None
+            return
+        }
+        if ui.line.is_empty() { screen_stop(mut ui); ui.done = true }
+        else { remember_prompt(mut ui,""); ui.notice = "Input cleared" }
+        return
+    }
+    if code == "Ctrl-B" { prompt_switch(mut ui); return }
+    if code == "F1" { return prompt_command(mut ui,mut t,"/help")? }
+    if code == "F3" { return sample_draft(mut ui)? }
+    if code == "F4" { return prompt_command(mut ui,mut t,"/connect")? }
+    if code == "Tab" && expand_symbol(mut ui) { return }
+    if code == "Ctrl-P" { return open_picker(mut ui,t,"Commands")? }
+    if code == "Ctrl-R" { return open_picker(mut ui,t,"History")? }
+    if code == "Ctrl-F" { return open_picker(mut ui,t,"Find")? }
+    if code == "Ctrl-O" { return open_picker(mut ui,t,"Models")? }
+    if code == "Ctrl-T" { return open_picker(mut ui,t,"Themes")? }
+    if code == "F2" || code == "Shift-F2" { return cycle_profile(mut ui,mut t,code == "Shift-F2")? }
+    if code == "Ctrl-G" { return open_picker(mut ui,t,"Timeline")? }
+    if code == "PageUp" || code == "PageDown" { prompt_page(mut ui,code=="PageUp",std.num.max(2u64,ui.rows/2)); return }
+    if code == "End" && ui.line.is_empty() { ui.prompt.offset = 0; return }
+    if code == "Home" && ui.line.is_empty() { ui.prompt.offset = ui.prompt.max_offset; return }
+    if code == "Escape" {
+        if ui.prompt.selection.is_some() { ui.prompt.selection = .None; return }
+        if !prompt_matches(ui,t).is_empty() { ui.prompt.dismissed = true; return }
+        if !ui.active.is_empty() || !ui.queued.is_empty() {
+            if ui.prompt.interrupt != 0 || ui.active.is_empty() { screen_stop(mut ui); ui.prompt.interrupt = 0 }
+            else { ui.prompt.interrupt = std.sys.Clock.now()+5000000000 }
+        } else { ui.prompt.offset = 0; ui.notice = "" }
+        return
+    }
+    if code == "Up" || code == "Down" || code == "Ctrl-N" || code == "Tab" || code == "Shift-Tab" || code == "Enter" {
+        if code == "Enter" && ui.line.starts_with("/") && terminal_builtin(ui.line[1..ui.line.len()]) && ui.prompt.completion == 0 {
+            return prompt_submit(mut hooks,mut ui,mut t)?
+        }
+        let matches = prompt_matches(ui,t)
+        if !matches.is_empty() {
+            let index = std.num.min(ui.prompt.completion,matches.len()-1)
+            let selected = matches[index]
+            if code == "Tab" || code == "Enter" {
+                if mention_start(ui.line) is .Some(start) {
+                    let saved = current_draft(ui)
+                    let prefix = ui.line[0..start].clone()
+                    input_line(mut ui,prefix)
+                    ui.prompt.completion = 0
+                    try { choose_problem(mut ui,mut t,selected)? } catch {
+                        Problem { message } => { restore_draft(mut ui,saved); fail problem(message) },
+                    }
+                    return
+                }
+                if code == "Tab" || (ui.line != selected.value && ui.line != "/" && selected.fill) {
+                    input_line(mut ui, "${selected.value} ")
+                    ui.prompt.completion = 0
+                    return
+                }
+                if ui.line == "/" && index == 0 {
+                    input_line(mut ui,"")
+                    return open_picker(mut ui,t,"Commands")?
+                }
+                // Navigation can open directly. Commands with side effects
+                // must still be reviewed in the draft before execution.
+                let dialogs: Vec<str> = ["/connect","/models","/status","/trace","/evidence","/help","/mode",
+                                         "/theme","/sessions","/problems","/timeline","/find","/history","/queue"]
+                if ui.line != selected.value && dialogs.contains(selected.value) {
+                    let saved = current_draft(ui)
+                    input_line(mut ui,"")
+                    ui.prompt.completion = 0
+                    try { prompt_command(mut ui,mut t,selected.value)? } catch {
+                        Problem { message } => { restore_draft(mut ui,saved); fail problem(message) },
+                    }
+                    return
+                }
+                if ui.line != selected.value {
+                    input_line(mut ui,selected.value)
+                    ui.prompt.completion = 0
+                    return
+                }
+            } else {
+                ui.prompt.completion = picker_move(index,matches.len(),code)
+                return
+            }
+        }
+    }
+    if code == "Tab" || code == "Shift-Tab" { return prompt_cycle(mut ui,t,code=="Shift-Tab")? }
+    if code == "Enter" { return prompt_submit(mut hooks,mut ui,mut t)? }
+    edit_prompt_key(mut ui,key)
+}
+
+// A click selects rows and navigates local controls. Sending a prompt,
+// choosing a provider model and executing commands still require Enter.
+priv fn prompt_mouse(mut ui: Screen, mut t: Terminal, seq: str) needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if !seq.starts_with("[<") || !seq.ends_with("M") || seq.len() < 8 { return }
+    let parts = seq[2..seq.len()-1].clone().split(";")
+    if parts.len() != 3 { return }
+    let btn = std.num.parse_u64(parts[0]) ?? 1000
+    let x = std.num.parse_u64(parts[1]) ?? 0
+    let y = std.num.parse_u64(parts[2]) ?? 0
+    if x == 0 || y == 0 || x > ui.cols || y > ui.rows || ui.cols < 32 || ui.rows < 9 { return }
+    if ui.prompt.layer != prompt_layer(ui) { return }
+    if btn == 0 {
+        for hit in ui.prompt.actions {
+            if hit.y != y || x < hit.x || x >= hit.x+hit.width { continue }
+            let action = hit.action.clone()
+            if ui.prompt.layer == "file" { return file_event(mut ui,t,action)? }
+            if ui.prompt.leader != 0 {
+                ui.prompt.leader = 0
+                if action == "close" { return }
+            }
+            if action == "close" && !ui.prompt.picker.name.is_empty() { close_picker(mut ui); return }
+            if ui.focus != .Browse {
+                if (try action.strip_prefix("select ")) is .Ok(number) {
+                    let i = std.num.parse_u64(number) ?? ui.profiles.len()
+                    if i >= ui.profiles.len() || ui.probing || ui.confirm_test { return }
+                    ui.profile = i
+                    if ui.focus == .Models { screen_profiles(mut ui,false)? }
+                    else { show_provider_rows(mut ui) }
+                    return
+                }
+                return manager_event(mut ui,mut t,Key { name:action.clone() },action)?
+            }
+            if !ui.prompt.picker.name.is_empty() { return }
+            if action.starts_with("/") { return prompt_command(mut ui,mut t,action)? }
+            return
+        }
+    }
+    if ui.prompt.leader != 0 { return }
+    if ui.prompt.layer == "file" {
+        if btn == 64 || btn == 65 { file_event(mut ui,t,if btn == 64 { "Up" } else { "Down" })? }
+        return
+    }
+    if ui.focus != .Browse {
+        if (btn == 64 || btn == 65) && ui.prompt.form.step == 0 && !ui.probing && !ui.confirm_test &&
+           (ui.focus == .Providers || ui.focus == .Discovered || ui.focus == .Models) {
+            let direction = if btn == 64 { "Up" } else { "Down" }
+            manager_event(mut ui,mut t,Key { name:direction.clone() },direction)?
+        }
+        return
+    }
+    if !ui.prompt.picker.name.is_empty() {
+        let p = ui.prompt.picker
+        let count = select_choices(p.items,p.query).len()
+        let index = if btn == 64 || btn == 65 { picker_move(p.selected,count,if btn == 64 { "Up" } else { "Down" }) }
+                    else if btn == 0 && x >= p.left && x < p.left+p.width && y >= p.first_row && y < p.first_row+p.shown {
+                        p.first_item+y-p.first_row
+                    } else { return }
+        if p.name == "Themes" && count > 0 {
+            let list = select_choices(p.items,p.query)
+            ui.prompt.preview = .Some(theme_styles(list[index].value,t.force_screen)?)
+        }
+        ui.prompt.picker.selected = index
+        return
+    }
+    if ui.prompt.choice_count > 0 && y >= ui.prompt.choice_row && y < ui.prompt.choice_row+ui.prompt.choice_count {
+        let n = prompt_matches(ui,t).len()
+        ui.prompt.completion = if btn == 0 { ui.prompt.choice_first+y-ui.prompt.choice_row }
+                               else { picker_move(ui.prompt.completion,n,if btn == 64 { "Up" } else { "Down" }) }
+        return
+    }
+    if btn == 64 || btn == 65 { prompt_page(mut ui, btn==64,3); return }
+    if (btn == 0 || btn == 32) && y >= ui.prompt.cursor_top && y < ui.prompt.cursor_top+ui.prompt.visible_rows &&
+       x >= ui.prompt.cursor_left && x <= ui.prompt.cursor_left+ui.prompt.visual_width {
+        ui.prompt.preferred = .None
+        if btn == 0 { ui.prompt.selection = .None }
+        else if ui.prompt.selection.is_none() { ui.prompt.selection = .Some(ui.cursor) }
+        let rows = edit_rows(ui.line,ui.prompt.visual_width)
+        let i = ui.prompt.first_wrap+y-ui.prompt.cursor_top
+        if i < rows.len() { ui.cursor = editor_column(ui.line,rows[i],x-ui.prompt.cursor_left) }
+    }
+}

@@ -1,0 +1,56 @@
+namespace prover
+
+priv fn serve_lane(index: u64, listener: std.os.Fd, server: Gateway, jobs: std.sync.Mutex<JobQueue>,
+                   vars: std.sys.EnvMap) -> bool needs { Worker, std.sys.Net } {
+    provide { std.sys.Env.Fixed(vars.clone()) } {
+        if index == 0 { job_worker(server, jobs); return true }
+        loop {
+            if jobs.with({ mut q => q.closed }) { return true }
+            try {
+                let fd = std.sys.Net.accept_nonblocking(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                http_client(server, jobs, fd)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.millis(20)),
+                std.sys.IoError { .. } => {
+                    jobs.with { mut q => q.closed = true }
+                    return false
+                },
+            }
+        }
+    }
+}
+
+priv fn listen_http(server: Gateway, port: u64) needs { Runtime, std.sys.Net, std.tasks.Tasks } fails { Problem } {
+    if std.tasks.Tasks.width() < 2 { fail problem("serve needs at least two scheduler workers") }
+    let vars = std.sys.Env.snapshot()
+    let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", port.to_u16())? } catch {
+        std.Malformed { .. } => fail problem("invalid service port"),
+    }
+    try {
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let jobs = std.sync.Mutex.new(JobQueue {})
+        defer { let _ = std.sync.Mutex.into_inner(move jobs) }
+        let lanes = std.tasks.for_n_bounded(5, 5, { i => serve_lane(i, fd, server, jobs, vars) })
+        if lanes.contains(false) { fail problem("HTTP listener stopped") }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot listen on ${server.host}"),
+        _ => ?
+    }
+}
+
+priv fn serve_command(cli: Cli) -> u8 needs { Runtime, std.sys.Net, std.tasks.Tasks } fails { Problem } {
+    if !has(cli, "workspace") { fail problem("serve requires --workspace DIR") }
+    if env("PROVER_SANDBOX") != "strict" { fail problem("serve requires PROVER_SANDBOX=strict and Bubblewrap") }
+    let port = numeric(cli, "port", 8765, 65535)?
+    let server = gateway(opt(cli, "workspace"), env("PROVER_SERVICE_TOKEN"), port, repeated(cli, "allow-tool"))?
+    gateway_probe(server)?
+    if has(cli, "check") {
+        let info = object([("ok", boolean(true)), ("sandbox", string("strict")),
+                           ("tools", encode(server.allowed)), ("listening", boolean(false))])
+        put_line(info.encode())?
+    } else { listen_http(server, port)? }
+    0
+}

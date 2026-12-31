@@ -1,0 +1,111 @@
+namespace prover
+
+/// A single private language server, scoped to one workspace file and disk
+/// revision. Use defer to close it after inspecting that snapshot's branches.
+pub linear struct Inspection {
+    priv workspace: str, priv file: str, priv base: str, priv key: str = "",
+    priv child: Option<std.sys.PipeChild> = .None, priv doc: Document,
+}
+
+priv fn new_document(path: str) -> Document {
+    Document { uri: file_uri(path), pending: std.bytes.Bytes.new(), deadline: 0 }
+}
+
+/// Start lazily on the first query. Opening a handle does not change the file.
+pub fn Snapshot.session(view: Snapshot) -> Inspection needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let current = Snapshot.open(view.file, view.root)?
+    if current.file != view.file || current.base != view.base { fail problem("source changed since snapshot") }
+    Inspection { workspace: view.root.clone(), file: view.file.clone(), base: view.base.clone(),
+                 doc: new_document(view.file) }
+}
+
+priv fn finish_inspection(move child: std.sys.PipeChild, mut doc: Document) needs { std.sys.Process, std.sys.Clock } {
+    doc.deadline = std.sys.Clock.now()+1000000000
+    if (try lsp_finish(mut child, mut doc)).is_err() { child.abort(); return }
+    child.close_stdin()
+    if (try child.close()).is_err() { return }
+}
+
+pub fn Inspection.close(move session: Inspection) needs { std.sys.Process, std.sys.Clock } {
+    let Inspection { child, doc, .. } = move session
+    if move child is .Some(pipe) { finish_inspection(move pipe, mut doc) }
+}
+
+/// Clear the cached environment explicitly, for example after rebuilding an
+/// external dependency that did not change the project's own build artifacts.
+pub fn Inspection.invalidate(mut session: Inspection) needs { std.sys.Process, std.sys.Clock } {
+    if session.child.take() is .Some(pipe) { finish_inspection(move pipe, mut session.doc) }
+    session.key = ""
+    session.doc = new_document(session.file)
+}
+
+priv fn inspection_key(root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let state = "$root\n${env("ELAN_TOOLCHAIN")}\n${env("LEAN_PATH")}\n${env("PROVER_SANDBOX")}\n"
+    state.push(managed_revision(managed_bin(root))?)
+    let (compiler, lake) = lean_tools(root)
+    for tool in [compiler, lake] {
+        if (try std.sys.Fs.stat(tool)) is .Ok(st) {
+            state.push("$tool ${st.dev} ${st.inode} ${st.len} ${st.modified.ns} ${st.changed.ns}\n")
+        }
+    }
+    for item in config_files(root) { state.push(stamp(item)?) }
+    let lib = "$root/.lake/build/lib/lean"
+    if exists(lib) {
+        for name in sources(lib, ".olean")? {
+            let path = "$lib/$name"
+            state.push(stamp(path)?)
+            for part in ["server", "private"] {
+                if exists("$path.$part") { state.push(stamp("$path.$part")?) }
+            }
+        }
+    }
+    digest(state)
+}
+
+priv fn inspect_branch(mut session: Inspection, view: Snapshot, args: std.json.Value) -> std.json.Value needs { Runtime } fails { Problem } {
+    if session.file != view.file || session.base != view.base || session.workspace != view.root {
+        fail problem("inspection needs a branch of the same snapshot")
+    }
+    let request = checked_args("inspect_position", snapshot_request(view, args), view.root)?
+    if text(request, "path") != session.file { fail problem("inspection path changed") }
+    let original = require_base(view.file, view.base)?
+    let (pos, end) = inspection_range(view.body, request)?
+    let root = lake_root(view.file)?
+    if root.is_empty() { fail problem("inspection requires a Lake project") }
+    let key = inspection_key(root)?
+    if key != session.key { session.invalidate() }
+    let seconds = configured_timeout("PROVER_LSP_TIMEOUT", 90)?
+    let pipe = if session.child.take() is .Some(current) { move current } else {
+        let cmd = process_command(root, child_environment(), "lake", ["env", "lean", "--server"], seconds+5)?
+        cmd.stderr = .Null
+        let .Ok(started) = (try std.sys.spawn_stdin(cmd)) else { fail problem("cannot start Lean language server") }
+        session.key = key.clone()
+        move started
+    }
+    session.doc.deadline = std.sys.Clock.now()+seconds*1000000000
+    let result = try lsp_use(mut pipe, mut session.doc, root, view.body, request, pos, end)
+    if result is .Err(error) {
+        pipe.abort()
+        session.invalidate()
+        fail problem(error.message)
+    }
+    if std.mem.replace(mut session.child, .Some(move pipe)) is .Some(old) { old.abort() }
+    if read(view.file)? != original { session.invalidate(); fail problem("source changed during inspection") }
+    if (inspection_key(root) ?? "") != key {
+        session.invalidate()
+        fail problem("environment changed during inspection, retry")
+    }
+    merged(result?, object([("base_sha256", string(view.base))]))
+}
+
+/// Positions are one-based. Set encoding to utf16 for editor-supplied columns.
+pub fn Inspection.inspect(mut session: Inspection, view: Snapshot, line: u64, column: u64, action: str = "goals",
+                          encoding: str = "unicode", end_line: u64 = 0, end_column: u64 = 0, new_name: str = "")
+    -> std.json.Value needs { Runtime } {
+    let start = std.sys.Clock.now()
+    let args = query_location(line, column, action, encoding, end_line, end_column, new_name)
+    let reply = try { inspect_branch(mut session, view, args)? } catch {
+        Problem { message } => object([("error", string(message))]),
+    }
+    tool_response("inspect_position", reply, start, "")
+}

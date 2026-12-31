@@ -1,0 +1,135 @@
+// All editable boundaries come from Lean, including docstrings and attributes.
+// Reject ambiguous syntax instead of guessing which proof a user selected.
+namespace prover
+
+priv struct Span {
+    name: str, kind: str, line: u64, start: u64, keyword: u64, identifier: u64,
+    stop: u64, assignment: u64, body: u64,
+}
+
+priv fn parsed_span(source: str, start: u64, stop: u64) -> Option<Span> fails { Problem } {
+    validate_range(source, start, stop)?
+    let block = source[start..stop]
+    let words = tokens(block)
+    if words.is_empty() { return .None }
+    let context: Vec<str> = ["open", "import", "variable", "namespace", "section", "end", "include", "omit", "universe"]
+    if context.contains(words[0].word) { return .None }
+    let index = 0u64
+    if block[words[0].start..block.len()].starts_with("@[simp]") { index = 4 }
+    if words.len() < index+4 { fail problem("expected a simple declaration") }
+    let kind = words[index].word
+    if kind != "theorem" && kind != "lemma" && kind != "def" { fail problem("unsupported declaration syntax: $kind") }
+    let ident = words[index+1]
+    let last = index+1
+    while last+2 < words.len() && words[last+1].word == "." { last += 2 }
+    let name = block[ident.start..words[last].stop].clone()
+    if name.split(".").any({ s => !simple_name(s) }) { fail problem("expected a simple declaration name") }
+    let assign = for i in last+1..words.len() {
+        let token = words[i]
+        if token.depth != 0 { continue }
+        if token.word == ":=" { break i }
+        if token.word == "let" || token.word == "by" || token.word == "where" { fail problem("ambiguous declaration") }
+    } else { fail problem("missing assignment for $name") }
+    if assign+1 >= words.len() { fail problem("missing proof for $name") }
+    let line = 1+source[0..start+ident.start].count("\n")
+    .Some(Span { name, kind: kind.clone(), line, start, stop, keyword: start+words[index].start,
+                 identifier: start+ident.start, assignment: start+words[assign].stop, body: start+words[assign+1].start })
+}
+
+priv fn named_spans(p: Project, path: str, source: str) -> Vec<Span> needs { Runtime } fails { Problem } {
+    let request = request_for(p, "scan", Target { path: path.clone() }, source)?
+    let result = tool(p, request)?
+    let spans: Vec<Span> = []
+    let previous = 0u64
+    for row in elements(field(result, "commands"))? {
+        let start = count(row, "start")
+        let stop = count(row, "stop")
+        if start < previous { fail problem("overlapping Lean declaration ranges") }
+        if parsed_span(source, start, stop)? is .Some(d) {
+            let kind = text(row, "kind")
+            if kind != "Lean.Parser.Command.declaration" &&
+               (d.kind != "lemma" || (kind != "lemma" && kind != "Batteries.Tactic.Lemma.lemmaCmd")) {
+                fail problem("unexpected Lean command at line ${d.line}")
+            }
+            spans.push(d.clone())
+        }
+        previous = stop
+    }
+    if spans.is_empty() { fail problem("no simple named declarations") }
+    spans
+}
+
+priv fn qualified_spans(spec: Module, spans: Vec<Span>) -> Vec<str> fails { Problem } {
+    let names: Vec<str> = []
+    for d in spans {
+        let matches = [c.name.clone() for c in spec.constants if c.line == .Some(d.line) && ".${c.name}".ends_with(".${d.name}")]
+        if matches.len() != 1 || names.contains(matches[0]) { fail problem("could not identify ${d.name} on line ${d.line}") }
+        names.push(matches[0].clone())
+    }
+    names
+}
+
+priv fn select_span(names: Vec<str>, query: str) -> u64 fails { Problem } {
+    let found = [i for i in 0..names.len() if ".${names[i]}".ends_with(".$query")]
+    if query.is_empty() || found.len() != 1 { fail problem("expected one declaration matching $query") }
+    found[0]
+}
+
+priv fn proof_trace(p: Project, path: str, source: str, d: Span) -> Trace needs { Runtime } fails { Problem } {
+    let request = request_for(p, "steps", Target { path: path.clone() }, source)?
+    let range = object([("within", array([array([number(d.start), number(d.stop)])]))])
+    let proofs = decode<Vec<Trace>>(field(tool(p, merged(request, range))?, "proofs"))?
+    if proofs.len() != 1 || proofs[0].start != d.start || proofs[0].stop != d.stop ||
+       !".${proofs[0].decl}".ends_with(".${d.name}") { fail problem("Lean could not locate the requested tactic proof") }
+    proofs[0].clone()
+}
+
+priv fn proof_line(args: std.json.Value) -> str fails { Problem } {
+    let tactic = (field(args, "proof").as_str() ?? "first | rfl | assumption | simp | decide").trim()
+    let commands: Vec<str> = ["theorem", "lemma", "def", "section", "namespace", "end", "import"]
+    if tactic.is_empty() || tactic.contains("\n") || tactic.contains("\r") || tactic.contains("--") ||
+       tactic.contains("/-") || tokens(tactic).any({ t => commands.contains(t.word) }) {
+        fail problem("expected one tactic line without commands or comments")
+    }
+    guard_source(tactic, true)?
+    tactic
+}
+
+priv struct Repair { reference: str, changed: str, name: str, diagnostics: Vec<std.json.Value> }
+
+priv fn repair_proof(p: Project, path: str, original: str, spans: Vec<Span>, args: std.json.Value)
+    -> Repair needs { Runtime } fails { Problem } {
+    let errors = compile(p, "${p.dir}/broken", original)?.filter({ m => text(m, "severity") == "error" })
+    if errors.is_empty() || errors.any({ e => count(e, "line") != count(errors[0], "line") }) {
+        fail problem("repair requires exactly one failing line")
+    }
+    let line = count(errors[0], "line")
+    if line == 0 { fail problem("missing error location") }
+    let (a, b) = line_range(original, line)?
+    let name = text(args, "declaration")
+    let matches = [d.clone() for d in spans if d.body < b && d.stop > a && d.kind != "def" &&
+                   (".${d.name}".ends_with(".$name") || ".$name".ends_with(".${d.name}"))]
+    if matches.len() != 1 { fail problem("the failing line must lie in the selected tactic proof") }
+    let d = matches[0]
+    let trace = proof_trace(p, path, original, d)?
+    if !".${trace.decl}".ends_with(".$name") { fail problem("unexpected declaration for repair") }
+    let body = original[d.body..d.stop]
+    if !body.starts_with("by ") && !body.starts_with("by\n") { fail problem("repair requires a tactic proof") }
+    let first = std.num.max(a, d.body+2)
+    let stop = std.num.min(b, d.stop)
+    if stop <= first { fail problem("expected a failing tactic in the proof body") }
+    let row = original[first..stop]
+    if row.trim().is_empty() || !row.starts_with(" ") { fail problem("expected an indented tactic") }
+    let at = first + (row.len()-row.trim_start().len())
+    let end = first+row.trim_end().len()
+    let changed = "${original[0..at]}${proof_line(args)?}${original[end..original.len()]}"
+    let reference = "${original[0..d.assignment]} by sorry${"\n".repeat(body.count("\n"))}${original[d.stop..original.len()]}"
+    Repair { reference, changed, name: trace.decl.clone(), diagnostics: errors }
+}
+
+test "a declaration edit uses Lean command boundaries, even with docs and binders" {
+    let source = "/-- doc -/\n@[simp] theorem A.foo (x : Nat := 1) : x = x := by rfl"
+    let .Some(d) = parsed_span(source, 0, source.len())? else { assert false; return }
+    assert d.name == "A.foo" && d.line == 2 && source[d.body..d.stop] == "by rfl"
+    assert (try proof_line(object([("proof", string("rfl\ndef extra := 1"))]))).is_err()
+}

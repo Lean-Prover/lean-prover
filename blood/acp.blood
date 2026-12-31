@@ -1,0 +1,108 @@
+// ACP proof sessions are process-local. Advertise only capabilities implemented here.
+namespace prover
+
+priv fn acp_init() -> std.json.Value {
+    let prompt = object([("image", boolean(false)), ("audio", boolean(false)), ("embeddedContext", boolean(false))])
+    let capabilities = object([("sessionCapabilities", object([("close", boolean(true))])), ("promptCapabilities", prompt)])
+    object([("protocolVersion", number(1)), ("agentCapabilities", capabilities),
+            ("agentInfo", server_info()), ("authMethods", array([]))])
+}
+
+priv fn agent_chunk(sid: str, mid: str, body: str) needs { std.sys.Stdio } fails { Problem } {
+    let content = object([("type", string("text")), ("text", string(body))])
+    let update = object([("sessionUpdate", string("agent_message_chunk")), ("messageId", string(mid)), ("content", content)])
+    let params = object([("sessionId", string(sid)), ("update", update)])
+    put_line(object([("jsonrpc", string("2.0")), ("method", string("session/update")), ("params", params)]).encode())?
+}
+
+priv fn prompt_proof(root: str, sid: str, mid: str, prompt: std.json.Value, opts: Options)
+    -> str needs { Runtime } fails { Problem } {
+    let fragments: Vec<str> = []
+    for part in elements(prompt)? {
+        if text(part, "type") == "text" { fragments.push(text(part, "text")) }
+    }
+    let statement = std.text.join(fragments, "\n").trim()
+    if statement.is_empty() { fail problem("empty prompt") }
+    let _ = checked_args("prove_theorem", object([("statement", string(statement))]), root)?
+    agent_chunk(sid, mid, "Proving $statement\n")?
+    let run = prove(statement, opts, sid)
+    if !run.error.is_empty() { fail problem(run.error) }
+    if !run.proof.is_empty() { return "PROVED ∎\n\n${run.proof}" }
+    if run.refutation.is_object() { return "REFUTED\n\n${text(run.refutation, "lean")}" }
+    "UNRESOLVED after ${run.budget.calls} steps\n\n${run.goals}"
+}
+
+priv fn acp_request(root: str, opts: Options, mut sessions: Map<str, str>, msg: std.json.Value)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    if !msg.is_object() { return mcp_error(.Null, -32600, "expected one request") }
+    let id = protocol_id(msg)
+    let method = text(msg, "method")
+    let params = msg.get("params") ?? object([])
+    let sid = text(params, "sessionId")
+    if method == "session/close" { let _ = sessions.remove(sid) }
+    if !has_key(msg, "id") || method == "session/cancel" { return .Null }
+    if !params.is_object() { return mcp_error(id, -32602, "params must be an object") }
+    let result = match method {
+        "initialize" => acp_init(),
+        "session/new" => {
+            if sessions.len() >= 256 { return mcp_error(id, -32000, "too many open sessions") }
+            let path = if has_key(params, "cwd") { text(params, "cwd") } else { "." }
+            let cwd = within_workspace(root, path)?
+            let stat = try { std.sys.Fs.stat(cwd)? } catch {
+                std.sys.IoError { .. } => fail problem("invalid working directory"),
+            }
+            if !(stat.kind is .Dir) { fail problem("expected a working directory") }
+            let (pid, seed) = std.sys.Fs.temp_seed("session")
+            let key = "lean-$pid-$seed"
+            sessions.insert(key.clone(), cwd.clone())
+            let mode = object([("id", string("prove")), ("name", string("Prove a theorem"))])
+            let modes = object([("currentModeId", string("prove")), ("availableModes", array([mode]))])
+            object([("sessionId", string(key)), ("modes", modes)])
+        },
+        "session/prompt" | "session/set_mode" => {
+            let .Some(cwd) = sessions.lookup(sid) else { return mcp_error(id, -32002, "unknown session $sid") }
+            if method == "session/set_mode" {
+                if text(params, "modeId") != "prove" { return mcp_error(id, -32602, "unknown or unavailable session mode") }
+                object([])
+            } else {
+                let mid = "proof-${std.sys.Clock.now()}"
+                let body = try { prompt_proof(cwd, sid, mid, field(params, "prompt"), opts)? } catch {
+                    Problem { message } => "error: $message",
+                }
+                agent_chunk(sid, mid, body)?
+                object([("stopReason", string("end_turn"))])
+            }
+        },
+        "session/close" | "ping" => object([]),
+        _ => return mcp_error(id, -32601, "method not found: $method"),
+    }
+    object([("jsonrpc", string("2.0")), ("id", id), ("result", result)])
+}
+
+priv fn acp(cli: Cli) needs { Runtime } fails { Problem } {
+    let root = absolute(opt(cli, "workspace", "."))?
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    let sessions = Map.new<str, str>()
+    let requested = agent_model_requested(cli)?
+    let config = cli.clone()
+    if !requested {
+        config.options.insert("no-model", "1")
+        config.options.insert("offline", "1")
+    }
+    let opts = options(config)?
+    if requested && opts.route.is_none() && opts.max_steps > 0 {
+        fail problem("model access needs an enabled model route")
+    }
+    while next_line(mut input)? is .Some(line) {
+        if line.is_empty() { continue }
+        if line.len() > 4194304 { put_line(mcp_error(.Null, -32700, "frame too large").encode())?; continue }
+        let .Ok(msg) = try std.json.decode_value_bytes(line.view_of(), 64) else {
+            put_line(mcp_error(.Null, -32700, "parse error").encode())?
+            continue
+        }
+        let reply = try { acp_request(root, opts, mut sessions, msg)? } catch {
+            Problem { message } => mcp_error(protocol_id(msg), -32602, message),
+        }
+        if !reply.is_null() { put_line(reply.encode())? }
+    }
+}

@@ -1,0 +1,50 @@
+// Local benchmark utilities share the main CLI's parser and resource discovery.
+namespace prover
+
+priv fn data_write(path: str, data: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    mkdir(parent(path))?
+    may_write(path)?
+    write_mode(path, data, 384)?
+}
+
+priv fn distinct_paths(source: str, dest: str) needs { std.sys.Fs } fails { Problem } {
+    if exists(dest) && absolute(source)? == absolute(dest)? { fail problem("choose separate input and output files") }
+}
+
+priv fn data_usage(command: str) -> str {
+    match command {
+        "bench compare" => "bench compare AUTOMATION.json AGENT.json [--json] [--validate [--output FILE]]\n\nCompare full supplied-answer PutnamBench runs. --validate reruns Lean on every credited proof from trusted reports. Writing an aggregate file requires --validate.",
+        "bench make-report" => "bench make-report [PROBLEMS.json] [REPORT.json]\n\nRebuild a report from the latest proof sessions.",
+        "bench merge-reports" => "bench merge-reports [RETRY.json] [REPORT.json]\n\nKeep new proofs for previously unsolved problems in the main report.",
+        "bench export-toml" => "bench export-toml PROBLEMS.json DIRECTORY [--set NAME]\n\nWrite a TOML manifest for each problem and optionally freeze a named set.",
+        "bench gen-problems" => "bench gen-problems [PROBLEMS.json]\n\nRestore the original 100 problems, preserving extra IDs. Defaults to benchmark/problems.json in the current directory.",
+        "bench holdout" => "bench holdout PROJECT [--pin FILE] [--seconds N]\n\nEvaluate isolated proof gaps from a pinned local Lake checkout without a model.",
+        "bench mine-corpus" => "bench mine-corpus --modules MODULE... [--out DIR] [--lean-dir DIR]\n       [--binary FILE] [--jobs N] [--timeout SECONDS] [--append-corpus]\n\nUse an installed lean_extract to mine Lean source files.",
+        "bench import-standard" => "bench import-standard minif2f|putnam|formalqual --src DIR [--dest FILE]\n       [--split test|valid] [--limit N] [--verify] [--lean-dir DIR] [--parallel 1|2|3] [--timeout SECONDS]\n\nImport a local checkout. Verification uses the selected Lean project.",
+        _ => "",
+    }
+}
+
+priv fn data_help() -> str {
+    let rows: Vec<str> = ["Benchmark utilities"]
+    for name in ["compare", "make-report", "merge-reports", "export-toml", "gen-problems", "import-standard", "mine-corpus", "holdout"] {
+        let parts = data_usage("bench $name").split("\n\n")
+        rows.push("  $name  ${parts[1]}")
+    }
+    rows.push("Run prover bench NAME --help for each utility's arguments.\n")
+    std.text.join(rows, "\n")
+}
+
+priv fn data_command(cli: Cli) -> u8 needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    match cli.command {
+        "bench compare" => compare_putnam(cli)?,
+        "bench make-report" => recover_report(cli)?,
+        "bench merge-reports" => merge_reports(cli)?,
+        "bench gen-problems" => generate_problems(cli)?,
+        "bench export-toml" => export_manifests(cli)?,
+        "bench mine-corpus" => mine_corpus(cli)?,
+        "bench holdout" => run_holdout(cli)?,
+        "bench import-standard" => import_standard(cli)?,
+        _ => fail problem("unknown benchmark utility"),
+    }
+}

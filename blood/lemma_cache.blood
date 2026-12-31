@@ -1,0 +1,114 @@
+namespace prover
+
+// Import sets can include thousands of standard library modules. A change
+// to the toolchain, manifest, build setup or a local olean invalidates the
+// corresponding listing. A miss or damaged listing simply asks Lean again.
+priv struct LemmaCache { prefix: str = "", path: str = "" }
+priv struct LemmaFile { path: str, modified: i64 }
+
+priv fn local_artifacts(root: str, modules: Vec<str>) -> str needs { std.sys.Fs } {
+    let folders: Vec<str> = [root.clone()]
+    let manifest = parse(bounded_read("$root/lake-manifest.json", 16777216) ?? "") ?? .Null
+    for package in elements(field(manifest, "packages")) ?? [] {
+        let subdir = text(package, "dir")
+        if text(package, "type") == "path" && !subdir.is_empty() {
+            folders.push(std.path.join(root, subdir))
+        }
+    }
+    let stamps = ""
+    for folder in folders {
+        let lib = "$folder/.lake/build/lib/lean"
+        let .Ok(entries) = (try std.sys.Fs.list(lib)) else { continue }
+        let roots = Set.new<str>()
+        for f in entries {
+            let stem = f.name.strip_suffix(".olean") ?? f.name.clone()
+            let _ = roots.insert(move stem)
+        }
+        for name in modules {
+            let clean = name.replace("«", "").replace("»", "")
+            let head = clean[0..(clean.find(".") ?? clean.len())].clone()
+            if !roots.contains(head) { continue }
+            let .Ok(base) = (try module_path(clean)) else { continue }
+            if (try std.sys.Fs.stat("$lib/$base.olean")) is .Ok(stat) {
+                stamps.push("$lib/$base\t${stat.modified.ns}\t${stat.len}\t${stat.inode}\n")
+            }
+        }
+    }
+    stamps
+}
+
+priv fn lemma_cache(p: Project, modules: Vec<str>) -> LemmaCache needs { std.sys.Fs, std.sys.Env } {
+    if env("PROVER_LEMMA_CACHE") == "0" { return LemmaCache {} }
+    let dir = parent(p.dir)
+    if (absolute(dir) ?? "") != dir { return LemmaCache {} }
+    let identity = "listing 1\n${p.lean}\n${p.vars.lookup("LEAN_PATH") ?? ""}\n${env("ELAN_TOOLCHAIN")}"
+    let root = input_stamp(p.root, identity, ["lean-toolchain", "lake-manifest.json", "lakefile.lean", "lakefile.toml"])
+    let key = digest("${encode(modules).encode()}\n${field(p.setup.meta, "options").encode()}\n${local_artifacts(p.root, modules)}")
+    let prefix = "blood-names-${root[0..20]}-"
+    LemmaCache { prefix: prefix.clone(), path: "$dir/$prefix$key.tsv" }
+}
+
+priv fn cached_listing(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || !exists(path) { return "" }
+    let .Ok(raw) = (try bounded_read(path, 268435456)) else { return "" }
+    if raw.len() < 66 || raw.byte(64) != 10 { return "" }
+    let listing = raw[65..raw.len()].clone()
+    if digest(listing) == raw[0..64] { listing } else { "" }
+}
+
+priv fn other_listings(cache: LemmaCache) -> Vec<LemmaFile> needs { std.sys.Fs } {
+    let files: Vec<LemmaFile> = []
+    if cache.path.is_empty() { return files }
+    let dir = parent(cache.path)
+    for file in std.sys.Fs.list(dir) ?? [] {
+        if !(file.kind is .File) || !file.name.starts_with(cache.prefix) || !file.name.ends_with(".tsv") ||
+           file.name.len() != cache.prefix.len()+68 { continue }
+        if !std.enc.is_lower_hex(file.name[cache.prefix.len()..file.name.len()-4]) { continue }
+        let path = "$dir/${file.name}"
+        if path == cache.path { continue }
+        if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+            files.push(LemmaFile { path: path.clone(), modified: stat.modified.ns })
+        }
+    }
+    files.sort_by { a,b => b.modified.cmp(a.modified) }
+    files
+}
+
+priv fn store_listing(cache: LemmaCache, listing: str) needs { std.sys.Fs } {
+    if cache.path.is_empty() || listing.is_empty() || listing.len() > 268435391 { return }
+    if (try write_mode(cache.path, "${digest(listing)}\n$listing", 384)).is_err() { return }
+    let files = other_listings(cache)
+    if files.len() <= 3 { return }
+    for i in 3..files.len() { std.sys.Fs.remove(files[i].path) ?? () }
+}
+
+priv fn suggested_imports(cache: LemmaCache, query: str, listing: str) -> Vec<str> needs { std.sys.Fs } {
+    let hints: Vec<str> = []
+    if !simple_query(query) { return hints }
+    let files = other_listings(cache)
+    for i in 0..std.num.min(files.len(), 3u64) {
+        let previous = cached_listing(files[i].path)
+        let marker = "\n$query"
+        let from = 0u64
+        while from < previous.len() {
+            let pos = previous.find_from(marker, from) ?? previous.len()
+            from = pos+marker.len()
+            if from > previous.len() { break }
+            if from < previous.len() && previous.byte(from) != 9 && previous.byte(from) != 10 { continue }
+            let prefix = previous[0..pos]
+            let begin = (prefix.rfind("\n> ") ?? 0)
+            let first = if begin == 0 { 2u64 } else { begin+3 }
+            if first >= pos || !previous.starts_with("> ") { continue }
+            let end = previous.find_from("\n", first) ?? pos
+            if end > pos { continue }
+            let module = previous[first..end].clone()
+            if !(module.starts_with("Mathlib.") || module.starts_with("Std.") || module.starts_with("Init.")) ||
+                (try module_path(module)).is_err() || hints.contains(module) { continue }
+            if listing.starts_with("> $module\n") || listing.contains("\n> $module\n") { continue }
+            hints.push(move module)
+            if hints.len() == 8 { return hints }
+        }
+    }
+    hints.sort()
+    hints
+}

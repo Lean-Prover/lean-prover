@@ -1,0 +1,127 @@
+namespace prover
+
+priv fn signature_prefix(s: str) -> str {
+    let i = 0u64
+    let chars = 0u64
+    while i < s.len() && chars < 250 {
+        let c = std.text.decode_char(s, i)
+        i += c.len
+        chars += 1
+    }
+    // The shared index caps the header before removing any proof separator.
+    let header = s[0..i]
+    header[0..(header.find(":=") ?? i)].trim()
+}
+
+// Version 2 uses the ASCII prefix of the identifier as its lookup key.
+// Keep the original Lean declaration, including Unicode, in the signature.
+priv fn mathlib_key(line: str) -> str {
+    let offset = if line.starts_with("theorem") { 7u64 }
+                 else if line.starts_with("lemma") { 5u64 }
+                 else if line.starts_with("def") { 3u64 }
+                 else { return "" }
+    let rest = line[offset..line.len()].trim_start()
+    if rest.len() == line.len()-offset { return "" }
+    let end = 0u64
+    while end < rest.len() {
+        let ch = rest.byte(end)
+        if !std.text.is_ascii_alnum(ch) && ch != 95 && ch != 39 && ch != 46 { break }
+        end += 1
+    }
+    rest[0..end].clone()
+}
+
+// Read only top-level declaration headers and their continuation lines.
+// Cache rows have the same shape as the Python retrieval index.
+priv fn mathlib_declarations(source: str, path: str, mut out: str) {
+    let lines = source.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let first = lines[i]
+        i += 1
+        let name = mathlib_key(first)
+        if name.is_empty() { continue }
+        let signature = first.trim()
+        let limit = std.num.min(i+6, lines.len())
+        while i < limit && !signature.contains(":=") {
+            let line = lines[i].trim()
+            i += 1
+            if !line.is_empty() { signature.push(" $line") }
+        }
+        signature = signature_prefix(signature)
+        if signature.contains(" where") { continue }
+        let row = object([("name", string(name)), ("signature", string(signature)), ("file", string(path))])
+        out.push("${row.encode()},\n")
+    }
+}
+
+priv fn index_matches(raw: str, count_files: u64, size: u64) -> bool {
+    let .Ok(pos) = (try raw.rfind("{\"_meta\"")) else { return false }
+    let tail = raw[pos..raw.len()].trim_end()
+    // Older Blood indexes used a different name parser and path order but
+    // advertised version 2. Rebuild their compact, line-delimited format once.
+    if pos > 0 && raw.byte(pos-1) == 10 && tail.starts_with("{\"_meta\":{") { return false }
+    if !tail.ends_with("]") { return false }
+    let row = parse(tail[0..tail.len()-1]) ?? .Null
+    let info = field(row, "_meta")
+    count(info, "count") == count_files && count(info, "bytes") == size && count(info, "version") == 2
+}
+
+priv fn save_index(root: str, name: str, data: str) needs { std.sys.Fs } {
+    let dir = "$root/tmp"
+    if (try mkdir(dir)).is_err() || (absolute(dir) ?? "") != dir { return }
+    write_mode("$dir/$name", data, 384) ?? ()
+}
+
+priv fn mathlib_index(root: str, rebuild: bool = false) -> str needs { std.sys.Fs } fails { Problem } {
+    let source = "$root/.lake/packages/mathlib/Mathlib"
+    let cache = "$root/tmp/lemma_index.json"
+    let cached = if !rebuild && (absolute(cache) ?? "") == cache { bounded_read(cache, 268435456) ?? "" } else { "" }
+    if !exists(source) { return if cached.is_empty() { "[]" } else { cached.clone() } }
+    let files = sources(source)?
+    let size = 0u64
+    for name in files {
+        if (try std.sys.Fs.lstat("$source/$name")) is .Ok(st) { size += st.len }
+    }
+    if index_matches(cached, files.len(), size) { return cached }
+    // pathlib sorts by path component. The directory Foo precedes Foo.lean.
+    // This order decides keyword ties and which rows fit an embedding limit.
+    files.sort_by { a,b => a.replace("/", "\x00").cmp(b.replace("/", "\x00")) }
+    let rows = "["
+    for name in files {
+        let path = "$source/$name"
+        let .Ok(body) = (try bounded_read(path, 16777216)) else { continue }
+        mathlib_declarations(body, path, mut rows)
+        if rows.len() > 268000000 { fail problem("Mathlib source index exceeds 256 MiB") }
+    }
+    let meta = object([("count", number(files.len())), ("bytes", number(size)), ("version", number(2))])
+    rows.push("{\"_meta\": ${meta.encode()}}]\n")
+    save_index(root, "lemma_index.json", rows)
+    rows
+}
+
+test "local source retrieval includes multi-line signatures and omits definitions ending in where" {
+    let data = "["
+    mathlib_declarations("lemma a (x : Nat) :\n    x + 0 = x := by simp\n  theorem nested : True := by trivial\ndef record : S where\n  v := 2\ntheorem b : True := by trivial\n", "Test.lean", mut data)
+    let end = r#"{"_meta": {"count":1,"bytes":80,"version":2}}]"#
+    let raw = "$data$end"
+    let rows = elements(parse(raw)?)?
+    assert rows.len() == 3 && text(rows[0], "signature") == "lemma a (x : Nat) : x + 0 = x"
+    assert text(rows[1], "name") == "b"
+    assert index_matches(raw, 1, 80) && !index_matches(raw, 1, 81)
+    assert signature_prefix("α".repeat(300)).char_count() == 250
+}
+
+test "Mathlib cache keys, character bounds and migration match the shared index" {
+    assert mathlib_key("theorem\tA.foo_bar'₂ : True") == "A.foo_bar'"
+    assert mathlib_key("lemma xyz:True := by trivial") == "xyz"
+    assert mathlib_key("def f.{u} : Type u") == "f."
+    assert mathlib_key("lemma μ : True").is_empty()
+    assert mathlib_key("lemmaNext : True").is_empty()
+    assert mathlib_key(" theorem nested : True").is_empty()
+    let prefix = "α".repeat(249)
+    assert signature_prefix("$prefix:= by trivial") == "$prefix:"
+    let previous = "[{},\n{\"_meta\":{\"count\":1,\"bytes\":80,\"version\":2}}]\n"
+    assert !index_matches(previous, 1, 80)
+    assert index_matches("[{}, {\"_meta\": {\"count\": 1, \"bytes\": 80, \"version\": 2}}]", 1, 80)
+}

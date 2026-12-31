@@ -1,0 +1,172 @@
+namespace prover
+
+priv fn review_statement(lean: str, natural: str, warning: str = "") -> std.json.Value fails { Problem } {
+    let statement = clean_text(lean)?
+    let passage = clean_text(natural)?
+    let caution = clean_text(warning)?
+    if statement.char_count() > 65536 { fail problem("statement too large for review") }
+    let pin = digest(std.json.encode<Vec<str>>([passage.clone(), statement.clone(), caution.clone()]))
+    let report = object([("original", string(passage)), ("statement", string(statement)), ("warning", string(caution)),
+                         ("review_required", boolean(true)), ("statement_sha256", string(digest(statement))),
+                         ("review_sha256", string(pin)), ("compiled", .Null), ("proved", boolean(false))])
+    merged(report, describe(statement)?)
+}
+
+priv fn code_block(data: str) -> str fails { Problem } {
+    let fence = "\x60".repeat(3)
+    let s = data.trim()
+    if !s.starts_with(fence) { return s }
+    let lines = s.lines()
+    if lines.len() < 3 || lines[lines.len()-1] != fence ||
+       (lines[0] != fence && lines[0] != "${fence}lean" && lines[0] != "${fence}lean4") {
+        fail problem("expected one fenced Lean declaration")
+    }
+    std.text.join(lines.slice(1, lines.len()-1), "\n")
+}
+
+priv fn read_draft(data: str, original: str) -> std.json.Value fails { Problem } {
+    if data.len() > 1048576 { fail problem("review input exceeds 1 MiB") }
+    if !data.trim_start().starts_with("{") { return review_statement(code_block(data)?, original)? }
+    let doc = parse(data)?
+    for key in ["result", "structuredContent"] {
+        if has_key(doc, key) { doc = field(doc, key) }
+    }
+    for key in ["statement", "original", "warning"] {
+        if has_key(doc, key) && !field(doc, key).is_str() { fail problem("expected text in $key") }
+    }
+    let recorded = text(doc, "original").trim()
+    if !original.is_empty() && !recorded.is_empty() && original.trim() != recorded { fail problem("different passage in review") }
+    let warning = text(doc, "warning")
+    if field(doc, "compiled").as_bool() == .Some(false) { warning = "The source reports a failed compilation. $warning" }
+    let report = review_statement(text(doc, "statement"), if recorded.is_empty() { original.clone() } else { recorded.clone() }, warning)?
+    for key in ["statement_sha256", "review_sha256"] {
+        if has_key(doc, key) && text(doc, key) != text(report, key) { fail problem("review input changed since $key was recorded") }
+    }
+    report
+}
+
+priv fn create_private(path: str, body: str) needs { std.sys.Fs } fails { Problem } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, body)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("could not create $path. Choose a new file"),
+    }
+}
+
+priv fn save_draft(path: str, report: std.json.Value, confirmation: str) needs { Runtime } fails { Problem } {
+    if !path.ends_with(".json") { fail problem("--save-project expects a new .json file") }
+    if confirmation != text(report, "review_sha256") { fail problem("--confirm must match the review SHA-256") }
+    let task = object([("id", field(report, "declaration")), ("split", string("private")),
+                       ("statement", field(report, "statement")), ("statement_sha256", field(report, "statement_sha256"))])
+    if !text(report, "original").is_empty() { task = merged(task, object([("passage", field(report, "original"))])) }
+    let data = object([("review_sha256", string(confirmation)), ("warning", field(report, "warning")), ("tasks", array([task]))])
+    may_write(path)?
+    create_private(path, "${data.encode()}\n")?
+}
+
+priv fn render_statement(report: std.json.Value) -> str fails { Problem } {
+    let lines: Vec<str> = ["Original passage", text(report, "original"), "", "Proposed Lean statement",
+                           text(report, "statement"), "", "Quantified variables and binders"]
+    for b in elements(field(report, "binders"))? {
+        let names = std.text.join(decode<Vec<str>>(field(b, "names"))?, " ")
+        let typ = field(b, "type").as_str() ?? "(inferred)"
+        lines.push("  $names : $typ  [${text(b, "kind")}, ${text(b, "origin")}]")
+    }
+    lines.push("\nPossible premises (syntax only)")
+    for premise in decode<Vec<str>>(field(report, "premises"))? { lines.push("  $premise") }
+    lines.push("\nConclusion\n${text(report, "conclusion")}")
+    if !text(report, "warning").is_empty() { lines.push("\nWarning\n${text(report, "warning")}") }
+    lines.push("\nCheck each quantifier, assumption and conclusion against the original passage.")
+    lines.push("Statement SHA-256  ${text(report, "statement_sha256")}")
+    lines.push("Review SHA-256     ${text(report, "review_sha256")}")
+    lines.push(if flag(report, "compiled") { "Compiles against Mathlib. The theorem remains unproved." }
+               else { "Text review only. Lean has not checked this input in this run." })
+    if has_key(report, "saved_project") { lines.push("Saved private task in ${text(report, "saved_project")}") }
+    std.text.join(lines, "\n")
+}
+
+test "review pins are compatible with the original alignment reader" {
+    let source = "theorem small (n : ℕ) (h : n < 3) : n < 5 := by\n  sorry"
+    let report = review_statement(source, "For n < 3, n < 5.")?
+    assert text(report, "review_sha256") == "ea293834920d037bf850275b2d50d494c9cd7b72da53ab28e13f8d69275270f6"
+    let draft = merged(report, object([("compiled", boolean(true)), ("proved", boolean(true))]))
+    let data = read_draft(draft.encode(), "")?
+    assert !flag(data, "proved") && field(data, "compiled").is_null()
+    assert (try read_draft(draft.encode().replace("n < 3", "n < 6"), "")).is_err()
+}
+
+priv fn formalize_command(cli: Cli) -> u8 needs { Runtime } fails { Problem } {
+    let passage = cli.args.get(0) ?? ""
+    let saving = has(cli, "save-project") || has(cli, "confirm")
+    if saving && (!has(cli, "save-project") || !has(cli, "confirm") || !has(cli, "review")) {
+        fail problem("saving requires --review FILE --save-project NEW.json --confirm REVIEW_SHA256")
+    }
+    let report = if has(cli, "review") {
+        let file = opt(cli, "review")
+        read_draft(if file == "-" { stdin_text()? } else { read(file)? }, passage)?
+    } else {
+        if passage.trim().is_empty() { fail problem("supply a natural language statement or use --review FILE") }
+        formalize(passage, options(cli)?, numeric(cli, "max-attempts", 4, 100)?)?
+    }
+    if saving {
+        let path = opt(cli, "save-project")
+        save_draft(path, report, opt(cli, "confirm"))?
+        report = merged(report, object([("review_required", boolean(false)), ("saved_project", string(path))]))
+    }
+    let failed = field(report, "compiled").as_bool() == .Some(false)
+    if has(cli, "json") { put_line(report.encode())? }
+    else if failed { put_line("${text(report, "statement")}\n${text(report, "diagnostics")}")? }
+    else { put_line(render_statement(report)?)? }
+    if failed { 1 } else { 0 }
+}
+
+priv fn inspect_draft(p: Project, passage: str, proposed: str) -> std.json.Value needs { Runtime } fails { Problem } {
+    let declaration = code_block(proposed)?
+    let info = review_statement(declaration, passage)?
+    let name = text(info, "declaration")
+    let key = digest(passage)
+    let statement = signature(declaration)?.replace("theorem $name", "theorem prover_formal_${key[0..12]}")
+    statement.push("\n  sorry")
+    let source = "${header()}$statement\n"
+    let request = object([("refute", number(400)), ("vacuous", boolean(true)), ("jobs", number(1))])
+    let result = scan(p, Target { path: "Formalization.lean", strict: true }, source, request)?
+    require_clean(result.messages)?
+    if result.sorries.len() != 1 || !result.sorries[0].proof { fail problem("expected a single proposition") }
+    let site = result.sorries[0]
+    let warning = if site.refutation.is_object() { "Lean found a counterexample. ${text(site.refutation, "lean")}" }
+                  else if site.contradiction.is_some() { "Lean found contradictory assumptions." } else { "" }
+    review_statement(statement, passage, warning)?
+}
+
+priv fn formalize(passage: str, opts: Options, attempts: u64) -> std.json.Value needs { Runtime } fails { Problem } {
+    let .Some(route) = opts.route else { fail problem("drafting requires --model ID. Use --review FILE for offline review") }
+    let start = std.sys.Clock.now()
+    let p = open_project("", opts.timeout)?
+    defer discard_dir(p.dir)
+    let system = "Translate the passage to a single Lean 4 theorem using Mathlib. Return only a theorem declaration with explicit binders ending in := by sorry. Preserve all assumptions and quantifiers. No imports, additional commands or proof."
+    let budget = Budget {}
+    let feedback = ""
+    let proposed = ""
+    let prior = ""
+    let request = passage.clone()
+    for i in 0..attempts {
+        if !feedback.is_empty() {
+            request = "$passage\nPrevious draft:\n$proposed\nFeedback from Lean:\n$feedback\nCorrect the draft if needed."
+        }
+        proposed = complete(p, route, request, mut budget, system)?
+        let draft = try { inspect_draft(p, passage, proposed)? } catch {
+            Problem { message } => { feedback = message.clone(); continue },
+        }
+        let warning = text(draft, "warning")
+        if warning.is_empty() || text(draft, "statement") == prior || i+1 == attempts {
+            return merged(draft, object([("compiled", boolean(true)), ("attempts", number(i+1)),
+                                         ("seconds", std.json.Value.from_f64(elapsed(start)))]))
+        }
+        prior = text(draft, "statement")
+        feedback = move warning
+    }
+    object([("original", string(passage)), ("statement", string(proposed)), ("compiled", boolean(false)),
+            ("proved", boolean(false)), ("attempts", number(attempts)), ("diagnostics", string(feedback))])
+}

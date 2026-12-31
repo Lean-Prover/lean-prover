@@ -219,7 +219,7 @@ def test_no_progress_without_a_token(client) -> None:
     assert [m for m in client.lines if m.get("method")] == []
 
 
-def test_tools_that_prove(client, monkeypatch) -> None:
+def test_tools_that_prove(client, monkeypatch, scripted_audit) -> None:
     ran: list[tuple[str, str, int]] = []
 
     def prove(statement, *, problem_id, max_steps, on_event=None, **_):
@@ -229,7 +229,11 @@ def test_tools_that_prove(client, monkeypatch) -> None:
         if "5" in statement:
             return Result(statement=statement, proved=False, steps=0, seconds=1.0,
                           refutation={"values": [["n", "5"]], "proof": "x", "lean": "example : ..."})
-        return Result(statement=statement, proved=True, steps=1, seconds=1.0, proof="by omega")
+        from agent import lean
+
+        proof = lean.split_signature(statement) + " omega"
+        return Result(statement=statement, proved=True, steps=1, seconds=1.0, proof=proof,
+                      check=scripted_audit(statement, proof))
 
     monkeypatch.setattr("agent.loop.prove", prove)
 
@@ -240,23 +244,56 @@ def test_tools_that_prove(client, monkeypatch) -> None:
         assert not result.get("isError"), result
         return json.loads(result["content"][0]["text"])
 
-    good = answer(1, "prove_theorem", statement="theorem le (n : Nat) : n ≤ n", max_steps="3")
-    assert good["proved"] and good["proof"] == "by omega" and "counterexample" not in good
+    good = answer(1, "prove_theorem", statement="theorem le (n : Nat) : n ≤ n", max_steps="3", use_model=True)
+    assert good["proved"] and good["proof"].endswith("by omega") and "counterexample" not in good
     assert ran == [("theorem le (n : Nat) : n ≤ n", "le", 3)]
     note = client.wait(lambda m: m.get("method") == "notifications/progress")["params"]
     assert note["progressToken"] == "p1" and "omega" in note["message"]
     false = answer(2, "prove_theorem", statement="theorem lt (n : Nat) : n < 5")
+    assert false["outcome"] == "unresolved" and "refutation_check" not in false
+    assert false["counterexample_scope"] == "goal" and not false["verified"]
     assert not false["proved"] and false["counterexample"] == {"values": [["n", "5"]], "lean": "example : ..."}
 
     ran.clear()
     score = answer(3, "benchmark_score", limit=2, max_steps=1)
     assert (score["score"], score["total"], len(ran)) == (2, 2, 2)
+    assert not any(steps for _, _, steps in ran)
+    assert not score["complete"] and score["unjudged"] == score["problems"] - 2
+    assert (score["attempted"], score["remaining"]) == (2, score["problems"] - 2)
+    assert score["status"] == "incomplete" and score["unresolved"] == 0
+    assert score["model_calls"] == 0 and all(row["check"]["replayed"] for row in score["results"])
     listed = answer(4, "problems", difficulty="hard")["problems"]
     assert len(listed) == 28 and {p["difficulty"] for p in listed} == {"hard"}
     client.send(id=5, method="tools/list")
     offered = client.wait(lambda m: m.get("id") == 5)["result"]["tools"]
     assert {t["name"] for t in offered} == {t["name"] for t in mcp.TOOLS}
     assert {"proof_steps", "code_mode", "formalize", "review_patch"} <= {t["name"] for t in offered}
+
+
+def test_benchmark_separates_open_unavailable_and_unattempted_tasks(client, monkeypatch) -> None:
+    outcomes = iter(("", "unavailable", "timed_out"))
+
+    def prove(statement, *, max_steps, **_):
+        assert max_steps == 0
+        reason = next(outcomes)
+        return Result(statement=statement, proved=False, steps=0, seconds=0.0,
+                      termination=reason, error=reason)
+
+    monkeypatch.setattr("agent.loop.prove", prove)
+    client.send(id=1, method="tools/call", params={"name": "benchmark_score", "arguments": {"limit": 3}})
+    answer = client.wait(lambda msg: msg.get("id") == 1)["result"]
+    assert not answer.get("isError"), answer
+    data = json.loads(answer["content"][0]["text"])
+    assert [row["outcome"] for row in data["results"]] == ["unresolved", "unavailable", "timed_out"]
+    assert data["total"] == data["attempted"] == 3
+    assert data["remaining"] == data["problems"] - 3
+    assert data["unresolved"] == 1 and data["unjudged"] == data["remaining"] + 2
+    assert data["status"] == "incomplete" and data["complete"] is False
+    assert data["model_calls"] == data["score"] == data["refuted"] == data["total_tokens"] == 0
+    exercises, failed = mcp._handle_tool("problems", {})
+    assert not failed
+    for row, task in zip(data["results"], exercises["problems"][:3], strict=True):
+        assert {name: row[name] for name in ("id", "difficulty", "statement")} == task
 
 
 def test_every_file_tool_is_offered_with_a_schema() -> None:

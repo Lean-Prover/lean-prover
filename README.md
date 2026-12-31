@@ -1,6 +1,35 @@
-# lean-prover
+# lean-prover-cli
 
 Use Lean 4 from a terminal, a coding agent, or an editor. Try tactics with the agent's own model, run Lean automation alone, or let the prover call a configured model. Review proposed changes against the saved specification before applying them.
+
+Lean-Prover is independent of Lean FRO and Mathlib. Local CLI, Desktop, SDKs and automation require no Cloud account. Blood is a preview. Keep the [Python CLI](#setup) available while verifying native parity. Use separate paths if both commands are installed.
+
+The [native Blood port](blood/README.md) includes the CLI, agent protocols, benchmark utilities and a Blood SDK. Run `make -C blood install` once with `~/.local/bin` on your PATH. Type `prover` to open the workspace. To try it without installing, run `make -C blood` and then `blood/target/prover`. In the [terminal interface](blood/README.md#interactive-sessions-and-clients), press Ctrl-P for commands, type `/connect` to choose a provider and press Tab to switch between Prove, Chat and Check. Press Ctrl-B for the problem browser.
+
+Pass a folder to open a different project or a Lean file for a read-only preview.
+
+```sh
+prover
+prover ./my-project
+prover Proof.lean --against Spec.lean
+```
+
+In the [file preview](blood/README.md#review-a-lean-file), Tab switches between source and reference, D shows the diff and Enter checks the files locally. Only check projects you trust. Use `prover check Proof.lean --against Spec.lean --json` in scripts.
+
+## Quick start with the native build
+
+For a native preview with an existing toolchain, check readiness locally. These commands do not install a compiler, discover models or send a project to a service.
+
+```sh
+prover capabilities --json
+prover setup --offline
+```
+
+If Lean is missing, review the supported archive, digest and destination before authorizing `prover setup --install-lean`. The private installer targets Linux with curl, GNU tar, coreutils and zstd or Apple silicon macOS 15+. It pins Lean 4.33.0. Installer targets do not establish graphical or distribution support. Add `--local` only when you consent to local model discovery and a possible fixed exercise.
+
+After setup, try `prover ask 'theorem demo (n : Nat) : n + 0 = n' --stdlib --offline --no-model`. Check the exact theorem, source, certificate and replay before relying on a positive result. Review formalization assumptions yourself. A message about a missing compiler or checker leaves the exercise unverified.
+
+See the [native setup instructions](blood/README.md#first-proof-without-mathlib) for offline archives, provider tests and proof records. The following project example uses a separate shell installation of Lean and Lake.
 
 ## First proof without a model
 
@@ -15,7 +44,7 @@ prover project Demo --fill --no-model --offline
 prover review --project prover-project.json --dependents
 ```
 
-The last command checks the changes and the built modules that import them, then previews the diff. In `prover tui`, use `/project` for the live queue and approval dialog. The [walkthrough](docs/PROJECTS.md) covers applying, verifying, cancelling and resuming.
+The last command checks the changes and the built modules that import them, then previews the diff. In `prover`, use `/project` for the live queue and approval dialog. The [walkthrough](docs/PROJECTS.md) covers applying, verifying, cancelling and resuming.
 
 For a single goal, [continue a partial proof](docs/SEARCH.md#continue-a-partial-proof) with `try_proofs`. The agent can supply an opening tactic and use Lean's remaining goals to finish it. Run `prover compare-search FILE.lean --explore --attempts 8` to compare five local strategies.
 
@@ -28,7 +57,7 @@ Preview [Lean formatting](docs/REFACTOR.md#format-a-lean-file) with `prover form
 Run these commands inside a trusted Lake project after installing the CLI.
 
 ```bash
-prover connect mcp --test
+prover connect mcp --test --offline
 prover connect codex            # TOML
 prover connect claude           # JSON
 prover connect cursor
@@ -38,7 +67,7 @@ prover connect mcp              # generic stdio configuration
 prover connect instructions     # for agents with shell access
 ```
 
-The commands print configuration. Merge the relevant entry into your client. Generated MCP entries use the current workspace and disable the prover's own model by default. For a client with its own function loop, export `openai-tools`, `responses-tools` or `anthropic-tools` with `prover connect`. [Agent integration guide](docs/AGENT-INTEGRATION.md) covers permissions, verification, Code Mode, ACP, CI, Python, TypeScript and resumable projects.
+The local build advertises 22 MCP tools. `--test` checks the local handshake. The remaining commands print configuration for an editor or agent. Merge the relevant entry into your client. Generated MCP entries use the current workspace and disable the prover's own model by default. For a client with its own function loop, export `openai-tools`, `responses-tools` or `anthropic-tools` with `prover connect`. [Agent integration guide](docs/AGENT-INTEGRATION.md) covers permissions, verification, Code Mode, ACP, CI, Python, TypeScript and resumable projects.
 
 [Compare MCP and Node clients](clients/README.md) · [Configure a model](docs/PROVIDERS.md) · [Review a formalization](docs/ALIGNMENT.md) · [Inspect live goals](docs/LSP.md) · [Compose tools](docs/CODEMODE.md) · [Compare tactics](docs/SEARCH.md)
 
@@ -62,13 +91,13 @@ prover init
 ```bash
 prover doctor --json
 prover providers
-prover tui
+prover
 prover ask --no-model --offline 'theorem add_zero_test (n : Nat) : n + 0 = n'
 ```
 
 ### Build both repositories locally
 
-Use trusted sibling checkouts named `lean-prover` and `lean-prover-web`, or set `PROVER_WEB_DIR` to the web checkout. Install Python 3.11+, uv, Node 20+, npm and Elan. From the prover checkout, run the first command once, then use the second for subsequent builds.
+Use trusted sibling checkouts named `lean-prover-cli` and `lean-prover-org-web`, or set `PROVER_WEB_DIR` to the web checkout. Install Python 3.11+, uv, Node 20+, npm and Elan. From the prover checkout, run the first command once, then use the second for subsequent builds.
 
 ```bash
 ./scripts/build-local.sh --setup
@@ -83,7 +112,7 @@ Find [installation instructions](docs/LOCAL-BUILD.md), checksums and the compile
 
 ### Optional model
 
-In `prover tui`, press **m** then **p** for [provider setup](docs/PROVIDERS.md#choose-a-provider-in-the-terminal). Select a provider, type a model ID or choose **List IDs**, then **Use model**. The optional **Test** sends sample requests after confirmation. For Lean automation alone, run `prover tui --offline --no-model`.
+In `prover`, press **m** then **p** for [provider setup](docs/PROVIDERS.md#choose-a-provider-in-the-terminal). Select a provider, type a model ID or choose **List IDs**, then **Use model**. The optional **Test** sends sample requests after confirmation. For Lean automation alone, run `PROVER_OFFLINE=1 PROVER_NO_MODEL=1 prover`.
 
 Select the endpoint separately from the model name. Set the matching key in the environment for authenticated endpoints. Use model IDs served by that endpoint.
 
@@ -135,21 +164,17 @@ prover formalize "For all integers a and b, a + b = b + a."
 # Generate a synthetic proof corpus (statement, proof, ok) as JSONL
 prover synth-data --count 20 --out synth.jsonl   # train file: synth_train.jsonl (proven only)
 
-# Import a standard benchmark (MiniF2F Lean4 port) + type-check it
-python benchmark/import_standard.py minif2f --src <miniF2F-lean4 checkout> --split test --verify
+# Work on the validation split. Keep the held-out test set for a frozen evaluation.
+python benchmark/import_standard.py minif2f --src <miniF2F-lean4 checkout> --split valid --verify
+prover bench --problems benchmark/minif2f_valid.json --no-model --offline
 
-# Physics benchmarks (32 physics-motivated theorems across two tiers:
-# physics.json = kinematics/dynamics/energy/circuits/waves/gravitation;
-# physics_hard.json = projectile/rotation/fluids/thermo/optics/magnetism —
-# all type-check on Mathlib v4.33.0). Hammer-only floor: 31/32 solved by
-# `prover_finish` with no LLM; only `circuit_parallel` (division) needs a model.
-prover bench --problems benchmark/physics.json --max-steps 20
-prover bench --problems benchmark/physics_hard.json --max-steps 20
-prover bench --problems benchmark/minif2f_test.json
+# Two internal physics exercises, 16 statements each
+prover bench --problems benchmark/physics.json --no-model --offline
+prover bench --problems benchmark/physics_hard.json --no-model --offline
 
 # Interactive TUI: browse problems, watch live repairs, slash commands
 prover                # no args = TUI (the default entry point)
-prover tui            # explicit; or: prover tui -p 4 (parallel workers)
+prover --browse -p 4  # native Blood problem browser with four workers
 
 # Slash commands inside the TUI prompt bar (Tab-less: ctrl+space completes):
 #   /help /prove /run /stop /workers <n> /resume <id> /branch <id> [turn]
@@ -163,8 +188,8 @@ prover tui            # explicit; or: prover tui -p 4 (parallel workers)
 #   /         focus search bar
 #   m/Ctrl+O  open model profiles manager
 
-# Run the benchmark (108 theorems, JSON in benchmark/problems.json)
-prover bench --max-steps 20 --report report.json
+# Run the development set of 108 theorems with the prepared local toolchain
+prover bench --no-model --offline --report report.json --results results.json
 prover bench --parallel 4            # isolation makes parallelism safe
 prover bench --no-goal-feedback      # errors only, no LSP goal state
 prover bench --no-record             # skip JSONL session logs
@@ -185,11 +210,10 @@ prover usage 20260817-015954-proof   # one session
 prover prove "..." --output json         # one JSON event per line
 prover prove "..." --output transcript   # colored step transcript
 
-# Local leaderboard: run a subset and record the score
-prover leaderboard --run --problems benchmark/trivial.json --name my-model
-prover leaderboard --show
-# Live board: https://lean-prover.org/#board (leaderboard.json is
-# served by that site — keep it updated via `prover leaderboard --run`)
+# Record local history with the same problem file and settings when viewing it
+prover leaderboard --run --problems benchmark/trivial.json --no-model --offline --name local
+prover leaderboard --show --problems benchmark/trivial.json --no-model --offline
+# The free site publishes a separate historical archive. Nothing is uploaded.
 
 # Use lean-prover from any MCP client (Claude, opencode, Cursor, …)
 prover mcp --no-model    # JSON-RPC over stdio, see prover capabilities --json
@@ -343,7 +367,7 @@ agent/              the agent (Python)
   synth_lean.py     Lean-proved corpus JSONL writer (prover synth-lean)
 benchmark/          fixed theorem set + runner + import_standard.py + merge_reports.py
 tests/              pytest suite
-leaderboard.json    local score history (prover leaderboard; served by lean-prover-web)
+leaderboard.json    optional local history created by prover leaderboard --run
 ```
 
 ## Roadmap
@@ -354,7 +378,7 @@ leaderboard.json    local score history (prover leaderboard; served by lean-prov
 - [x] Proof trace logging + cost tracking
 - [x] Goal-state feedback via Lean LSP (`getInteractiveGoals`)
 - [x] MCP server wrapper (`prover mcp`)
-- [x] Leaderboard (local: `prover leaderboard`; live board at https://lean-prover.org/#board)
+- [x] Local leaderboard with task and search settings
 - [x] TUI: custom prove, session replay, parallel workers, Errors panel
 - [x] Clipboard (tau port: pyperclip + OSC-52 fallback, selection-aware)
 - [x] Slash commands + completions (tau pattern, 36 built-ins) + ctrl+k palette
@@ -369,8 +393,7 @@ leaderboard.json    local score history (prover leaderboard; served by lean-prov
 - [x] Session token + cost dashboard (`/usage`, per-session and across all)
 - [x] `/reload` resource change summary (problems/themes/prompts before→after)
 - [x] Thinking levels, structured failure log, `--output` renderers, `prover usage` CLI (tau port)
-- [x] Results post + public leaderboard (see leaderboard.json)
-- [x] Live leaderboard site (self-hosted `lean-prover-web`, refreshed from `leaderboard.json`)
+- [x] Separate historical results and datasets on the [free benchmark page](https://lean-prover.org/benchmarks/)
 - [x] Best-of-N search (`--n-attempts`, temperature ramp, first-proof-wins)
 - [x] Local Mathlib lemma retrieval (`PROVER_RETRIEVE=1`, ~150k-signature keyword index)
 - [x] Per-difficulty model/temperature/step routing (`PROVER_MODEL_<TIER>` table)
@@ -381,21 +404,25 @@ leaderboard.json    local score history (prover leaderboard; served by lean-prov
 - [x] LSP `runTactic` primitive (RPC present on Lean ≥ v4.22; available on our pinned v4.33.0)
 - [x] Full-file dynamic mode (`--full-file`: model writes whole files; statement enforced) + adaptive step budget (`--adaptive`)
 
-## Not yet verified / deferred (honest scope)
+## Interpreting results
 
-- Live-model verification of best-of-N, retrieval, planning, routing and
-  formalize is **unblocked** as of 2026-09-04: the active OpenCode Zen endpoint
-  (`https://opencode.ai/zen/v1`) answers `/chat/completions` and the full
-  repair loop has been verified end-to-end (a theorem proved through the LLM
-  loop, $0 cost). The earlier "HF backup endpoint hangs" blocker no longer
-  applies to the configured endpoint.
-- The `runTactic` RPC exists on the pinned Lean v4.33.0 toolchain (added in
-  Lean v4.22); the primitive is unit-tested but needs live re-verification.
-- Full MiniF2F test run (244 problems) **completed 2026-09-04**: **83/244**
-  (34%), all proved proofs validator-checked, $0 cost, 4916 tokens, parallel-4.
-  Report: `benchmark/minif2f_report.json`. (Statements all type-check on
-  Mathlib v4.33.0.)
-- Mathlib v4.33.0 landed (`grind` tactic available and used as the strongest hammer). The verifier-reward RL *data* pipeline (`prover rl-data`) is in; actual GRPO fine-tuning is deferred — it needs a trainable/GPU policy model this box lacks (see `agent/finetune.py`). Upstream contributions are deferred.
+The [benchmark guide](docs/GUIDE.md#6-benchmarks) describes local reports.
+Use `--offline --no-model` to run with local Lean alone. When the checker cannot
+run, an incomplete report preserves the reason. Do not turn it into a solver
+score. A saved summary cannot establish a new proof. Replay the exact source
+against its independent specification under the pinned environment.
+
+On MiniF2F test, the project reported 83/244 on September 4 and later
+126/244 without a model. The earlier account describes four workers and
+4,916 tokens. Individual proof files and replay receipts are unavailable
+here. The December 23 automation recording of 108/108 uses a development set.
+None of those figures measures the current build. The earlier September report
+of OpenCode Zen access and a zero-cost demonstration does not establish current
+endpoint availability or pricing.
+
+Live toolchain acceptance, Lean's `runTactic` RPC and real provider workflows
+need fresh tests. Training data export and training a policy are separate
+operations. No policy training or publication is implied by these examples.
 
 ## Model profiles (`/models` in the TUI)
 

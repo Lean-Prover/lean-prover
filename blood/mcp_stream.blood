@@ -1,0 +1,135 @@
+// Each in-flight JSON-RPC request borrows a fixed slot. The reader keeps the
+// request ID until the worker publishes completion and relinquishes its slot.
+namespace prover
+
+priv struct McpWriter {
+    lock: std.sync.Semaphore = std.sync.Semaphore.new(1),
+    failed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+priv struct McpWork { items: Vec<std.json.Value>, slot: u64, batch: bool }
+
+priv fn mcp_active(signals: RunSignals) -> bool { signals.done.load(.Acquire) == 0 }
+
+priv fn mcp_cancel(signals: RunSignals) {
+    if mcp_active(signals) { signals.stop.store(1, .Release) }
+}
+
+priv fn mcp_start(signals: RunSignals) {
+    reset_progress(signals)
+    signals.done.store(0, .Release)
+}
+
+priv fn mcp_output(writer: McpWriter, frame: std.json.Value, signals: RunSignals = RunSignals {})
+    needs { std.sys.Stdio } fails { Problem } {
+    let line = frame.encode()
+    writer.lock.acquire(1)
+    defer writer.lock.release(1)
+    if signals.stop.load(.Acquire) != 0 { return }
+    if writer.failed.load(.Acquire) != 0 || (try put_line(line)).is_err() {
+        writer.failed.store(1, .Release)
+        fail problem("cannot write MCP response")
+    }
+}
+
+priv fn report_progress(opts: Options, signals: RunSignals, writer: McpWriter, message: str) needs { std.sys.Stdio } {
+    let token = opts.progress_token
+    if (!token.is_number() && !token.is_str()) || signals.stop.load(.Acquire) != 0 { return }
+    let n = signals.notifications.fetch_add(1, .AcqRel)+1
+    let clipped = message[0..message.floor_char_boundary(std.num.min(message.len(), 2048u64))].clone()
+    let params = object([("progressToken", token.clone()), ("progress", number(n)), ("message", string(clipped))])
+    let event = object([("jsonrpc", string("2.0")), ("method", string("notifications/progress")), ("params", params)])
+    if (try mcp_output(writer, event, signals)).is_err() { signals.stop.store(1, .Release) }
+}
+
+priv fn mcp_run(work: McpWork, root: str, access: Options, writer: McpWriter, signals: RunSignals, busy: bool = false)
+    needs { Runtime } fails { Problem } {
+    defer signals.done.store(1, .Release)
+    let replies: Vec<std.json.Value> = []
+    for item in work.items {
+        if signals.stop.load(.Acquire) != 0 { return }
+        signals.notifications.store(0, .Release)
+        let answer = if busy && text(item, "method") == "tools/call" && has_key(item, "id") {
+            mcp_error(protocol_id(item), -32000, "MCP tool queue is full")
+        } else { mcp_one(root, item, access, signals, writer) }
+        if answer.is_null() { continue }
+        if work.batch { replies.push(move answer) }
+        else { mcp_output(writer, answer, signals)? }
+    }
+    if !replies.is_empty() { mcp_output(writer, array(move replies), signals)? }
+}
+
+priv fn mcp_worker(queue: std.sync.Channel<McpWork>, slots: Vec<RunSignals>, root: str, access: Options,
+                   writer: McpWriter, vars: std.sys.EnvMap) -> bool needs { Worker } {
+    provide { std.sys.Env.Fixed(vars.clone()) } {
+        while (try queue.recv()) is .Ok(work) {
+            if (try mcp_run(work, root, access, writer, slots[work.slot])).is_err() { return false }
+        }
+        true
+    }
+}
+
+priv fn mcp_reader(queue: std.sync.Channel<McpWork>, slots: Vec<RunSignals>, root: str, access: Options,
+                   writer: McpWriter, threaded: bool) needs { Runtime } fails { Problem } {
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    let active: Vec<str> = ["" for _ in 0..slots.len()]
+    while next_line(mut input)? is .Some(line) {
+        if writer.failed.load(.Acquire) != 0 { fail problem("cannot write MCP response") }
+        if line.len() > 4194304 { mcp_output(writer, mcp_error(.Null, -32700, "frame too large"))?; continue }
+        let raw = line.to_str() ?? "{"
+        if raw.trim().is_empty() { continue }
+        let .Ok(msg) = (try std.json.decode_value_bytes(raw, 64)) else {
+            mcp_output(writer, mcp_error(.Null, -32700, "parse error"))?
+            continue
+        }
+        let batch = msg.is_array()
+        if batch && (msg.len() == 0 || msg.len() > 128) {
+            mcp_output(writer, mcp_error(.Null, -32600, "expected 1 to 128 messages"))?
+            continue
+        }
+        let items: Vec<std.json.Value> = if batch { elements(msg)? } else { [msg.clone()] }
+        let queued = false
+        for item in items {
+            let method = text(item, "method")
+            if method == "notifications/cancelled" {
+                let id = field(field(item, "params"), "requestId")
+                if id.is_str() || id.is_number() {
+                    let key = id.encode()
+                    for i in 0..active.len() {
+                        if active[i] == key { mcp_cancel(slots[i]) }
+                    }
+                }
+            } else if method == "tools/call" && has_key(item, "id") { queued = true }
+        }
+        let slot = 0u64
+        while slot < slots.len() && mcp_active(slots[slot]) { slot += 1 }
+        let work = McpWork { items, slot, batch }
+        if !queued || !threaded || slot == slots.len() {
+            mcp_run(work, root, access, writer, RunSignals {}, queued && threaded)?
+            continue
+        }
+        active[slot] = if batch { "" } else { protocol_id(msg).encode() }
+        mcp_start(slots[slot])
+        if queue.try_send(work.clone()).is_err() { mcp_run(work, root, access, writer, slots[slot], true)? }
+    }
+}
+
+priv fn serve_mcp(root: str, access: Options) needs { Runtime, std.tasks.Tasks } fails { Problem } {
+    let queue = std.sync.Channel.new<McpWork>(16)
+    defer queue.release()
+    let writer = McpWriter {}
+    let width = std.tasks.Tasks.width()
+    let workers = if width > 1 { std.num.min(4u64, width-1) } else { 0u64 }
+    let slots: Vec<RunSignals> = [RunSignals {} for _ in 0..workers+16]
+    if workers == 0 { mcp_reader(queue, slots, root, access, writer, false)?; return }
+    let vars = std.sys.Env.snapshot()
+    scope {
+        let pool = fork {
+            std.tasks.for_n_bounded(workers, workers, { _ => mcp_worker(queue, slots, root, access, writer, vars) })
+        }
+        let result = try mcp_reader(queue, slots, root, access, writer, true)
+        queue.close()
+        let done = std.tasks.Task.join_ok(move pool)
+        result?
+        if done.contains(false) { fail problem("MCP output stream closed") }
+    }
+}

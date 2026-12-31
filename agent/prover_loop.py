@@ -120,6 +120,7 @@ STATEMENT_CASES = 2000       # cases tested for a counterexample before the mode
 # Lean messages no proof can fix: the project is not ready.
 _SETUP_PROBLEMS = (
     (re.compile(r"\(failed to launch: (.*)\)"), "Lean could not be started ({}). Install it with elan: https://lean-lang.org/install/"),
+    (re.compile(r"^\(strict sandbox failed: (.*)\)$"), "The selected sandbox could not start ({})."),
     (re.compile(r"unknown module prefix 'Mathlib'|of module Mathlib does not exist"),
      "Mathlib is not built. Run `lake exe cache get` and `lake build` in {dir}"),
     (re.compile(r"the audit could not run: (.*)", re.DOTALL), "the finished proof could not be checked: {}"),
@@ -131,6 +132,16 @@ def _setup_problem(output: str, lean_dir: Path) -> str | None:
         if m := pattern.search(output):
             return advice.format(m[1].strip() if m.groups() else "", dir=lean_dir)
     return None
+
+
+def _execution_failure(output: str, lean_dir: Path) -> tuple[str, str] | None:
+    """Recognize the local runner's failure diagnostics before spending a repair step."""
+    if timeout := re.fullmatch(r"\(process group killed: timeout after (\d+)s\)", output.strip()):
+        return "timed_out", f"Lean timed out after {timeout[1]} seconds."
+    if problem := _setup_problem(output, lean_dir):
+        return "unavailable", problem
+    return None
+
 
 # Full-file mode (--full-file): the model owns the whole file — imports,
 # helper lemmas, definitions — and must prove the given theorem. The repair
@@ -190,6 +201,28 @@ class Result:
     model_calls: int = 0
     pricing_status: str = "not_used"
     termination: str = ""
+    check: dict | None = None
+
+
+def proof_outcome(r: Result, statement: str | None = None) -> str:
+    """Classify a fresh local result against the exact requested theorem."""
+    from .disprove import is_refuted
+    from .validate import matches_proof
+
+    if getattr(r, "stopped", False):
+        return "cancelled"
+    if getattr(r, "error", ""):
+        reason = getattr(r, "termination", "")
+        return reason if reason in {"timed_out", "unavailable"} else "error"
+    original = getattr(r, "statement", "")
+    if not original or statement is not None and original != statement:
+        return "unresolved"
+    negative = getattr(r, "refutation", None)
+    if r.proved:
+        if not negative and matches_proof(original, r.proof, getattr(r, "check", None)):
+            return "verified"
+        return "unresolved"
+    return "refuted" if is_refuted(original, negative) else "unresolved"
 
 
 def run_metadata(r: Result) -> dict:
@@ -256,13 +289,7 @@ def _claim_lean_file(path: Path):
 
 
 def _split_signature(statement: str) -> str:
-    """Return the theorem signature up to and including `:= by`.
-
-    Accepts statements given with or without a trailing proof. Benchmarks with
-    scaffolding definitions ahead of the theorem (Putnam `_solution` scaffolds,
-    FormalQualBench namespaces) carry multiple `:= by`s — the target theorem is
-    always the LAST declaration, so we cut at the last one.
-    """
+    """Select the last target declaration, preserving its type and scaffolding."""
     return lean.split_signature(statement)
 
 
@@ -291,12 +318,15 @@ def _tactic_block(code: str) -> str:
     """
     if m := re.match(r"\s*by\b[ \t]*\n?", code):
         return code[m.end():]
-    decls = list(_DECL_START_RE.finditer(code))
+    decls = list(_DECL_START_RE.finditer(lean.mask_comments(code, literals=True)))
     if not decls:
         return code
     code = code[decls[-1].start():]
-    m = re.search(r":=\s*by\b[ \t]*\n?", code)
-    return code[m.end():] if m else ""
+    at = lean.declaration_assignment(code)
+    if at is None:
+        return ""
+    m = re.match(r":=\s*by\b[ \t]*\n?", lean.mask_comments(code[at:]))
+    return code[at + m.end():] if m else ""
 
 
 def _extract_body(text: str) -> str:
@@ -348,13 +378,16 @@ def _extract_full_file(text: str, signature: str) -> str | None:
     name = _target_name(signature)
     if name is None:
         return code
-    decl = re.compile(rf"(?ms)^(?:@\[[^\]]*\]\s*)?(?:theorem|lemma)\s+{re.escape(name)}(?![\w'.]).*?:=\s*by\b")
-    mm = decl.search(lean.mask_comments(code))
+    decl = re.compile(rf"(?m)^(?:@\[[^\]]*\]\s*)?(?:theorem|lemma)\s+{re.escape(name)}(?![\w'.])")
+    mm = decl.search(lean.mask_comments(code, literals=True))
     if not mm:
+        return None
+    at = lean.declaration_assignment(code, mm.end())
+    if at is None or not (marker := re.match(r":=\s*by\b", lean.mask_comments(code[at:]))):
         return None
     # keep anything before the decl (helpers/opens) and after `:= by` (the
     # model's tactic body); the declaration itself is replaced by ours.
-    return _without_scaffold(code[: mm.start()], signature) + signature + code[mm.end():]
+    return _without_scaffold(code[: mm.start()], signature) + signature + code[at + marker.end():]
 
 
 _NAMED_RE = re.compile(r"\b(?:theorem|lemma|def|abbrev|structure|inductive|class|instance)\s+([^\s:({\[]+)")
@@ -463,9 +496,20 @@ def _seed_resume(manager, resume_from, branch_at, branch_summary, emit, fingerpr
     return history, body
 
 
+def hammer_settings() -> dict:
+    """Effective initial tactics and search limits, also recorded by benchmarks."""
+    if not os.environ.get("PROVER_SEARCH"):
+        return {"tactic": "prover_finish", "automation": Automation.enabled()}
+    requested = os.environ.get("PROVER_SEARCH_DEPTH", "3").split(",")
+    depths = [value.strip() for value in requested if value.strip().isascii() and value.strip().isdigit()]
+    budget = os.environ.get("PROVER_SEARCH_BUDGET", "1000")
+    return {"tactic": "prover_search", "depths": depths or ["3"],
+            "budget": budget if budget.isascii() and budget.isdigit() else "1000"}
+
+
 def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
-                    target_file, write_file, check_file, emit, stop_requested,
-                    finish):
+                    write_file, check_file, emit, stop_requested,
+                    finish, lean_dir):
     """One-shot hammer tactics before any LLM tokens.
 
     Returns (body, early_result). ``early_result`` is a completed :class:`Result`
@@ -473,15 +517,12 @@ def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
     otherwise it is None and ``body`` is the initial proof body to run.
     """
     if body is None and not skip_hammers:
-        prepass = "prover_search" if os.environ.get("PROVER_SEARCH") else "prover_finish"
+        plan = hammer_settings()
+        prepass = plan["tactic"]
         prepass_opts = ""
-        depths = ["3"]
-        budget = "1000"
+        depths = plan.get("depths", ["3"])
         if prepass == "prover_search":
-            raw_depths = os.environ.get("PROVER_SEARCH_DEPTH", "3")
-            depths = [d for d in raw_depths.split(",") if d.strip().isdigit()] or ["3"]
-            b = os.environ.get("PROVER_SEARCH_BUDGET", "1000")
-            budget = b if b.isdigit() else "1000"
+            budget = plan["budget"]
             prepass_opts = "set_option maxHeartbeats 0\n"
             if budget != "1000":
                 prepass_opts += f"set_option prover_search.budget {budget}\n"
@@ -490,13 +531,16 @@ def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
         output = ""
         for d in depths:
             if stop_requested():
-                return body, finish(False, 0, "", stopped=True)
+                return body, finish(False, 0, stopped=True)
             tactic = f"prover_search {d}" if prepass == "prover_search" else "prover_finish"
             write_file(prepass_opts + signature + "\n  " + tactic, SUPPORT_HEADER)
             ok, output = check_file()
             if ok:
                 emit("hammer", i=1, total=1, tactic=tactic, ok=True, output="")
-                return body, finish(True, 1, target_file.read_text())
+                return body, finish(True, 1)
+            if failure := _execution_failure(output, lean_dir):
+                emit("hammer", i=1, total=len(depths), tactic=tactic, ok=False, output=output[-500:])
+                return body, finish(False, 0, termination=failure[0], error=failure[1])
             if prepass != "prover_search":
                 break
             if d != depths[-1]:
@@ -518,8 +562,9 @@ def _hammer_prepass(*, signature, full_file, content, skip_hammers, body,
                 emit("hammer", i=i + 1, total=len(HAMMERS) + 1, tactic=hammer,
                      ok=ok, output="" if ok else output[-500:])
                 if ok:
-                    return body, finish(True, i, target_file.read_text())
-        emit("llm_start")
+                    return body, finish(True, i)
+                if failure := _execution_failure(output, lean_dir):
+                    return body, finish(False, 0, termination=failure[0], error=failure[1])
         body = "  sorry"  # placeholder so the first build reports sorry
     if body is not None:
         write_file(signature + "\n" + body)
@@ -673,7 +718,11 @@ def prove(
 
     # Per-difficulty routing: env overrides (PROVER_MODEL_<TIER> etc.) win,
     # otherwise fall back to the caller's model/temperature/step defaults.
-    if difficulty is not None:
+    from .provider_config import models_disabled
+
+    if models_disabled() or max_steps <= 0:
+        max_steps = 0
+    elif difficulty is not None:
         from .router import select as router_select
 
         cfg = router_select(difficulty, model=model_name, temperature=temperature,
@@ -681,9 +730,7 @@ def prove(
         model_name = cfg["model"]
         temperature = cfg.get("temperature", temperature)
         max_steps = cfg.get("max_steps", max_steps)
-    if os.getenv("PROVER_NO_MODEL") == "1":
-        max_steps = 0
-    active_model = model_name or client.model()
+    active_model = (model_name or client.model()) if max_steps else ""
     provider = llm.provider_for_run(active_model).public_info() if llm_client is None and max_steps > 0 else None
 
     session = Session(problem_id=problem_id)
@@ -739,13 +786,14 @@ def prove(
     first: Look | None = None     # what automation says about the bare statement
     sketch: Look | None = None    # and about the reply being checked
     best: tuple[tuple[int, int], str, str] | None = None
+    proof_check: dict | None = None
     plain = True                  # the file needs nothing but Mathlib
 
     def write_file(b: str, header: str = HEADER) -> None:
         nonlocal content, plain
         content, plain = b, header == HEADER
         target_file.parent.mkdir(parents=True, exist_ok=True)
-        target_file.write_text(header + lemma_bank + b + "\n", encoding="utf-8")
+        target_file.write_bytes((header + lemma_bank + b + "\n").encode())
 
     def check_file(from_model: bool = True) -> tuple[bool, str]:
         """Compile the target file, then audit it (agent/validate.py).
@@ -754,9 +802,9 @@ def prove(
         a changed statement all compile. A failed audit counts as a failed
         check: the model hears why, and the proof is never recorded.
 
-        What automation wrote was tried a moment ago: one fresh compile with
-        the audit is enough."""
-        nonlocal sketch
+        Automation and models use the same independent acceptance check."""
+        nonlocal sketch, proof_check
+        proof_check = None
         from .validate import audit_file, audit_own, runs_code
 
         sketch = None
@@ -776,7 +824,7 @@ def prove(
                 if not sketch.done:
                     return False, f"The sketch is accepted. Its steps:\n{sketch.notes()}\n"
         output = ""
-        if from_model and sketch is None or os.environ.get("PROVER_SKIP_AXIOM_AUDIT") == "1":
+        if from_model and sketch is None:
             proved, output = runner.check_file(target_file, lean_dir)
             if not proved:
                 return False, output
@@ -786,6 +834,7 @@ def prove(
                else audit_own(target_file, lean_dir, statement))
         if not res.ok:
             return False, f"{res.reason}\n"
+        proof_check = res.evidence
         return True, output
 
     # LSP session for goal-state feedback (lazily started, may stay None).
@@ -815,9 +864,21 @@ def prove(
             return None
 
     def finish(
-        proved: bool, steps: int, proof: str, stopped: bool = False,
+        proved: bool, steps: int, *, stopped: bool = False,
         error: str = "", refutation: dict | None = None, termination: str = "",
     ) -> Result:
+        proof = ""
+        if proved:
+            from .validate import matches_proof
+
+            try:
+                proof = target_file.read_bytes().decode()
+            except (OSError, UnicodeError):
+                proof = ""
+            if stop_requested():
+                proved, stopped, proof = False, True, ""
+            elif not matches_proof(statement, proof, proof_check):
+                proved, proof, error = False, "", "The proof changed or the audit did not bind these exact inputs."
         _, best_attempt, open_goals = best if best and not proved else (None, "", "")
         secs = time.time() - t0
         if file_lock:
@@ -850,7 +911,7 @@ def prove(
             provider=provider,
             stopped=stopped,
             session_id=session.id if session_open else None,
-            **({"proof": proof.removeprefix(HEADER).strip("\n")} if proved else {}),
+            **({"proof": proof, "check": proof_check} if proved else {}),
             **({"error": error} if error else {}),
             **({"termination": termination} if termination else {}),
             **({"refutation": refutation} if refutation else {}),
@@ -886,6 +947,7 @@ def prove(
             lean_file=str(target_file),
             error=error,
             refutation=refutation,
+            check=proof_check if proved else None,
             best_attempt=best_attempt,
             open_goals=open_goals,
             model=active_model,
@@ -916,37 +978,51 @@ def prove(
     if first is not None:
         write_file(placeholder)
         if first.stopped:
-            emit("hammer", i=1, total=1, tactic="automation", ok=False, output=first.errors[0]["text"])
+            reason = first.errors[0]["text"] if first.errors else "Lean stopped before finishing the check."
+            emit("hammer", i=1, total=1, tactic="automation", ok=False, output=reason)
+            return finish(False, 0, termination=first.stop_reason or "unavailable", error=reason)
         elif first.errors:
             report = first.report(str(target_file))
-            problem = _setup_problem(report, lean_dir)
-            if problem or not full_file:      # a whole file may bring the missing `open`
-                return finish(False, 0, "", error=problem or f"the statement does not compile:\n{report}")
+            if failure := _execution_failure(report, lean_dir):
+                return finish(False, 0, termination=failure[0], error=failure[1])
+            if not full_file:      # a whole file may bring the missing `open`
+                return finish(False, 0, error=f"the statement does not compile:\n{report}")
             first = None
         elif lean.has_gap(signature):
-            return finish(False, 0, "", error=(
+            return finish(False, 0, error=(
                 "the statement itself contains `sorry`. Fill in that value first: nothing can be proved about it"))
         elif gap := first.refuted:
-            emit("refuted", values=gap.refutation["values"], proof=gap.refutation["proof"])
-            return finish(False, 0, "", refutation=gap.refutation)
+            from . import disprove, leantool
+
+            try:
+                evidence = disprove.replay(lean_dir, statement, gap.refutation, HEADER)
+            except (OSError, leantool.LeanToolError) as exc:
+                return finish(False, 0, termination="unavailable", error=f"refutation check unavailable: {exc}")
+            if stop_requested():
+                return finish(False, 0, stopped=True)
+            if not disprove.is_refuted(statement, evidence):
+                return finish(False, 0, termination="unconfirmed_counterexample")
+            emit("refuted", values=evidence["values"], proof=evidence["proof"])
+            return finish(False, 0, refutation=evidence)
         elif first.done:
             write_file(first.text.removeprefix(strict("").rstrip("\n")).strip("\n"))
             ok, output = check_file(from_model=False)
             emit("hammer", i=1, total=1, tactic=first.gaps[-1].solution, ok=ok, output="" if ok else output[-500:])
             if ok:
-                return finish(True, 1, target_file.read_text(encoding="utf-8"))
+                return finish(True, 1)
+            if failure := _execution_failure(output, lean_dir):
+                return finish(False, 0, termination=failure[0], error=failure[1])
             write_file(placeholder)
         else:
             emit("hammer", i=1, total=1, tactic="automation", ok=False, output=first.goals[-500:])
         body = "  sorry"
-        emit("llm_start")
     else:
         # Automation cannot run here (or our own search was asked for).
         body, early = _hammer_prepass(
             signature=signature, full_file=full_file, content=content,
-            skip_hammers=skip_hammers, body=body, target_file=target_file,
+            skip_hammers=skip_hammers, body=body,
             write_file=write_file, check_file=check_file, emit=emit,
-            stop_requested=stop_requested, finish=finish)
+            stop_requested=stop_requested, finish=finish, lean_dir=lean_dir)
         if early is not None:
             return early
     if automation.ready():
@@ -960,8 +1036,11 @@ def prove(
         total_tokens += total
         charges.append(charge)
 
+    if stop_requested():
+        return finish(False, 0, stopped=True)
     if max_steps < 1:
-        return finish(False, 0, "")          # automation only
+        return finish(False, 0)          # automation only
+    emit("llm_start")
 
     # ---- Lemma planning: prove helper lemmas first, prepend proven ones.
     lemma_bank = _run_lemma_plan(
@@ -987,7 +1066,7 @@ def prove(
         while step < max_steps:
             step += 1
             if stop_requested():
-                return finish(False, step - 1, "", stopped=True)
+                return finish(False, step - 1, stopped=True)
             if content != checked:                # after a failed request there is nothing new
                 ok, output = check_file()
                 checked = content
@@ -995,10 +1074,10 @@ def prove(
             ndiag = len(diags)
             if ok:
                 emit("build", step=step, ok=True, diagnostics=0, summary="all goals solved")
-                return finish(True, step, target_file.read_text(encoding="utf-8"))
-            if problem := _setup_problem(output, lean_dir):
+                return finish(True, step)
+            if failure := _execution_failure(output, lean_dir):
                 # Asking the model again would only cost money.
-                return finish(False, step, "", error=problem)
+                return finish(False, step, termination=failure[0], error=failure[1])
 
             report = runner.error_report(lean_dir, output)
             emit("build", step=step, ok=False, diagnostics=ndiag,
@@ -1092,7 +1171,7 @@ def prove(
             emit("llm_request", step=step)
             resp = client.chat(system_prompt, history, temperature=temperature, model_name=active_model)
             if reason := getattr(resp, "termination", ""):
-                return finish(False, step - 1, "", stopped=reason == "cancelled", termination=reason)
+                return finish(False, step - 1, stopped=reason == "cancelled", termination=reason)
             charge = llm.response_cost(resp, active_model, client.estimate_cost)
             spent(resp.prompt_tokens, resp.completion_tokens, resp.total_tokens, charge)
             if resp.content.startswith("[LLM error"):
@@ -1101,7 +1180,7 @@ def prove(
                     context=diag_context, phase=f"step-{step}", error=resp.content
                 )
                 if is_final_error(resp.content):
-                    return finish(False, step, "", error=resp.content.strip("[]").removeprefix("LLM error: "))
+                    return finish(False, step, error=resp.content.strip("[]").removeprefix("LLM error: "))
                 history.append({"role": "assistant", "content": "(no response)"})
                 continue
             rejected_dup = False
@@ -1183,14 +1262,14 @@ def prove(
             emit("build", step=max_steps, ok=ok, diagnostics=0 if ok else len(diags),
                  summary="all goals solved" if ok else (diags[0].message if diags else "sorry / not proved"))
             if ok:
-                return finish(True, max_steps, target_file.read_text(encoding="utf-8"))
+                return finish(True, max_steps)
             goals = get_goals() or ""
             if best is None or _distance(diags, goals, sketch) < best[0]:
                 best = (_distance(diags, goals, sketch), content, goals)
 
         # Keep finish() inside try so the "result" event is written before
         # finally closes the session file handle.
-        return finish(False, max_steps, "")
+        return finish(False, max_steps)
 
     finally:
         if file_lock:

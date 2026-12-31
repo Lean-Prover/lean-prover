@@ -1,0 +1,154 @@
+namespace prover
+
+// An index offset is stored as its position at n = 16. This gives both
+// n - d and n + d a natural-number representation for 0 ≤ d ≤ 16.
+priv struct SequenceIndex { suffix: str, position: u64 }
+priv struct SequenceValue { index: u64, fact: str, body: Vec<Monomial> }
+priv struct Recurrence {
+    name: str, kind: str, rule: str, guards: u64, variable: str, left: str, right: str,
+    indices: Vec<SequenceIndex>, low: u64, order: u64,
+    start: u64 = 0, known: Vec<SequenceValue> = [], wanted: Vec<u64> = [],
+}
+
+priv fn lower_index(condition: str, n: str) -> u64 fails { Problem } {
+    let p = condition.split_whitespace()
+    if p.len() != 3 { fail problem("unsupported recurrence guard") }
+    let reverse = p[2] == n && (p[1] == "<" || p[1] == "≤")
+    if !reverse && (p[0] != n || (p[1] != ">" && p[1] != "≥")) { fail problem("expected an index lower bound") }
+    let bound = std.num.parse_u64(if reverse { p[0].clone() } else { p[2].clone() }) ?? 65
+    if bound > 64 { fail problem("large recurrence guard") }
+    bound + if p[1] == "<" || p[1] == ">" { 1 } else { 0 }
+}
+
+priv fn sequence_indices(body: str, name: str, variable: str) -> Vec<SequenceIndex> fails { Problem } {
+    let words = goal_words(body)
+    let seen: Vec<SequenceIndex> = []
+    for i in 0..words.len() {
+        if words[i] != name { continue }
+        if i+1 >= words.len() { fail problem("missing sequence index") }
+        let suffix = ""
+        let position = 16u64
+        if words[i+1] == "(" {
+            if i+5 >= words.len() || words[i+2] != variable || words[i+5] != ")" || (words[i+3] != "+" && words[i+3] != "-") {
+                fail problem("expected a fixed index shift")
+            }
+            let amount = std.num.parse_u64(words[i+4]) ?? 17
+            if amount > 16 { fail problem("large index shift") }
+            suffix = " ${words[i+3]} $amount"
+            position = if words[i+3] == "+" { 16+amount } else { 16-amount }
+        } else if words[i+1] != variable { fail problem("unknown sequence index") }
+        if !seen.any({ ix => ix.suffix == suffix }) { seen.push(SequenceIndex { suffix, position }) }
+    }
+    if seen.len() < 2 { fail problem("expected a recurrence") }
+    seen
+}
+
+priv fn read_recurrence(aim: Aim, name: str, kind: str, rule: PremiseVar) -> Recurrence fails { Problem } {
+    let text = rule.kind.strip_prefix("∀ ") ?? ""
+    let .Ok(header) = (try text.split_once(", ")) else { fail problem("expected quantified recurrence") }
+    let (vs, cond) = aim_binders(header.before, "ℕ")
+    if vs.len() != 1 || (vs[0].kind != "ℕ" && vs[0].kind != "Nat") { fail problem("expected a single index") }
+    let n = vs[0].name
+    let parts = goal_cut(header.after, " → ")
+    let first = if cond.is_empty() { 0u64 } else { lower_index(cond, n)? }
+    let guards = if cond.is_empty() { 0u64 } else { 1u64 }
+    for i in 0..parts.len()-1 { first = std.num.max(first, lower_index(parts[i], n)?); guards += 1 }
+    let body = parts[parts.len()-1]
+    let sides = goal_cut(body, " = ")
+    if sides.len() != 2 || contains_any(body, ["∧", "∨", "∑", "∏", "∃", "∀", "¬", "→", "↔"]) {
+        fail problem("unsupported recurrence body")
+    }
+    let indices = sequence_indices(body, name, n)?
+    let low = 32u64
+    let high = 0u64
+    for ix in indices { low = std.num.min(low, ix.position); high = std.num.max(high, ix.position) }
+    if high <= low || high-low > 6 || guards > 4 { fail problem("unsupported recurrence order") }
+    let seq = Recurrence { name: name.clone(), kind: kind.clone(), rule: rule.name.clone(), guards,
+        variable: n.clone(), left: sides[0].clone(), right: sides[1].clone(), indices, low, order: high-low }
+    for h in aim.facts {
+        for part in goal_cut(h.kind, " ∧ ") {
+            let pair = goal_cut(part, " = ")
+            if pair.len() != 2 { continue }
+            for i in 0..2 {
+                let call = pair[i].split_whitespace()
+                if call.len() != 2 || call[0] != name || mentions(pair[1-i], name) { continue }
+                let index = std.num.parse_u64(call[1]) ?? 96
+                if index >= 96 { continue }
+                let .Ok(value) = (try polynomial(pair[1-i], kind)) else { continue }
+                let fact = if part == h.kind { h.name.clone() } else { "‹$part›" }
+                seq.known.push(SequenceValue { index, fact, body: value.clone() })
+            }
+        }
+    }
+    seq.start = if first+low >= 16 { first+low-16 } else { 0 }
+    for skip in 0..5 {
+        let complete = for j in 0..seq.order {
+            if !seq.known.any({ x => x.index == seq.start+skip+j }) { break false }
+        } else { true }
+        if complete { seq.start += skip; break }
+    }
+    let words = goal_words(goal_context(aim))
+    for i in 1..words.len() {
+        if words[i-1] != name { continue }
+        let index = std.num.parse_u64(words[i]) ?? 1000001
+        if index < seq.start+seq.order || index > 1000000 || seq.wanted.contains(index) { continue }
+        seq.wanted.push(index)
+        if seq.wanted.len() == 8 { break }
+    }
+    seq
+}
+
+priv fn sequence_next(seq: Recurrence, terms: Vec<Vec<Monomial>>) -> Vec<Monomial> fails { Problem } {
+    let n = terms.len()+16-seq.low-seq.order
+    let value = ValueAt { name: seq.variable.clone(), value: constant_poly(count_q(n)) }
+    let reader = PolyReader { words: goal_words(seq.left), kind: seq.kind.clone(), values: [value],
+                              sequence: seq.name.clone(), terms: terms.clone() }
+    reader.terms.push(var_poly("?"))
+    let left = read_poly(mut reader)?
+    reader.words = goal_words(seq.right)
+    reader.at = 0
+    let right = read_poly(mut reader)?
+    let rest = add_poly(left, right, whole_q(-1))?
+    let size = poly_coeff(rest, ["?"])
+    if size.top.is_zero() || rest.any({ t => t.powers.len() > 1 && t.powers.contains("?") }) {
+        fail problem("next term is not determined")
+    }
+    let other = [t.clone() for t in rest if !t.powers.contains("?")]
+    let result = add_poly([], other, div_q(whole_q(-1), size)?)?
+    if (seq.kind == "ℕ" || seq.kind == "ℤ") && result.any({ t => t.coeff.bottom != std.bigint.BigInt.one() ||
+        (seq.kind == "ℕ" && t.coeff.top.is_neg()) }) { fail problem("expected a whole sequence term") }
+    if result.len() > 16 || result.any({ t => t.coeff.top.bit_len() > 200 }) { fail problem("sequence grows too fast") }
+    result
+}
+
+priv fn sequence_terms(seq: Recurrence, count: u64, modulus: u64 = 0) -> Vec<Vec<Monomial>> fails { Problem } {
+    if count > 256 || seq.start > 96 || seq.order == 0 || seq.start+16 < seq.low { fail problem("invalid sequence range") }
+    let terms: Vec<Vec<Monomial>> = []
+    for i in 0..seq.start+seq.order {
+        let p = var_poly("(${seq.name} $i)")
+        for x in seq.known { if x.index == i { p = x.body.clone(); break } }
+        if i >= seq.start && modulus != 0 { p = constant_poly(count_q(as_natural(poly_constant(p)?)?%modulus)) }
+        terms.push(move p)
+    }
+    while terms.len() < seq.start+count {
+        let .Ok(next) = (try sequence_next(seq, terms)) else { break }
+        if modulus != 0 { terms.push(constant_poly(count_q(as_natural(poly_constant(next)?)?%modulus))) }
+        else { terms.push(next.clone()) }
+    }
+    terms.slice(seq.start, terms.len())
+}
+
+test "sequence reader computes terms from guarded or implicit equations" {
+    try {
+        let a = goal_parts("p q : ℝ\na : ℕ → ℝ\nh : ∀ (n : ℕ), a (n + 2) - a (n + 1) = a (n + 1) - a n\nh₁ : a 1 = p\nh₂ : a 2 = 9\n⊢ a 2010 = 8041")
+        let seq = read_recurrence(a, "a", "ℝ", a.facts[1])?
+        assert seq.order == 2 && seq.start == 1 && seq.wanted == [2010u64]
+        let terms = sequence_terms(seq, 8)?
+        assert terms.len() == 8 && show_poly(terms[2]) == "-p + 18"
+        let t = goal_parts("t : ℕ → ℚ\nh₀ : t 1 = 20\nh₁ : t 2 = 21\nh₂ : ∀ n ≥ 3, t n = (5 * t (n - 1) + 1) / (25 * t (n - 2))\n⊢ (t 2020).num = 101")
+        let rule = read_recurrence(t, "t", "ℚ", t.facts[3])?
+        let samples = sequence_terms(rule, 20)?
+        assert rule.guards == 1 && samples.len() == 20
+        assert samples[4] == samples[9] && show_poly(samples[4]) == "101 / 525"
+    } catch { _ => assert false }
+}

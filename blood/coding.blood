@@ -1,0 +1,58 @@
+namespace prover
+
+// An unattended coding session needs a grant before changing a file or
+// invoking a shell. Only the terminal can provide a one-time confirmation.
+priv fn coding_grant(root: str, name: str, args: std.json.Value, interactive: bool)
+    needs { Runtime } fails { Problem } {
+    if !trusted_project(root)? { fail problem("coding requires a trusted workspace") }
+    let rules = policy()?
+    let decision = permission(rules, name, args, root)
+    if decision == "deny" { fail problem("permission denied for $name") }
+    if decision == "allow" { return }
+    let mode = permission_mode(rules)?
+    if name != "bash" && (mode == "auto" || mode == "yolo") { return }
+    if !interactive { fail problem("permission required for $name") }
+    let encoded = clean_text(args.encode())?
+    if encoded.len() > 16384 { fail problem("request too large for interactive approval") }
+    let (_, seed) = std.sys.Fs.temp_seed("approval")
+    let answer = "allow ${seed % 1000000}"
+    put_line("Requested $name in ${clean_text(root)?}\n$encoded")?
+    if name == "bash" { put_line("The shell can run commands with your user permissions. Output goes to the model.")? }
+    else { put_line("This changes the file directly without Lean verification.")? }
+    put_line("Type $answer to approve once. Any other input cancels.")?
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    let .Some(line) = next_line(mut input, 64)? else { fail problem("approval cancelled") }
+    if (line.to_str() ?? "").trim() != answer { fail problem("approval cancelled") }
+}
+
+priv fn coding_command(root: str, args: std.json.Value, interactive: bool) -> std.json.Value needs { Runtime } fails { Problem } {
+    let command = text(args, "command")
+    if command.trim().is_empty() || command.contains("\x00") || command.len() > 16384 { fail problem("expected a shell command") }
+    if has_key(args, "timeout") && field(args, "timeout").as_u64().is_none() { fail problem("timeout must be an integer") }
+    let seconds = positive(args, "timeout", 120)
+    if seconds == 0 { seconds = 120 }
+    if seconds > 3600 { fail problem("command timeout exceeds 3600 seconds") }
+    let request = object([("command", string(command)), ("timeout", number(seconds))])
+    coding_grant(root, "bash", request, interactive)?
+    let dir = scratch(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+    defer discard_dir(dir)
+    let path = "$dir/output"
+    let cmd = process_command(root, child_environment(), "/bin/sh", ["-c", "exec </dev/null\n$command"], seconds)?
+    cmd.stdout = .File { path: path.clone() }
+    cmd.stderr = .MergeStdout
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { fail problem("command timed out after ${seconds}s") }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 51201, mut bytes)?
+        let output = coding_text(std.text.from_utf8_lossy(bytes.view_of()), 0)
+        let code = match out.status { .Code { code } => number(code.to_u64()), _ => std.json.Value.Null }
+        merged(output, object([("exit_code", code), ("ok", boolean(succeeded(out)))]))
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail problem("command timed out after ${seconds}s"),
+        std.sys.IoError { kind, .. } => fail problem("failed to run command or read its output ($kind)"),
+        _ => ?
+    }
+}

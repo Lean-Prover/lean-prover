@@ -1,0 +1,106 @@
+namespace prover
+
+priv struct Sketch {
+    script: str = "", solved: u64 = 0, total: u64 = 0, goals: Vec<str> = [], error: str = "",
+}
+
+priv fn closed_sketch(s: Sketch) -> bool {
+    s.total > 0 && s.solved == s.total && s.goals.is_empty() && s.error.is_empty() && !s.script.is_empty()
+}
+
+// The positions from Lean belong to the edited file. Rebuild the tactic using
+// the corresponding sorry tokens in the original block to preserve indentation.
+priv fn splice_sketch(script: str, places: Vec<Token>, smaller: Vec<Gap>) -> Sketch fails { Problem } {
+    if places.len() != smaller.len() || places.is_empty() { return Sketch { error: "the sketch changed shape during elaboration" } }
+    let result = Sketch { total: places.len() }
+    let edits: Vec<Edit> = []
+    for i in 0..places.len() {
+        let hole = smaller[i]
+        let token = places[i]
+        if hole.solution.is_empty() {
+            if hole.site.refutation.is_object() {
+                let values = field(hole.site.refutation, "values").encode()
+                result.goals.push("Step ${i+1} is false for $values. Change the intermediate claim.")
+            } else {
+                let target = std.text.join(hole.site.goals, "\n")
+                result.goals.push("Step ${i+1} remains open.\n$target")
+            }
+            continue
+        }
+        guard_source(hole.solution, true)?
+        edits.push(replacement(script, token.start, token.stop, hole.site.tactic, hole.solution)?)
+        result.solved += 1
+    }
+    result.script = splice(script, move edits)?
+    guard_source(result.script, closed_sketch(result))?
+    result
+}
+
+priv fn close_steps(mut session: LeanSession, p: Project, source: str, gap: Gap, script: str, jobs: u64, levels: u64 = 1, until: u64 = 0)
+    -> Sketch needs { Runtime } fails { Problem } {
+    let places = holes(script)
+    if places.is_empty() || places.len() > 32 { return Sketch { error: "expected between 1 and 32 explicit steps" } }
+    guard_source(script, false)?
+    let edit = replacement(source, gap.site.start, gap.site.stop, gap.site.tactic, script)?
+    let start = edit.start
+    let end = start + edit.replacement.len()
+    let draft = splice(source, [edit])?
+    let target = Target { path: "proof" }
+    let ranges = array([array([number(start), number(end)])])
+    let req = object([("within", ranges), ("tactics", encode(hammers())), ("refute", number(400)),
+                      ("seconds", number(20)), ("total", number(45)), ("search", number(15)), ("jobs", number(jobs))])
+    let checked = session_scan(mut session, p, target, draft, req)?
+    let errors = [m.text.clone() for m in checked.messages if m.severity == "error"]
+    if !errors.is_empty() { return Sketch { error: excerpt(std.text.join(errors, "\n"), 1600) } }
+    let gaps = select_gaps(target, draft, checked)
+    let smaller: Vec<Gap> = []
+    let prev = start
+    for g in gaps {
+        if g.site.start < start || g.site.start >= end { continue }
+        if g.site.stop > end || g.site.start < prev || draft[g.site.start..g.site.stop] != "sorry" {
+            return Sketch { error: "ambiguous sketch location in Lean" }
+        }
+        prev = g.site.stop
+        smaller.push(g.clone())
+    }
+    for g in mut smaller {
+        if until != 0 && std.sys.Clock.now() >= until { break }
+        deepen(mut session, p, draft, mut g, checked.theorems, jobs, 45, levels, until)?
+    }
+    splice_sketch(script, places, smaller)?
+}
+
+// Even a fully filled plan must succeed as a single tactic in the original
+// context. The final file is compiled and audited separately by the caller.
+priv fn check_sketch(mut session: LeanSession, p: Project, source: str, gap: Gap, script: str, jobs: u64, levels: u64 = 1, until: u64 = 0)
+    -> (Sketch, Attempt) needs { Runtime } fails { Problem } {
+    let result = close_steps(mut session, p, source, gap, script, jobs, levels, until)?
+    if closed_sketch(result) {
+        let tried = trial_in(mut session, p, source, gap, [result.script.clone()])?
+        if tried[0].tactic != result.script { fail problem("Lean returned a different sketch") }
+        return (move result, tried[0].clone())
+    }
+    let partial = Attempt {
+        tactic: if result.script.is_empty() { script.clone() } else { result.script.clone() },
+        ok: false, sketch: true, goals: result.goals.clone(), error: result.error.clone(), suggestions: [],
+    }
+    (move result, partial)
+}
+
+priv fn remember_best(mut gap: Gap, a: Attempt, rank: u64) {
+    if rank >= gap.best_score || a.tactic.is_empty() { return }
+    gap.best_score = rank
+    gap.best = a.tactic.clone()
+    gap.best_goals = if a.goals.is_empty() { a.error.clone() } else { std.text.join(a.goals, "\n\n") }
+}
+
+priv fn partial_solution(source: str, gaps: Vec<Gap>) -> str fails { Problem } {
+    let edits: Vec<Edit> = []
+    for g in gaps {
+        let tactic = if g.solution.is_empty() { g.best.clone() } else { g.solution.clone() }
+        if tactic.is_empty() { continue }
+        guard_source(tactic, false)?
+        edits.push(replacement(source, g.site.start, g.site.stop, g.site.tactic, tactic)?)
+    }
+    splice(source, move edits)?
+}

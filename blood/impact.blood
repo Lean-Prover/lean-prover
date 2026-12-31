@@ -1,0 +1,137 @@
+// The successful Lake build determines which modules use a proposed change.
+namespace prover
+
+priv struct Entry { patch: Patch, setup: LakeSetup, dependent: bool = false }
+priv struct Build { paths: Vec<str>, modules: Vec<str>, setups: Vec<LakeSetup>, revision: str }
+
+priv fn config_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for key in ["lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"] {
+        if exists("$root/$key") { paths.push("$root/$key") }
+    }
+    paths
+}
+
+priv fn stamp(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail problem("missing $path. Run lake build first") }
+    if !(st.kind is .File) || absolute(path)? != path { fail problem("expected a regular file without symlinks: $path") }
+    "${path.len()}:$path ${st.dev} ${st.inode} ${st.len} ${st.modified.ns} ${st.changed.ns}\n"
+}
+
+priv fn fingerprint(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let files = config_files(root)
+    for file in sources(root)? { files.push("$root/$file") }
+    let lib = "$root/.lake/build/lib/lean"
+    if !exists(lib) { fail problem("run lake build before checking dependents") }
+    for file in sources(lib, ".olean")? {
+        let base = file.strip_suffix(".olean") ?? ""
+        files.push("$root/.lake/build/ir/$base.setup.json")
+        files.push("$lib/$file")
+        if exists("$lib/$base.ir") { files.push("$lib/$base.ir") }
+        for ext in ["server", "private"] {
+            if exists("$lib/$file.$ext") { files.push("$lib/$file.$ext") }
+        }
+    }
+    let state = ""
+    for file in files { state.push(stamp(file)?) }
+    digest(state)
+}
+
+priv fn module_path(name: str) -> str fails { Problem } {
+    for part in name.split(".") {
+        if part.is_empty() { fail problem("missing Lake module name") }
+        for i in 0..part.len() {
+            if !identifier(part.byte(i)) { fail problem("unsupported Lake module name: $name") }
+        }
+    }
+    name.replace(".", "/")
+}
+
+priv fn load_build(root: str, changed: Set<str>) -> Build needs { std.sys.Fs } fails { Problem } {
+    let revision = fingerprint(root)?
+    let lib = "$root/.lake/build/lib/lean"
+    let paths_found = sources(root)?
+    let names = aliases(paths_found)
+    let paths: Vec<str> = []
+    let modules: Vec<str> = []
+    let setups: Vec<LakeSetup> = []
+    let configured = 0i64
+    for path in config_files(root) { configured = std.num.max(configured, modified(path)?) }
+    for file in sources(lib, ".olean")? {
+        let base = file.strip_suffix(".olean") ?? ""
+        let name = base.replace("/", ".")
+        let index = names.lookup(name) ?? paths_found.len()
+        if index >= paths_found.len() || module_path(name)? != base { fail problem("missing or ambiguous source for $name") }
+        let source = "$root/${paths_found[index]}"
+        if paths.contains(source) { fail problem("multiple modules for $source") }
+        let built = modified("$lib/$file")?
+        if configured > built || (!changed.contains(source) && modified(source)? > built) {
+            fail problem("$name or its Lake configuration changed since compilation. Run lake build first")
+        }
+        let setup = read_setup(read("$root/.lake/build/ir/$base.setup.json")?)?
+        if text(setup.meta, "name") != name {
+            fail problem("invalid Lake setup for $name")
+        }
+        paths.push(move source)
+        modules.push(move name)
+        setups.push(move setup)
+    }
+    if modules.is_empty() { fail problem("no built modules. Run lake build first") }
+    for setup in setups {
+        for name in modules {
+            if setup.imports.get_view(name) is .Some(value) {
+                let path = "$lib/${module_path(name)?}.olean"
+                if !value.contains(string(path).encode()) { fail problem("mismatched build location for $name") }
+            }
+        }
+    }
+    if revision != fingerprint(root)? { fail problem("project changed during dependency discovery") }
+    Build { paths, modules, setups, revision }
+}
+
+priv fn add_dependents(root: str, workspace: str, mut entries: Vec<Entry>)
+    -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if permission(policy()?, "project_status", object([("path", string(root))]), workspace) == "deny" {
+        fail problem("permission denied for dependency discovery")
+    }
+    let changed = Set.new<str>()
+    let selected = Set.new<str>()
+    for e in entries {
+        selected.insert(e.patch.path.clone())
+        if e.patch.original != e.patch.source { changed.insert(e.patch.path.clone()) }
+    }
+    let build = load_build(root, changed)?
+    let include = Set.new<str>()
+    for i in 0..build.paths.len() {
+        if selected.contains(build.paths[i]) { include.insert(build.modules[i].clone()) }
+    }
+    if include.len() != entries.len() { fail problem("each selected file must be in the last successful Lake build") }
+    for e in mut entries {
+        for i in 0..build.paths.len() {
+            if build.paths[i] == e.patch.path && text(e.setup.meta, "name") != build.modules[i] {
+                fail problem("module name changed since compilation for ${e.patch.path}")
+            }
+        }
+    }
+    loop {
+        let previous = include.len()
+        for i in 0..build.paths.len() {
+            let name = build.modules[i]
+            if include.contains(name) { continue }
+            let imports = for dep in build.setups[i].imports.keys_view() {
+                if include.contains(dep) { break true }
+            } else { false }
+            if !imports { continue }
+            let path = project_file(workspace, build.paths[i])?
+            if permission(policy()?, "check_file", object([("path", string(path))]), workspace) == "deny" {
+                fail problem("permission denied for checking $path")
+            }
+            let original = read(path)?
+            let patch = Patch { path, source: original.clone(), original, info: object([]) }
+            entries.push(Entry { patch, setup: build.setups[i].clone(), dependent: true })
+            include.insert(name.clone())
+        }
+        if include.len() == previous { break }
+    }
+    build.revision.clone()
+}

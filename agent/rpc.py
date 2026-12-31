@@ -56,10 +56,10 @@ def _handle_frame(req: dict) -> dict:
         }
 
     if ftype in ("capabilities", "tools/call"):
-        from .sdk import call, capabilities
+        from .sdk import _server_capabilities, call
 
         if ftype == "capabilities":
-            return {"id": rid, "success": True, **capabilities()}
+            return {"id": rid, "success": True, **_server_capabilities()}
         params = req.get("params")
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return {"id": rid, "success": False, "error": "expected params.name and params.arguments"}
@@ -67,13 +67,13 @@ def _handle_frame(req: dict) -> dict:
         return {**reply, "id": rid, "success": reply["ok"]}
 
     if ftype == "tools/list":
-        from .sdk import capabilities
+        from .sdk import _server_capabilities
         from .tools import lean_tools
 
         return {
             "id": rid,
             "success": True,
-            "schemas": capabilities()["tools"],
+            "schemas": _server_capabilities()["tools"],
             "tools": [t.name for t in lean_tools(Path.cwd())],
         }
 

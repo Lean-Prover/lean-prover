@@ -106,6 +106,20 @@ def active_problems(problems: list[Problem]) -> list[Problem]:
     return [pr for pr in problems if pr.status == "active" and pr.visible]
 
 
+def outcome_counts(rows: list[dict], problems: int, finished: bool) -> dict:
+    """Count only checked summaries. Missing tasks never become unresolved tasks."""
+    if len(rows) > problems:
+        raise ValueError("more results than problems")
+    solved = sum(r["outcome"] == "verified" for r in rows)
+    refuted = sum(r["outcome"] == "refuted" for r in rows)
+    unresolved = sum(r["outcome"] == "unresolved" for r in rows)
+    unjudged = problems - solved - refuted - unresolved
+    complete = finished and problems > 0 and not unjudged
+    return {"score": solved, "refuted": refuted, "unresolved": unresolved, "unjudged": unjudged,
+            "problems": problems, "total": len(rows), "attempted": len(rows), "remaining": problems - len(rows),
+            "complete": complete, "status": "complete" if complete else "incomplete"}
+
+
 # ---- frozen sets ----
 
 @dataclass(frozen=True, slots=True)

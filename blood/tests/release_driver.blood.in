@@ -1,0 +1,30 @@
+// A second concurrent check of the same Blood package can supersede the
+// first one. Only compiler invocations need a lock. The CLI and SDK process
+// checks still run concurrently in separate temporary directories.
+namespace release_driver
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let .Some(compiler) = std.sys.Env.var_non_empty("VERIFY_COMPILER") else {
+        std.sys.Stdio.eprintln("missing VERIFY_COMPILER")
+        return 2
+    }
+    try {
+        let file = std.sys.Fs.open(std.sys.Process.self_path()?,.Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.lock(file,.Exclusive)?
+        let cmd = std.sys.command(compiler)
+        cmd.args = std.os.args()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let result = std.sys.Process.run_status(cmd)?
+        match result.status {
+            .Code { code } => code,
+            _ => 1,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("could not run the Blood compiler ($kind)")
+            2
+        },
+    }
+}

@@ -1,0 +1,157 @@
+namespace prover
+
+priv fn choice_start(selected: u64, count: u64, visible: u64) -> u64 {
+    let offset = selected - std.num.min(selected, visible/2)
+    std.num.min(offset, count-std.num.min(count, visible))
+}
+
+priv fn draw_choice(mut frame: PromptCanvas, ui: Screen, t: Terminal, item: Choice, selected: bool, command: bool,
+                    y: u64, x: u64, width: u64) {
+    let mark = if selected { "› " } else { "  " }
+    let primary = if selected { "selected" } else { "sidebar" }
+    let secondary = if selected { "selected" } else { "subtle" }
+    let hint = if width >= 36 { item.hint.clone() } else { "" }
+    let right = if hint.is_empty() { 1u64 } else { std.num.min(width/2,std.text.str_width(hint)+2) }
+    let size = if command && width >= 52 { std.num.min(17u64,width/4) } else { 0u64 }
+    if size > 0 {
+        draw(mut frame,ui,t,y,x,size,if selected { "selected" } else { "section" },"$mark${item.value}")
+        draw(mut frame,ui,t,y,x+size,width-size-right,primary,item.title)
+    } else {
+        let label = if command { item.value.clone() } else { item.title.clone() }
+        draw(mut frame,ui,t,y,x,width-right,primary,"$mark$label")
+    }
+    draw(mut frame,ui,t,y,x+width-right,right,secondary," $hint")
+}
+
+priv fn picker_footer(picker: Picker, items: Vec<Choice>, width: u64) -> str {
+    let name = picker.name
+    if name == "Shortcuts" && picker.selected < items.len() {
+        let item = items[picker.selected]
+        if item.value.is_empty() { return "${item.hint}   ·   ${item.title}" }
+        return "enter open   esc back"
+    }
+    if width < 43 { return "↑↓ move   enter select" }
+    if name == "Export conversation" { return "Visible messages only   ·   Enter select" }
+    if name == "Fork chat" { return "Enter prepares a draft. Esc goes back." }
+    if name == "Models" { return "enter select   ctrl+f pin   ctrl+a connect" }
+    if name == "Sessions" { return "enter open   ctrl+f pin   esc cancel" }
+    if name == "Themes" { return "↑↓ preview   enter apply   esc restore" }
+    if name == "Open Lean file" { return "enter preview   esc cancel" }
+    if name == "Reference file" { return "enter compare with this file   esc cancel" }
+    if name == "Problems" || name == "Lean files" { return "enter insert into draft   esc cancel" }
+    "↑↓ move    enter select    esc cancel"
+}
+
+priv fn draw_picker(mut frame: PromptCanvas, mut ui: Screen, t: Terminal) {
+    let picker = ui.prompt.picker.clone()
+    let items = select_choices(picker.items,picker.query)
+    let width = std.num.min(82u64,if ui.cols < 44 { ui.cols } else { ui.cols-4 })
+    let x = (ui.cols-width)/2+1
+    let pad = if width >= 40 { 2u64 } else { 1u64 }
+    let inner = width-2*pad
+    let inset = if ui.rows >= 17 { 1u64 } else { 0u64 }
+    let help = picker.name == "Shortcuts"
+    let peek = if picker.name == "Problems" && ui.rows >= 18 { 3u64 } else { 0u64 }
+    let chrome = 5+inset*2+peek
+    let size = if ui.rows >= 21 { 15u64 } else { 9u64 }
+    let count = std.num.min(size,ui.rows-chrome-2)
+    // Fix the position while the query narrows results.
+    let visible = std.num.min(count,std.num.max(2u64,picker.items.len()))
+    let height = visible+chrome
+    let top = (ui.rows-height)/2+1
+    let y = top+inset
+    let left = x+pad
+    let first = choice_start(picker.selected,items.len(),visible)
+    ui.prompt.picker.first_row = y+3
+    ui.prompt.picker.first_item = first
+    ui.prompt.picker.shown = std.num.min(visible,items.len())
+    ui.prompt.picker.left = left
+    ui.prompt.picker.width = inner
+    for i in 0..height { draw(mut frame,ui,t,top+i,x,width,"sidebar","") }
+    let caption = if help { "Keyboard shortcuts" } else { picker.name.clone() }
+    let narrow = inner < 35
+    draw(mut frame,ui,t,y,left,inner-if narrow { 4u64 } else { 14u64 },"label",caption)
+    if !narrow {
+        let total = if items.is_empty() { "0" } else { "${picker.selected+1}/${items.len()}" }
+        draw(mut frame,ui,t,y,left+inner-13,9,"subtle",total)
+    }
+    link_label(mut frame,ui,t,y,left+inner-3,3,"subtle","esc","close")
+    let empty = picker.query.is_empty()
+    let (query,offset) = field_window(picker.query,inner-3)
+    let input = if empty { "Search ${picker.name.lower()}…" } else { query.clone() }
+    draw(mut frame,ui,t,y+1,left,inner,if empty { "dim" } else { "prompt" },"  $input")
+    if items.is_empty() {
+        let none = if picker.name == "Sessions" && empty { "No recorded sessions yet" }
+                   else if picker.name == "Queue" { "No pending items" }
+                   else if picker.name == "History" && empty { "No prompts yet" }
+                   else if picker.name == "Stashed prompts" && empty { "No drafts stashed" }
+                   else if (picker.name == "Lean files" || picker.name == "Open Lean file" || picker.name == "Reference file") && empty { "No readable Lean files in this workspace" }
+                   else { "No matches" }
+        draw(mut frame,ui,t,y+3,left,inner,"subtle",none)
+    }
+    for i in 0..std.num.min(visible,items.len()) {
+        draw_choice(mut frame,ui,t,items[first+i],first+i==picker.selected,picker.name=="Commands",y+3+i,left,inner)
+    }
+    if peek > 0 && picker.selected < items.len() {
+        let idx = std.num.parse_u64(items[picker.selected].value) ?? t.problems.len()
+        if idx < t.problems.len() {
+            let value = text(t.problems[idx],"statement").replace("\n"," ")
+            let parts = screen_lines(value,inner-2,true)
+            for i in 0..std.num.min(parts.len(),2) {
+                draw(mut frame,ui,t,y+4+visible+i,left,inner,"prompt"," ${parts[i]}")
+            }
+        }
+    }
+    let hints = if ui.notice.is_empty() { picker_footer(picker,items,inner) } else { ui.notice.clone() }
+    draw(mut frame,ui,t,top+height-inset-1,left,inner,"subtle",hints)
+    frame.cursor.push("\x1b[${y+1};${left+2+offset}H\x1b[?25h")
+}
+
+priv fn draw_suggestions(mut frame: PromptCanvas, mut ui: Screen, t: Terminal, items: Vec<Choice>, y: u64, x: u64, width: u64) {
+    let visible = std.num.min(6u64, std.num.min(items.len(), y-1))
+    let selected = std.num.min(ui.prompt.completion, items.len()-1)
+    let first = choice_start(selected,items.len(),visible)
+    ui.prompt.choice_row = y-visible
+    ui.prompt.choice_first = first
+    ui.prompt.choice_count = visible
+    for i in 0..visible {
+        draw_choice(mut frame,ui,t,items[first+i],first+i==selected,ui.line.starts_with("/"),y-visible+i,x,width)
+    }
+
+}
+
+// The browser and the conversation share provider/profile actions, including
+// the explicit confirmation before any billable connection test.
+priv fn draw_manager(mut frame: PromptCanvas, ui: Screen, t: Terminal) {
+    if ui.focus == .Providers || ui.focus == .Discovered { draw_providers(mut frame,ui,t); return }
+    let hints = match ui.focus {
+        .Models => "↑↓ move   enter select   p providers   a add   e edit   d delete",
+        .DeleteProfile => "y delete   n cancel",
+        .Providers => "/ filter   d detect   enter models   t test   i ID   a add   s key   S keyring",
+        .Discovered => if ui.confirm_test { "y send test   n cancel" } else { "/ filter   enter select   t test   i enter ID   esc back" },
+        _ => "enter submit   esc cancel",
+    }
+    if ui.prompt.filtering { hints = "type to filter   enter keep   esc reset" }
+    if ui.probing { hints = "esc cancel after current request" }
+    let lines = ui.detail.split("\n")
+    let width = std.num.min(ui.cols-4, 82u64)
+    let h = std.num.min(ui.rows-2,lines.len()+6)
+    let y = (ui.rows-h)/2+1
+    let x = (ui.cols-width)/2+1
+    let pos = for i in 0..lines.len() { if lines[i].starts_with(">") { break i } } else { 0u64 }
+    let first = choice_start(pos,lines.len(),h-6)
+    for i in 0..h { draw(mut frame, ui, t, y+i, x, width, "sidebar", "") }
+    draw(mut frame, ui, t, y, x+2, width-9, "section", ui.title)
+    draw(mut frame, ui, t, y, x+width-6, 5, "subtle", "esc")
+    for i in 0..std.num.min(lines.len(), h-6) {
+        let label = lines[first+i]
+        draw(mut frame, ui, t, y+i+2, x+1, width-2, if label.starts_with(">") { "selected" } else { "sidebar" }, label)
+    }
+    draw(mut frame, ui, t, y+h-4, x+2, width-4, "section", ui.notice)
+    draw(mut frame, ui, t, y+h-1, x+2, width-4, "subtle", hints)
+    if ui.focus == .Prompt {
+        let (line,offset) = screen_input(ui,width-4)
+        draw(mut frame,ui,t,y+h-2,x+2,width-4,"prompt",line)
+        frame.cursor.push("\x1b[${y+h-2};${x+2+offset}H\x1b[?25h")
+    } else { frame.cursor.push("\x1b[?25l") }
+}

@@ -1,0 +1,85 @@
+namespace prover
+
+priv fn optional_limit(cli: Cli, key: str) -> Option<u64> fails { Problem } {
+    if !has(cli, key) { return .None }
+    if opt(cli, key) == "0" { return .Some(0) }
+    .Some(numeric(cli, key, 0, 1000000000)?)
+}
+
+priv fn remaining(limit: Option<u64>, used: u64) -> Option<u64> {
+    if limit is .Some(n) { return .Some(n-std.num.min(n, used)) }
+    .None
+}
+
+priv fn project_controls(path: str, ids: Set<str>, mut skipped: Set<str>) -> bool needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() || !exists(path) { return false }
+    let data = parse(bounded_read(path, 1048576)?)?
+    if !data.is_object() || keys(data).any({ k => k != "pause" && k != "cancel" }) ||
+       (has_key(data, "pause") && field(data, "pause").as_bool().is_none()) {
+        fail problem("expected pause or cancel in --control")
+    }
+    if has_key(data, "cancel") {
+        for id in decode<Vec<str>>(field(data, "cancel"))? {
+            if !ids.contains(id) { fail problem("unknown task $id in --control") }
+            skipped.insert(id.clone())
+        }
+    }
+    flag(data, "pause")
+}
+
+priv fn event_log(path: str, task: std.json.Value, start: u64) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if path.is_empty() { return }
+    let row = object([("id", field(task, "id")), ("status", field(task, "status")),
+                      ("seconds", std.json.Value.from_f64(elapsed(start)))])
+    if has_key(task, "error") { row = merged(row, object([("message", field(task, "error"))])) }
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is .File) { fail problem("expected a regular events file") }
+        let text = "${row.encode()}\n"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(text)
+        let at = 0u64
+        while at < bytes.len() {
+            let n = std.sys.Fs.write_at(fd, stat.len+at, bytes.view_range(at, bytes.len()))?
+            if n == 0 { fail problem("short write to $path") }
+            at += n
+        }
+    } catch {
+        std.sys.IoError { .. } => fail problem("cannot append to $path"),
+        _ => ?
+    }
+}
+
+priv fn export_steps(tasks: Vec<std.json.Value>, out: str, timeout: u64) needs { Runtime } fails { Problem } {
+    let body = ""
+    let root = absolute(".")?
+    for task in tasks {
+        let check = field(task, "check")
+        if text(task, "split") != "train" || !has_key(task, "path") || has_key(task, "candidate") ||
+           has_key(task, "staged_imports") || text(task, "status") != "verified" { continue }
+        let path = project_file(root, text(task, "path"))?
+        if !certified(check, read(path)?) { continue }
+        let traces = steps(Target { path: path.clone() }, timeout)?
+        if digest(read(path)?) != text(task, "path_sha256") { fail problem("source changed while exporting") }
+        let rec = field(check, "receipt")
+        let packages = keys(field(rec, "packages"))
+        packages.sort()
+        for proof in traces {
+            if !proof.finished || proof.rows.len() < 2 { continue }
+            for i in 1..proof.rows.len() {
+                let prev = proof.rows[i-1]
+                let row = proof.rows[i]
+                let data = object([("source_sha256", field(task, "path_sha256")), ("name", string(proof.name)),
+                    ("line", number(row.line)), ("lean", field(rec, "lean")), ("packages", encode(packages)),
+                    ("task_revision", field(task, "revision")), ("split", string("train")),
+                    ("premises", encode(row.premises)), ("goals", encode(prev.goals)),
+                    ("tactic", string(row.code)), ("remaining", encode(row.goals))])
+                body.push("${data.encode()}\n")
+            }
+        }
+    }
+    create_private(out, body)?
+}

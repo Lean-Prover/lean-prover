@@ -1,0 +1,120 @@
+// Built in a separate package to exercise only the public API.
+namespace consumer
+
+priv fn emit(item: std.json.Value) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${item.encode()}\n") ?? ()
+}
+
+priv fn show_text(value: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${std.json.encode(value)}\n") ?? ()
+}
+
+priv fn exercise() needs { prover.Runtime, std.tasks.Tasks } fails { prover.Problem, std.sys.IoError, std.json.Bad } {
+    let client = prover.Client { offline: true }
+    emit(prover.Client.capabilities())
+    for dialect in ["openai", "responses", "anthropic"] { emit(prover.Client.definitions(dialect)?) }
+    emit(client.call("problems", std.json.Value.parse(r#"{"difficulty":"hard"}"#)?, "catalog-λ"))
+    emit(client.call("problems", std.json.Value.parse(r#"{"unknown":true}"#)?))
+    emit(client.call("problems", std.json.Value.parse("[]")?))
+    let stopped = prover.CallProgress.new()
+    stopped.cancel()
+    emit(client.prove("theorem demo : True", .Null, "cancelled-λ", stopped))
+    emit(stopped.usage())
+    let pending_call = prover.CallProgress.new()
+    scope {
+        let worker = fork {
+            let deadline = std.sys.Clock.now()+5000000000
+            while !(std.sys.Fs.exists("mcp-busy") ?? false) && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            pending_call.cancel()
+            std.sys.Fs.write_atomic("mcp-go", "") ?? ()
+            pending_call.cancelled()
+        }
+        emit(client.prove("theorem waitForMcpTest : True", .Null, "in-flight", pending_call))
+        emit(.Bool(std.tasks.Task.join_ok(move worker)))
+    }
+    let proof = "theorem t : True := by trivial\n"
+    let matched = client.validate("theorem t : True", proof).get("result") ?? .Null
+    let changed = client.validate("theorem t : False", proof).get("result") ?? .Null
+    let diagnostic = client.check("Finished.lean").get("result") ?? .Null
+    if (matched.get("verified") ?? .Null).as_bool() != .Some(true) ||
+       (changed.get("verified") ?? .Null).as_bool() != .Some(false) ||
+       (diagnostic.get("verified") ?? .Null).as_bool() != .Some(false) {
+        fail prover.Problem { message: "unexpected SDK proof verdict" }
+    }
+    emit(client.check("Finished.lean", "Test α.lean"))
+    emit(client.fill("Test α.lean"))
+    emit(client.fill("Test α.lean", std.json.Value.parse(r#"{"write":true}"#)?))
+    let progress = prover.CallProgress.new()
+    let online = prover.Client { offline: true, model: "sample", provider: "openai", record: true }
+    emit(online.prove("theorem tUNRESOLVED : True", std.json.Value.parse(r#"{"max_steps":1}"#)?, "proof-λ", progress))
+    emit(progress.usage())
+    let original = prover.Snapshot.open("Test α.lean")?
+    show_text(original.path())
+    show_text(original.base_sha256())
+    show_text(original.source())
+    let fixed = original.branch("theorem t : True := by trivial\n")
+    emit(fixed.diagnostics())
+    emit(fixed.review())
+    let view = original.branch("𝔸bλ\r\ntest")
+    emit(view.inspect(1, 2, "hover"))
+    let session = view.session()?
+    defer session.close()
+    emit(session.inspect(view, 1, 1))
+    let next = view.branch("𝔸bα\r\nnext")
+    emit(session.inspect(next, 1, 2, "hover"))
+    emit(session.inspect(next, 1, 2, "hover"))
+    let edit = session.inspect(next, 1, 1, "actions", "unicode", 1, 2)
+    emit(edit)
+    show_text(next.with_edit(edit)?.source())
+    show_text(if (try view.with_edit(edit)).is_err() { "rejected stale edit" } else { "accepted" })
+    let rename = session.inspect(next, 1, 1, "rename", "unicode", 0, 0, "T")
+    show_text(next.with_edit(rename)?.source())
+    emit(session.inspect(view, 1, 1, "goals", "unicode", 2, 2))
+    emit(session.inspect(view, 1, 2, "goals", "utf16"))
+    let other = prover.Snapshot.open("Finished.lean")?
+    emit(session.inspect(other, 1, 1))
+    session.invalidate()
+    emit(session.inspect(view, 1, 1))
+    std.sys.Fs.make_dir_all(".lake/build/lib/lean")?
+    std.sys.Fs.write_atomic(".lake/build/lib/lean/Test.olean", "fixture")?
+    emit(session.inspect(view, 1, 1))
+    std.sys.Fs.write_atomic("replace-lsp-input", "fixture")?
+    emit(session.inspect(view, 1, 1))
+    emit(session.inspect(view, 1, 1))
+    let original_pin = std.sys.Fs.read_text("lean-toolchain") ?? ""
+    assert original_pin.trim() == "leanprover/lean4:v4.33.0"
+    std.sys.Fs.write_atomic("lean-toolchain", "changed")?
+    emit(session.inspect(view, 1, 1))
+    show_text(original.source())
+    show_text(std.sys.Fs.read_text("Test α.lean") ?? "missing")
+    std.sys.Fs.write_atomic("Test α.lean", "external change\n")?
+    emit(session.inspect(view, 1, 1))
+    show_text(if (try next.with_edit(edit)).is_err() { "rejected changed file" } else { "accepted" })
+    show_text(if (try prover.Snapshot.open("lean-toolchain")).is_err() { "rejected non-lean" } else { "accepted" })
+    let writer = prover.Client { workspace: "project", offline: true, writes: true }
+    emit(writer.check("../Finished.lean"))
+    let pending = prover.Snapshot.open("Writable.lean", "project")?
+    let request = std.json.object()
+    request.push("write", .Bool(true))
+    request.push("base_sha256", .Str(pending.base_sha256()))
+    let args = request.finish()
+    emit(writer.fill(pending.path(), args))
+    std.sys.Fs.write_atomic(".prover/permissions.json", r#"{"mode":"auto"}"#)?
+    // The earlier invalidation test changed the Lake root's toolchain.
+    // Authorized writes must remain pending until the pin is restored.
+    emit(writer.fill(pending.path(), args))
+    std.sys.Fs.write_atomic("lean-toolchain", original_pin)?
+    emit(writer.fill(pending.path(), args))
+    emit(writer.fill(pending.path(), args))
+}
+
+pub fn main() -> u8 needs { prover.Runtime } {
+    std.sys.Process.ignore_sigpipe()
+    try { provide { std.tasks.PoolTasks } { exercise()? }; 0 } catch {
+        prover.Problem { message } => { std.sys.Stdio.eprintln(message); 2 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); 2 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON"); 2 },
+    }
+}

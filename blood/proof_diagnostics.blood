@@ -1,0 +1,84 @@
+// Match the Python proof-loop failure log without copying provider responses,
+// prompts, theorem statements or request headers into diagnostic records.
+namespace prover
+
+priv fn diagnostic_label(value: str) -> std.json.Value {
+    let lower = value.lower()
+    let words = lower.split_whitespace()
+    if words.contains("bearer") { return string("[REDACTED]") }
+    let compact = std.text.join(words, "")
+    for marker in ["api_key=", "api-key=", "apikey=", "api_key:", "api-key:", "apikey:"] {
+        if compact.contains(marker) { return string("[REDACTED]") }
+    }
+    let offset = 0u64
+    while (try lower.find_from("sk-", offset)) is .Ok(pos) {
+        if pos == 0 || !std.text.is_ascii_alnum(lower.byte(pos-1)) { return string("[REDACTED]") }
+        offset = pos+3
+    }
+    optional_string(value)
+}
+
+priv fn diagnostic_error(message: str) -> std.json.Value {
+    if (try message.split_once("(HTTP ")) is .Ok(parts) {
+        let tail = parts.after
+        if tail.len() >= 4 && tail.byte(3) == 41 && std.text.is_ascii_digit(tail.byte(0)) &&
+           std.text.is_ascii_digit(tail.byte(1)) && std.text.is_ascii_digit(tail.byte(2)) {
+            let status = std.num.parse_u64(tail[0..3]) ?? 0
+            if status >= 100 && status <= 599 {
+                return object([("message", string("model request failed (HTTP $status)")), ("status_code", number(status))])
+            }
+        }
+    }
+    let summary = match message {
+        "model request timed out" | "model returned invalid JSON" | "model reply was truncated" |
+        "model request did not complete" | "could not send model request" | "could not run curl for model request" |
+        "model request exhausted its attempts" => message.clone(),
+        _ => "model request failed",
+    }
+    object([("message", string(summary))])
+}
+
+priv fn log_proof_failure(start: std.json.Value, root: str, model: str, step: u64, message: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, Problem } {
+    let dir = std.sys.Env.var_non_empty("PROVER_LOGS_DIR") ?? "${configuration()}/logs"
+    let now = std.sys.Clock.wall()
+    let (pid, seed) = std.sys.Fs.temp_seed("diagnostic")
+    let run_id = digest("$pid:$seed:${now.ns}")[0..32].clone()
+    let entry = object([("timestamp", string(std.time.format_rfc3339(now))), ("kind", string("llm_error")),
+        ("phase", string("step-$step")), ("run_id", string(run_id)), ("model", diagnostic_label(model)),
+        ("session_id", diagnostic_label(text(start, "session_id"))), ("problem_id", diagnostic_label(text(start, "problem_id"))),
+        ("cwd", diagnostic_label(root)), ("error", diagnostic_error(message))])
+    mkdir(dir)?
+    let path = std.path.OsPath.from_str("$dir/agent-calls.jsonl")
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Keep a stalled log writer from blocking the proof result indefinitely.
+    for attempt in 0..10 {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() {
+            let stat = std.sys.Fs.stat_fd(fd)?
+            if !(stat.kind is .File) || stat.nlink != 1 { return }
+            let prefix = ""
+            if stat.len > 0 {
+                let last = std.bytes.Bytes.new()
+                if std.sys.Fs.read_at(fd, stat.len-1, 1, mut last)? != 1 { return }
+                if (last.to_str() ?? "") != "\n" { prefix = "\n" }
+            }
+            write_tail(fd, stat.len, "$prefix${entry.encode()}\n")?
+            return
+        }
+        if attempt < 9 { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+test "proof diagnostics retain the HTTP status without exposing raw errors" {
+    let details = diagnostic_error("model request failed (HTTP 429). Bearer private-value")
+    assert count(details, "status_code") == 429
+    assert !details.encode().contains("private-value")
+    assert diagnostic_label("sk-private-example") == string("[REDACTED]")
+    assert diagnostic_label("task-42/sk-private-example") == string("[REDACTED]")
+    assert diagnostic_label("API_key = private-example") == string("[REDACTED]")
+    assert diagnostic_label("task-42") == string("task-42")
+    assert diagnostic_label("solver-2") == string("solver-2")
+    assert !diagnostic_error("sensitive arbitrary text").encode().contains("sensitive")
+    assert !has_key(diagnostic_error("unexpected (HTTP 1234)"), "status_code")
+}

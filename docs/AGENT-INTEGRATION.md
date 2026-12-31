@@ -12,7 +12,7 @@ Start in the trusted Lake project root with the installed `prover` executable on
 | [OpenCode](https://opencode.ai/docs/mcp-servers/) | `prover connect opencode` | JSON local server command array |
 | Other MCP clients | `prover connect mcp` | Use the command and argument array with stdio. |
 | Shell or instruction files | `prover connect instructions` | Project instructions or the [reusable skill](../skills/lean-prover/SKILL.md) |
-| ACP host | `prover connect acp` | Launch Prover as the agent. Select proof or coding mode in the client. |
+| ACP host | `prover connect acp` | Launch Prover in proof mode. Model-assisted coding needs separate authorization and client support. |
 | Custom model tool loop | `prover connect anthropic-tools`, `openai-tools` or `responses-tools` | A JSON array of tool definitions. The host executes tool requests. |
 | Node or TypeScript | [Stdio client](../clients/typescript/README.md) | Persistent JSON-lines process, typed inputs and cancellation |
 | Native JSON lines | `prover rpc --no-model` | One request and reply per line on stdio |
@@ -20,7 +20,9 @@ Start in the trusted Lake project root with the installed `prover` executable on
 
 Merge the printed configuration with the client's existing settings. These commands do not install a plugin, change a client's files, or include your credentials. `--workspace DIR` pins a project. Verify that the generated command launches and negotiates MCP with `prover connect mcp --test`. The probe initializes the server, lists tools and pings it. Client-specific installation and authentication remain separate.
 
-Generated MCP configurations disable the prover's own model. To opt into a second model, generate the entry with `--use-model --provider ollama --model "$LOCAL_MODEL" --offline` or another [configured provider](../README.md#optional-model). Supply keys to the server via its environment. For an unattended task using Prover as the coding agent, try
+Generated MCP and ACP configurations default to offline, no-model sessions. Direct `mcp`, `rpc` and `acp` also start that way unless the caller passes `--use-model` or explicitly selects a provider or model. A provider set in the interactive shell alone does not enable agent requests. Set `PROVER_NO_SESSIONS=1` to suppress recording. For MCP and RPC, the live tool list reflects both the inference and recording settings. ACP applies the session grant to proof prompts.
+
+To opt into a second model, generate the entry with `--use-model --provider ollama --model "$LOCAL_MODEL" --offline` or another [configured provider](../README.md#optional-model). Supply keys to the server via its environment. For an unattended task using Prover as the coding agent, try
 
 ```bash
 prover code --json --max-turns 6 --provider ollama --model "$LOCAL_MODEL" --offline \
@@ -28,6 +30,34 @@ prover code --json --max-turns 6 --provider ollama --model "$LOCAL_MODEL" --offl
 ```
 
 The JSON answer records the session, model and executed tools. Check individual tool evidence before treating a theorem as proved. `prover code` without a task starts the interactive session.
+
+## Check the live permissions
+
+`prover capabilities --json` describes the versioned catalog. `tools/list` describes the running MCP server. The local v1 catalog has 22 operations. Native and Python expose the same static definitions, including the three local function-definition formats. An older published build can report a different count. Use the binary and catalog from the same release.
+
+For local automation, omit `use_model` on `prove_theorem`, `benchmark_score` and `fill_gaps`, or set it to false. The Python SDK now defaults to `use_model=False` too. A model-enabled client must have the owner's permission to send that particular project to the chosen provider. Pass `use_model=true` when requesting inference, and check actual model calls and pricing. A no-model server refuses that request. Keep file edits in preview until the owner reviews the base, patch and targets.
+
+A handshake establishes transport and tool discovery. The generated configurations for Codex, Claude, Cursor, VS Code and OpenCode require separate trials inside each actual client. Record the client build, tool catalog, pin, exact inputs and both a positive proof and changed-target rejection before claiming client support.
+
+### Local client evidence on 2026-12-30
+
+| Interface | Exercise | Remaining work |
+|---|---|---|
+| Codex CLI 0.180.0 [app-server](https://developers.openai.com/codex/app-server/) | An ephemeral thread discovered the native server's 22 tools over stdio and called `problems` and `check_file`. Its text and structured replies agreed. TypeScript RPC agreed on both file hashes and the unavailable checker. Both clients also agreed on eight scripted responses. | A live positive, real rejection controls and an interactive editor trial remain open. |
+| Claude Code 2.1.358 | `mcp add-json` accepted the generated entry in a disposable user configuration. `mcp list` withheld the check pending folder trust. | The owner must decide project trust. No tool call was observed. |
+| OpenCode 2.6.7 | The local service exited with a permission error during `mcp list`. | Repeat on a host where the client service can start. |
+| VS Code and Cursor | Configuration generation. Extension tests use a simulated editor API. | Run the real editors. |
+| Native and Python MCP | Both negotiated `2025-03-26`, `2025-06-18` and `2025-11-25` when each version was requested. | Client support still depends on the installed build. |
+| ACP | Local protocol and scripted session checks. | Exercise an actual compatible editor. |
+
+In the coordinated workspace, `make test-codex` runs two optional local tests on a network-restricted Linux host. It needs the client version above, Node and the local build prerequisites. Both probes use disposable homes, public fixtures and zero model turns.
+
+- The missing-toolchain check uses the reviewed example and its separate original. Both clients must report the unavailable checker and return no receipt.
+- The protocol check substitutes a scripted inspector. It checks agreement on the success response, a different statement, a wrong tactic, an unfinished proof, an extra axiom and a replay rejection. A mixed reference with two theorems and one definition must list only those two theorem names. A reference with a definition alone must remain unverified even when the candidate adds a lemma. These responses cannot demonstrate mathematical correctness.
+
+`make verify-codex` requires the installed pinned distribution, native and Python CLI checks and an independent fresh replay of the approved exercise. It compares the reviewed theorem and four real negative controls through Codex and Node. It returns 2 if the distribution is unavailable and never installs Lean.
+
+A thread can try to preconnect to a model endpoint even before a turn. The test uses an inert local destination and disables [provider WebSockets](https://developers.openai.com/codex/config-reference/). Codex reported a bubblewrap limitation on the test host. Neither the profile nor a no-model option isolates executable projects.
 
 ## Verify an integration
 

@@ -1,0 +1,107 @@
+namespace prover
+
+priv fn plan_goal(raw: str, pos: u64) -> str fails { Problem } {
+    let goal = raw.trim()
+    let info = describe(goal)?
+    let name = text(info, "declaration")
+    let words = tokens(goal)
+    let start = words[1].start
+    let end = start+name.len()
+    if end >= goal.len() || !goal.is_char_boundary(end) || goal[start..end] != name {
+        fail problem("invalid helper declaration name")
+    }
+    signature("theorem prover_plan_$pos${goal[end..goal.len()]}")?
+}
+
+priv fn plan_proposals(reply: str, sig: str) -> Vec<str> {
+    let current = ""
+    let proposals: Vec<str> = []
+    let chunks: Vec<str> = []
+    for line in lean_reply(reply).lines() {
+        if line.starts_with("theorem ") || line.starts_with("lemma ") {
+            if !current.is_empty() { chunks.push(current.clone()) }
+            current = line.clone()
+        } else if !current.is_empty() { current.push("\n$line") }
+    }
+    if !current.is_empty() { chunks.push(move current) }
+    let types = Set.new<str>()
+    let original = training_statement(sig)
+    if (try plan_goal(original.instruction, 0)) is .Ok(main) { let _ = types.insert(main.clone()) }
+    for chunk in chunks {
+        let .Ok(key) = (try plan_goal(chunk, 0)) else { continue }
+        if !types.insert(key.clone()) { continue }
+        if (try plan_goal(chunk, proposals.len()+1)) is .Ok(normalized) { proposals.push(normalized.clone()) }
+        if proposals.len() == 3 { break }
+    }
+    proposals
+}
+
+// Run a bounded helper search without recursively invoking the planner.
+// An independent check of the resulting file is required before reuse.
+priv fn solve_helper(mut session: LeanSession, p: Project, sig: str, opts: Options, mut budget: Budget,
+                     signals: RunSignals) -> str needs { Runtime } fails { Problem } {
+    let prefix = header()
+    let source = "$prefix$sig\n  sorry\n"
+    let target = Target { path: "proof", strict: true }
+    let result = automated_scan(mut session, p, target, source, 2000, false, opts.jobs)?
+    let gaps = automatic_gaps(mut session, p, target, source, result, opts.jobs)?
+    if gaps.len() != 1 || !gaps[0].site.proof || gaps[0].site.refutation.is_object() { return "" }
+    let gap = gaps[0].clone()
+    let proof = ""
+    if !gap.solution.is_empty() {
+        let (candidate, _, _) = verify_tactic(p, source, gap, gap.solution)?
+        proof = candidate.clone()
+    } else {
+        let local = Options { max_steps: std.num.min(opts.max_steps, 8u64), attempts: 1, width: 1,
+                              record: false, stream: false, feedback: false, transcript: .None, resume: ProofSeed {},
+                              hint: "", adaptive: false, ..opts.clone() }
+        let events: Vec<std.json.Value> = []
+        proof = repair(mut session, p, source, local, mut gap, mut budget, mut events, signals, true)?
+    }
+    (proof.strip_prefix(prefix) ?? "").trim()
+}
+
+priv fn lemma_plan(mut session: LeanSession, p: Project, sig: str, opts: Options, mut run: Run,
+                   signals: RunSignals) -> str needs { Runtime } {
+    if !enabled("PROVER_LEMMA_PLAN") || opts.full_file || !opts.resume.id.is_empty() ||
+       signals.stop.load(.Acquire) != 0 || opts.max_steps == 0 { return "" }
+    let .Some(r) = opts.route else { return "" }
+    let system = "You are a Lean 4 / Mathlib proof planner. Propose at most three useful, small, self-contained helper lemmas for the given theorem. Do not restate the target. Return one Lean code block containing only named lemma statements ending in := by sorry. Leave the block empty if no helpers are useful."
+    let allowed = allowance(opts, r, run.budget, sig, system)
+    if !(allowed.stop is .None) { run.budget.stop = allowed.stop; return "" }
+    let before = run.budget
+    let route = Route { temperature: .Some(0.2), ..r.clone() }
+    run.events.push(object([("event", string("plan_start"))]))
+    publish_events(mut run.events, opts, signals)
+    let raw = complete_at(p.dir, p.timeout, route, sig, mut run.budget, system, allowed.ceiling, [], retryable_completion(opts), signals) ?? ""
+    count_progress(signals, usage_since(before, run.budget))
+    let proposals = plan_proposals(raw, sig)
+    let titles = [excerpt(row, 80) for row in proposals]
+    let plan = object([("event", string("plan")), ("proposed", encode(titles))])
+    run.events.push(merged(plan, usage_fields(opts, usage_since(before, run.budget))))
+    publish_events(mut run.events, opts, signals)
+    let checked: Vec<str> = []
+    for row in proposals {
+        if signals.stop.load(.Acquire) != 0 || !(run.budget.stop is .None) { break }
+        let start = run.budget
+        let proof = solve_helper(mut session, p, row, opts, mut run.budget, signals) ?? ""
+        let outcome = object([("event", string("plan_helper")), ("statement", string(row)),
+                              ("proved", boolean(!proof.is_empty()))])
+        run.events.push(merged(outcome, usage_fields(opts, usage_since(start, run.budget))))
+        publish_events(mut run.events, opts, signals)
+        if !proof.is_empty() { checked.push(move proof) }
+    }
+    let titles = [excerpt(row, 80) for row in checked]
+    run.events.push(object([("event", string("plan_lemmas")), ("proven", encode(titles))]))
+    if checked.is_empty() { return "" }
+    "${std.text.join(checked, "\n\n")}\n\n"
+}
+
+test "helper planning bounds, renames and validates proposed declarations" {
+    let raw = "lemma main : True := by sorry\nlemma useful (x : ℕ) : x = x := by sorry\nlemma ignored : True := by run_tac bad\nlemma second : 1 = 1\nlemma third : 2 = 2\nlemma fourth : 3 = 3"
+    let items = plan_proposals(raw, "theorem t : True := by")
+    assert items.len() == 3
+    assert items[0] == "theorem prover_plan_1 (x : ℕ) : x = x := by"
+    assert items[2] == "theorem prover_plan_3 : 2 = 2 := by"
+    assert (try plan_goal("lemma old : True\naxiom a : False", 1)).is_err()
+}

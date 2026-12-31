@@ -1,0 +1,143 @@
+namespace prover
+
+priv struct ServiceJob {
+    id: str, key: str, digest: str, sources: std.json.Value, name: str, args: std.json.Value, request: std.json.Value,
+    status: str = "queued", revision: u64 = 0, report: std.json.Value = .Null,
+}
+
+priv struct JobQueue { jobs: Vec<ServiceJob> = [], closed: bool = false }
+
+priv fn job_snapshot(job: ServiceJob) -> std.json.Value {
+    let progress: Vec<str> = []
+    if job.revision > 0 && (job.status != "cancelled" || job.revision > 1) { progress.push("started ${job.name}") }
+    object([("id", string(job.id)), ("status", string(job.status)), ("progress", encode(progress)),
+            ("revision", number(job.revision)), ("sources", job.sources.clone()), ("report", job.report.clone())])
+}
+
+priv fn active_job(status: str) -> bool { status == "queued" || status == "running" }
+
+priv fn job_key(key: str) -> bool {
+    if key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn job_digest(name: str, args: std.json.Value, sources: std.json.Value) -> str {
+    let fields = keys(args)
+    fields.sort()
+    let sorted = std.json.object()
+    for key in fields { sorted.push(key, field(args, key)) }
+    digest(array([string(name), sorted.finish(), sources.clone()]).encode())
+}
+
+priv fn submit_job(mut q: JobQueue, entry: ServiceJob) -> HttpResponse {
+    let running = 0u64
+    let oldest = q.jobs.len()
+    for i in 0..q.jobs.len() {
+        let job = q.jobs[i]
+        if !entry.key.is_empty() && job.key == entry.key {
+            if job.digest != entry.digest { return http_error(409, "idempotency key already used for another request") }
+            return HttpResponse { status: 200, data: job_snapshot(job) }
+        }
+        if !entry.request.is_null() && entry.request.encode() == job.request.encode() {
+            return http_error(429, "duplicate request id")
+        }
+        if active_job(job.status) { running += 1 }
+        else if job.request.is_null() && oldest == q.jobs.len() { oldest = i }
+    }
+    if running >= 8 || q.closed { return http_error(429, "job queue full") }
+    if q.jobs.len() >= 64 {
+        if oldest == q.jobs.len() { return http_error(429, "job queue full") }
+        if (try q.jobs.remove(oldest)).is_err() { return http_error(429, "job queue full") }
+    }
+    q.jobs.push(entry.clone())
+    HttpResponse { status: 202, data: job_snapshot(entry) }
+}
+
+priv fn create_job(server: Gateway, name: str, args: std.json.Value, key: str, request: std.json.Value)
+    -> ServiceJob needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if !job_key(key) { fail problem("invalid idempotency key") }
+    let sources = gateway_sources(server, name, args)?
+    let (pid, seed) = std.sys.Fs.temp_seed("job")
+    let hash = job_digest(name, args, sources)
+    let id = digest("$pid-$seed-$hash")
+    ServiceJob { id: id[0..32].clone(), key: key.clone(), digest: hash, sources, name: name.clone(),
+                 args: args.clone(), request: request.clone() }
+}
+
+priv fn lookup_job(mut q: JobQueue, key: str, resource: str, cancel: bool) -> HttpResponse {
+    if (cancel && !resource.is_empty()) || (resource != "" && resource != "report" && resource != "events") {
+        return http_error(404, "unknown job resource")
+    }
+    for job in mut q.jobs {
+        if !job.request.is_null() || job.id != key { continue }
+        if cancel && active_job(job.status) { job.status = "cancelled"; job.revision += 1 }
+        if resource == "report" {
+            if job.report.is_null() {
+                return HttpResponse { status: 409, data: object([("error", string("report unavailable")), ("status", string(job.status))]) }
+            }
+            return HttpResponse { status: 200, data: job.report.clone() }
+        }
+        return HttpResponse { status: 200, data: job_snapshot(job), stream: resource == "events" }
+    }
+    http_error(404, "unknown job")
+}
+
+priv fn take_job(mut q: JobQueue) -> Option<ServiceJob> {
+    for job in mut q.jobs {
+        if job.status == "queued" {
+            job.status = "running"
+            job.revision += 1
+            return .Some(job.clone())
+        }
+    }
+    .None
+}
+
+priv fn finish_job(mut q: JobQueue, id: str, report: std.json.Value) {
+    for job in mut q.jobs {
+        if job.id == id && job.status == "running" {
+            job.report = report.clone()
+            job.status = if flag(report, "ok") { "completed" } else { "failed" }
+            job.revision += 1
+            return
+        }
+    }
+}
+
+priv fn execute_job(server: Gateway, job: ServiceJob) -> std.json.Value needs { Runtime } fails { Problem } {
+    let pinned = job.sources.encode()
+    if gateway_sources(server, job.name, job.args)?.encode() != pinned { fail problem("source changed in queue") }
+    let report = call_tool(server.root, job.name, job.args)
+    if gateway_sources(server, job.name, job.args)?.encode() != pinned { fail problem("source changed during verification") }
+    if report.encode().len() > 1048576 { fail problem("report too large") }
+    merged(report, object([("id", string(job.id))]))
+}
+
+priv fn job_worker(server: Gateway, jobs: std.sync.Mutex<JobQueue>) needs { Runtime } {
+    loop {
+        if jobs.with({ mut q => q.closed }) { return }
+        let next = jobs.with { mut q => take_job(mut q) }
+        if next is .Some(job) {
+            let report = execute_job(server, job) ?? object([("ok", boolean(false)), ("error", string("project check failed"))])
+            jobs.with { mut q => finish_job(mut q, job.id, report) }
+        } else { std.sys.Clock.sleep(std.time.millis(30)) }
+    }
+}
+
+test "HTTP queue stores idempotent results, rejects conflicts and suppresses cancelled reports" {
+    let q = JobQueue {}
+    let job = ServiceJob { id: "1", digest: "a", key: "req", sources: object([]), name: "check_file", args: object([]), request: .Null }
+    assert submit_job(mut q, job).status == 202
+    assert submit_job(mut q, job).status == 200
+    job.digest = "b"
+    assert submit_job(mut q, job).status == 409
+    assert take_job(mut q).is_some()
+    assert text(lookup_job(mut q, "1", "", true).data, "status") == "cancelled"
+    finish_job(mut q, "1", object([("ok", boolean(true))]))
+    assert lookup_job(mut q, "1", "report", false).status == 409
+    assert !active_job(q.jobs[0].status)
+}

@@ -1,0 +1,136 @@
+namespace prover
+
+priv fn close_import_scopes(source: str) -> str {
+    let scopes: Vec<str> = []
+    for line in visible_lean(source).lines() {
+        let pieces = line.split_whitespace()
+        let i = if (pieces.get(0) ?? "") == "noncomputable" { 1u64 } else { 0u64 }
+        match pieces.get(i) ?? "" {
+            "namespace" | "section" | "mutual" => scopes.push(pieces.get(i+1) ?? ""),
+            "end" => { let _ = scopes.pop() ?? "" },
+            _ => {},
+        }
+    }
+    let out = ""
+    while !scopes.is_empty() { out.push("end ${scopes.pop() ?? ""}\n") }
+    out
+}
+
+priv fn import_pair(original: str, imported: str, program: str = "") -> str {
+    let preamble = header().split("\n\n")
+    let left = "${preamble[0]}\n\nset_option autoImplicit false\n\nnamespace Original\n$original\n$program\n"
+    let right = "namespace Imported\n${preamble[1]}\n\n$imported\n$program\n"
+    "$left${close_import_scopes(original)}end Original\n\n$right${close_import_scopes(imported)}end Imported\n\n"
+}
+
+priv fn compare_imports(original: str, imported: str) -> str fails { Problem } {
+    let name = ""
+    for line in visible_lean(original).lines() {
+        if line.trim_start().starts_with("theorem ") {
+            let words = tokens(line)
+            if words.len() >= 2 { name = words[1].word.clone() }
+        }
+    }
+    if !simple_name(name) { fail problem("cannot identify imported theorem") }
+    "${import_pair(original, imported)}${equality_program().replace("NAME", name)}"
+}
+
+// Names in comments, literals and quoted identifiers must never be rewritten.
+priv fn import_identifiers(statement: str) -> Vec<Token> {
+    let code = visible_lean(statement)
+    let words: Vec<Token> = []
+    let cursor = 0u64
+    let quoted = false
+    let boundary = true
+    while cursor < code.len() {
+        let start = cursor
+        let d = std.text.decode_char(code, cursor)
+        cursor += d.len
+        if d.c == 171 { quoted = true; continue }
+        if d.c == 187 { quoted = false; boundary = true; continue }
+        if quoted { continue }
+        if !boundary || (!std.text.is_alphabetic(d.c) && d.c != 95) {
+            boundary = !std.text.is_alphanumeric(d.c) && d.c != 46 && d.c != 39 && d.c != 95
+            continue
+        }
+        while cursor < code.len() {
+            let current = std.text.decode_char(code, cursor)
+            if current.c == 46 && cursor+1 < code.len() {
+                let next = std.text.decode_char(code, cursor+1)
+                if std.text.is_alphabetic(next.c) || next.c == 95 { cursor += 1; continue }
+            }
+            if current.c != 95 && current.c != 39 && !std.text.is_alphanumeric(current.c) { break }
+            cursor += current.len
+        }
+        boundary = false
+        words.push(Token { word: code[start..cursor].clone(), start, stop: cursor, depth: 0 })
+    }
+    words
+}
+
+priv fn import_vocabulary(tokens_: Vec<Token>) -> Vec<str> {
+    let words: Vec<str> = []
+    let seen = Set.new<str>()
+    for t in tokens_ { if seen.insert(t.word.clone()) { words.push(t.word.clone()) } }
+    words.sort()
+    words
+}
+
+priv fn meaning_query(words: Vec<str>) -> str {
+    let values = ["`«${word.replace(".", "».«")}»" for word in words]
+    lookup_program().replace("WORDS", std.text.join(values, ", "))
+}
+
+priv fn qualify_import(statement: str, names: Vec<Token>, words: Vec<str>, messages: Vec<str>) -> str fails { Problem } {
+    let resolved = [msg.clone() for msg in messages if msg.starts_with("means ")]
+    let replacements = Map.new<str, str>()
+    if resolved.len() == 2*words.len() {
+        for i in 0..words.len() {
+            if resolved[i] == resolved[i+words.len()] { continue }
+            let line = resolved[i].clone()
+            let candidates = line[6..line.len()].clone().replace("[", " ").replace("]", " ").replace(",", " ").split_whitespace()
+            if candidates.len() != 1 || candidates[0].starts_with("Original.") { continue }
+            let full = candidates[0]
+            replacements.insert(words[i].clone(), if full == words[i] { "_root_.$full" } else { full.clone() })
+        }
+    }
+    let avoid = Set.new<u64>()
+    let opened_nat = false
+    let offset = 0u64
+    for line in visible_lean(statement).split("\n") {
+        if line.trim_start().starts_with("open ") {
+            for item in line.split_whitespace() { if item == "Nat" { opened_nat = true } }
+            for t in names { if t.start >= offset && t.start < offset+line.len() { let _ = avoid.insert(t.start) } }
+        }
+        offset += line.len()+1
+    }
+    // Nat introduces notation for Euler's function, which can shadow a binder.
+    if !opened_nat && !replacements.contains("φ") { replacements.insert("φ", "«φ»") }
+    let edits: Vec<Edit> = []
+    for t in names {
+        if avoid.contains(t.start) { continue }
+        if replacements.lookup(t.word) is .Some(value) { edits.push(Edit { start: t.start, stop: t.stop, replacement: value.clone() }) }
+    }
+    splice(statement, move edits)?
+}
+
+test "a declaration and its namespace are compared under both headers" {
+    let statement = "namespace Example\nnoncomputable section\ntheorem prover_t : True := by sorry"
+    let program = compare_imports(statement, statement)?
+    assert program.contains("end \nend Example\nend Original")
+    assert program.contains("end \nend Example\nend Imported")
+    assert program.contains("some `prover_t")
+    assert program.contains("isDefEq") && program.contains("getUsedConstants")
+}
+
+test "qualified names only replace complete identifiers outside strings, comments and open declarations" {
+    let statement = "open Left\n-- range n\ntheorem x (range' n : Nat) : range n = n ∧ Left.range n = n := by sorry"
+    let words: Vec<str> = ["range"]
+    let messages: Vec<str> = ["means [Left.range]", "means [Nat.range]"]
+    let answer = qualify_import(statement, import_identifiers(statement), words, messages)?
+    assert answer == statement.replace(": range n", ": Left.range n")
+    let binder = "theorem t (φ : Nat) (hφ : φ = 0) : φ = 0 := by sorry"
+    let fixed = qualify_import(binder, import_identifiers(binder), [], [])?
+    assert fixed == "theorem t («φ» : Nat) (hφ : «φ» = 0) : «φ» = 0 := by sorry"
+    assert qualify_import(fixed, import_identifiers(fixed), [], [])? == fixed
+}

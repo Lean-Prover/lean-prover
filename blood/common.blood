@@ -1,0 +1,115 @@
+namespace prover
+
+pub bundle Runtime = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+pub struct Problem { pub message: str }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn digest(s: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(s))
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail problem("expected UTF-8 in $path"),
+        std.sys.IoError { kind, .. } => fail problem("cannot read $path ($kind)"),
+    }
+}
+
+priv fn save(path: str, data: str) needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.write_atomic(path, data)? } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write $path ($kind)"),
+    }
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => fail problem("cannot resolve $path"),
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn put_line(s: str) needs { std.sys.Stdio } fails { Problem } {
+    try { std.sys.Stdio.write_out("$s\n")? } catch {
+        std.sys.IoError { .. } => fail problem("cannot write to stdout"),
+    }
+}
+
+priv fn parse(s: str) -> std.json.Value fails { Problem } {
+    try { std.json.Value.parse(s)? } catch {
+        e => fail problem("invalid JSON: ${e.format()}"),
+    }
+}
+
+priv fn encode<T: std.Json>(v: T) -> std.json.Value {
+    // Convert a typed record to a JSON value for inclusion in an envelope.
+    std.json.Value.parse(std.json.encode(v)) ?? .Null
+}
+
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+priv fn boolean(b: bool) -> std.json.Value { .Bool(b) }
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in fields { out.push(key, value) }
+    out.finish()
+}
+
+priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in move values { items.push(move v) }
+    .List { items }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn text(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+priv fn flag(v: std.json.Value, key: str) -> bool { field(v, key).as_bool() ?? false }
+priv fn count(v: std.json.Value, key: str) -> u64 { field(v, key).as_u64() ?? 0 }
+
+priv fn elements(v: std.json.Value) -> Vec<std.json.Value> fails { Problem } {
+    if !v.is_array() { fail problem("expected a JSON array") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) ?? .Null) }
+    out
+}
+
+priv fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out
+}
+
+priv fn merged(base: std.json.Value, updates: std.json.Value, remove: Vec<str> = []) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys(base) {
+        if !remove.contains(key) && updates.get_view(key).is_none() {
+            out.push(key, field(base, key))
+        }
+    }
+    for key in keys(updates) { out.push(key, field(updates, key)) }
+    out.finish()
+}
+
+priv fn decode<T: std.Json>(v: std.json.Value) -> T fails { Problem } {
+    try { std.json.decode<T>(v.encode())? } catch {
+        e => fail problem("unexpected JSON: ${e.format()}"),
+    }
+}
+
+test "preserve JSON types and remove a setup field" {
+    let plan = parse(r#"{"name":"a","package":"test","options":{"x":true}}"#)?
+    let data = merged(plan, object([("name", string("b"))]), ["package"])
+    assert data.encode() == r#"{"options":{"x":true},"name":"b"}"#
+    assert array([number(0), string("ζ"), boolean(true)]).encode() == "[0,\"ζ\",true]"
+    assert digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

@@ -1,0 +1,272 @@
+namespace prover
+
+// Capture the route at submission. Later provider changes cannot redirect queued text.
+priv struct ScreenTicket {
+    problem: std.json.Value, options: Options, mode: str = "Prove", group: bool = false,
+    chat: Option<Conversation> = .None,
+}
+
+priv fn enqueue_proof(mut ui: Screen, row: std.json.Value, opts: Options, mode: str = "Prove") {
+    let id = text(row, "id")
+    if id != "proof" && (ui.active.contains(id) || ui.queued.any({ p => text(p.problem, "id") == id })) {
+        ui.notice = "Already queued  $id"
+        return
+    }
+    ui.stopping = false
+    ui.queued.push(ScreenTicket { problem: row.clone(), options: opts.clone(), mode: mode.clone() })
+    ui.notice = "Queued  $id"
+}
+
+priv fn pending_rows(ui: Screen, t: Terminal) -> Vec<std.json.Value> {
+    [t.problems[i].clone() for i in ui.visible if (ui.outcomes.lookup(text(t.problems[i], "id")) ?? "") != "verified"]
+}
+
+priv fn screen_stop(mut ui: Screen) {
+    ui.queued = []
+    ui.resume = ProofSeed {}
+    ui.stopping = !ui.active.is_empty() || ui.probe.is_some()
+    ui.notice = if ui.stopping { "Stopping after the current check or request" } else { "No active batch." }
+}
+
+priv fn screen_capture(mut t: Terminal, command: str) -> str needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let input = Input { chunk: std.bytes.Bytes.new() }
+    provide { std.sys.Stdio.Capture } {
+        terminal_line(mut t, mut input, command)?
+        let text = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        "$text$err".trim_end()
+    }
+}
+
+priv fn screen_command(mut ui: Screen, mut t: Terminal, command: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let (verb, args) = split_arg(command)
+    let name = canonical_command(verb)
+    match name {
+        "q" | "/q" | "/quit" | "/exit" => { screen_stop(mut ui); ui.done = true; return },
+        "/stop" => { screen_stop(mut ui); return },
+        "/models" => { if args.is_empty() { return screen_profiles(mut ui, true)? } },
+        "/hotkeys" | "/help" => {
+            let keys = screen_keys()
+            screen_detail(mut ui, "Keyboard shortcuts", "$keys${terminal_help()}")
+            return
+        },
+        "/clear" => { screen_detail(mut ui); ui.notice = ""; return },
+        "/prove" | "theorem" | "lemma" | "example" => {
+            if name == "/prove" && args.is_empty() {
+                if ui.visible.is_empty() { fail problem("select a problem first") }
+                screen_detail(mut ui)
+                enqueue_proof(mut ui, t.problems[t.current], t.opts)
+            } else {
+                let s = if name == "/prove" { args.clone() } else { command.clone() }
+                enqueue_proof(mut ui, object([("id", string("proof")), ("statement", string(s))]), t.opts)
+            }
+            return
+        },
+        "/run" => {
+            if !ui.active.is_empty() || !ui.queued.is_empty() { fail problem("already running a batch") }
+            let rows = pending_rows(ui, t)
+            let n = if args.is_empty() { rows.len() } else { natural(args, "problem count", t.problems.len())? }
+            ui.queued = [ScreenTicket { problem: row.clone(), options: t.opts.clone(), group: true }
+                         for row in rows.slice(0, std.num.min(n, rows.len()))]
+            ui.stopping = false
+            if ui.queued.is_empty() { ui.notice = "No pending problems." }
+            return
+        },
+        "/login" => {
+            if !args.is_empty() && !t.opts.offline { ui.external = command.clone(); return }
+        },
+        "/providers" => {
+            let (action, _) = split_arg(args)
+            if action == "key" { return begin_key(mut ui,t,args)? }
+        },
+        "/new" | "/reload" | "/branch" | "/fork" => {
+            if !ui.active.is_empty() || !ui.queued.is_empty() || ui.probing { fail problem("stop the active batch first") }
+            if name == "/branch" || name == "/fork" {
+                let (id, turn) = if name == "/fork" { (session_id(t.session), args.clone()) } else { split_arg(args) }
+                let (row, seed) = session_branch(t, id, turn)?
+                let note = "Rechecking ${seed.turns} earlier model turns"
+                if !seed.changed.is_empty() { note.push("\nChanged since this session: ${std.text.join(seed.changed, ", ")}") }
+                screen_detail(mut ui, "Branch from ${seed.id}", note)
+                ui.resume = move seed
+                enqueue_proof(mut ui, row, t.opts)
+                return
+            }
+        },
+        _ => {},
+    }
+    let before = t.current
+    let answer = screen_capture(mut t, command)?
+    if name == "/new" {
+        clear_thread(mut ui)
+        ui.prompt.chat = .None
+        ui.prompt.relative = .None
+        ui.prompt.edit = ChatEdit {}
+        ui.prompt.current = ""
+        ui.prompt.clipboard = ""
+        ui.prompt.inspector = Inspector { setup:ui.prompt.inspector.setup.clone(), diagnostic:ui.prompt.inspector.diagnostic.clone() }
+    }
+    if name == "/new" || name == "/reload" {
+        ui.outcomes = Map.new<str, str>()
+        ui.results = Map.new<str, str>()
+        ui.query = ""
+    }
+    if t.current != before || name == "/new" || name == "/reload" {
+        ui.query = ""
+        screen_filter(mut ui, mut t, "")
+        screen_detail(mut ui)
+        ui.notice = if name == "/reload" { "Reloaded ${t.problems.len()} problems" } else { "" }
+        return
+    }
+    screen_detail(mut ui, name, if answer.is_empty() { "No entries" } else { answer })
+}
+
+priv fn run_prompt(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal, command: str)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if !command.is_empty() {
+        let next = if hooks.is_empty() { command.clone() } else { hooked_prompt(mut hooks[0], mut ui, command)? }
+        if !next.is_empty() { screen_command(mut ui, mut t, next)? }
+    }
+    if ui.focus == .Prompt && !command.is_empty() {
+        if ui.history.len() >= 200 { ui.history.drop_front(1) }
+        ui.history.push(command.clone())
+    }
+    if ui.focus != .Models { ui.focus = .Browse }
+    input_line(mut ui, "")
+}
+
+priv fn screen_submit(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    let command = ui.line.trim()
+    if ui.focus == .Search {
+        let (verb, _) = split_arg(command)
+        // Typing /model or /help straight from the list also works.
+        let custom = (extension_names(ui.plugins, "commands") ?? []).contains(verb)
+        if !command.is_empty() && (custom || terminal_builtin(verb) || command.starts_with("/")) {
+            let saved = ui.query.clone()
+            screen_filter(mut ui, mut t, saved)
+            let name = if command.starts_with("/") { command.clone() } else { "/$command" }
+            edit_screen(mut ui, .Prompt, name)
+            return run_prompt(mut hooks, mut ui, mut t, name)?
+        }
+        ui.query = command.clone()
+        ui.focus = .Browse
+        ui.notice = ""
+        screen_detail(mut ui)
+        return
+    }
+    if ui.focus == .Custom {
+        if command.is_empty() { fail problem("enter a Lean theorem") }
+        let raw = command.starts_with("example ") || command.starts_with("theorem ") || command.starts_with("lemma ")
+        run_prompt(mut hooks, mut ui, mut t, if raw { command.clone() } else { "/prove $command" })?
+        ui.draft = ""
+        return
+    }
+    run_prompt(mut hooks, mut ui, mut t, command)?
+}
+
+priv fn screen_event(mut hooks: Vec<std.sys.PipeChild>, mut ui: Screen, mut t: Terminal, key: Key)
+    needs { Runtime, std.tasks.Tasks, std.sys.Poll } fails { Problem } {
+    if ui.prompt.secret.is_some() { return type_key(mut ui,t,key)? }
+    let code = if key.name == "Text" { key.value.clone() } else { key.name.clone() }
+    if !ui.compose && ui.focus == .Browse && ui.prompt.return_to_prompt && (code == "q" ||
+       code == "Escape" && ui.title.is_empty() && ui.query.is_empty()) {
+        prompt_switch(mut ui)
+        return
+    }
+    if !ui.compose && ui.focus == .Browse && (code == "Ctrl-B" || code == "Ctrl-P" || code == "F1" || code == "F4") {
+        prompt_switch(mut ui)
+        if ui.prompt.mode == "Chat" { ui.prompt.chat_route = chat_target(t)? }
+        if code == "Ctrl-P" { open_picker(mut ui,t,"Commands")? }
+        if code == "F1" { open_picker(mut ui,t,"Shortcuts")? }
+        if code == "F4" { prompt_manager(mut ui,t,"/connect")? }
+        return
+    }
+    if ui.compose { return prompt_event(mut hooks, mut ui, mut t, key, code)? }
+    if code == "Mouse" { return screen_mouse(mut ui, mut t, key.value)? }
+    if code == "Ctrl-C" || code == "Ctrl-D" { screen_stop(mut ui); ui.done = true; return }
+    if code == "TooLong" { fail problem("paste too long") }
+    if ui.focus == .Providers || ui.focus == .Discovered { return provider_key_event(mut ui, mut t, code)? }
+    if code == "Escape" {
+        if ui.focus == .Custom { ui.draft = ui.line.clone() }
+        if ui.focus == .Browse && ui.title.is_empty() { ui.query = "" }
+        edit_screen(mut ui, .Browse)
+        screen_detail(mut ui)
+        let q = ui.query.clone()
+        screen_filter(mut ui, mut t, q)
+        return
+    }
+    if ui.focus == .Models || ui.focus == .DeleteProfile { return profile_key(mut ui, mut t, code)? }
+    if ui.focus == .Confirm {
+        ui.focus = .Browse
+        ui.notice = ""
+        if code == "y" || code == "Y" { screen_command(mut ui, mut t, "/run")? }
+        return
+    }
+    if code == "PageDown" { ui.scroll += ui.rows-std.num.min(8u64, ui.rows); return }
+    if code == "PageUp" { ui.scroll -= std.num.min(ui.scroll, ui.rows-std.num.min(8u64, ui.rows)); return }
+    if ui.focus != .Browse {
+        if code == "Enter" || (code == "Ctrl-J" && ui.focus != .Custom) { return screen_submit(mut hooks, mut ui, mut t)? }
+        edit_key(mut ui, key)
+        if ui.focus == .Search {
+            let query = ui.line.clone()
+            screen_filter(mut ui, mut t, query)
+            if code == "Up" || code == "Down" { screen_navigate(mut ui, mut t, code) }
+        }
+        return
+    }
+    let blocked = no_lean(ui) && ui.prompt.inspector.setup.lake.is_empty()
+    if code == "Tab" || blocked && (code == "p" || code == " ") {
+        if ui.visible.is_empty() { fail problem("select a problem first") }
+        let p = t.problems[t.current]
+        let choice = Choice { title:text(p,"id"),value:"${t.current}" }
+        prompt_switch(mut ui)
+        if ui.prompt.mode != "Chat" && !ui.line.is_empty() { stash_prompt(mut ui)? }
+        choose_problem(mut ui,mut t,choice)?
+        if code != "Tab" { inspect_tab(mut ui.prompt.inspector,"Status") }
+        return
+    }
+    if code == "r" && blocked { fail problem("Lake unavailable. Open the composer with Ctrl-B and use /status.") }
+    match code {
+        "q" => { screen_stop(mut ui); ui.done = true },
+        "?" => screen_command(mut ui, mut t, "/help")?,
+        "j" | "k" | "G" | "0" | "Down" | "Up" | "Home" | "End" => screen_navigate(mut ui, mut t, code),
+        "/" => { screen_detail(mut ui); edit_screen(mut ui, .Search) },
+        ":" | "i" => edit_screen(mut ui, .Prompt),
+        "Ctrl-K" => { edit_screen(mut ui, .Prompt, "/"); screen_complete(mut ui) },
+        "Ctrl-R" => run_prompt(mut hooks, mut ui, mut t, "/reload")?,
+        "v" => screen_command(mut ui, mut t, "/sessions")?,
+        "l" => screen_command(mut ui, mut t, "/leaderboard")?,
+        "m" | "Ctrl-O" => screen_profiles(mut ui, true)?,
+        "w" => edit_screen(mut ui, .Prompt, "/workers "),
+        "c" => { let draft = ui.draft.clone(); edit_screen(mut ui, .Custom, draft) },
+        "Ctrl-E" => {
+            let .Ok(row) = (try ui.queued.pop()) else { fail problem("no queued proof") }
+            edit_screen(mut ui, .Custom, text(row.problem, "statement"))
+        },
+        "Paste" => edit_screen(mut ui, .Custom, key.value),
+        "r" => {
+            if !ui.active.is_empty() || !ui.queued.is_empty() { fail problem("already running a batch") }
+            let n = pending_rows(ui, t).len()
+            if n < 2 { screen_command(mut ui, mut t, "/run")? }
+            else { ui.focus = .Confirm; ui.notice = "$n problems · ${t.workers} workers · may use model tokens" }
+        },
+        "s" => screen_stop(mut ui),
+        " " | "p" => screen_command(mut ui, mut t, "/prove")?,
+        "Enter" | "Ctrl-J" | "y" => {
+            if ui.visible.is_empty() { fail problem("select a problem first") }
+            let row = t.problems[t.current]
+            if code == "y" {
+                let content = std.text.into_bytes(text(row, "statement"))
+                if content.len() > 100000 { fail problem("statement too long for the terminal clipboard") }
+                let encoded = std.enc.base64_str(content.view_of(), .Standard)
+                if (try std.sys.Stdio.write_out("\x1b]52;c;$encoded\x07")).is_err() { fail problem("clipboard request failed") }
+                ui.notice = "Sent clipboard request to the terminal"
+            } else {
+                let body = screen_problem(ui, row)
+                screen_detail(mut ui, "Statement  ${text(row, "id")}", body)
+            }
+        },
+        _ => {},
+    }
+}

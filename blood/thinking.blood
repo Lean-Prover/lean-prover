@@ -1,0 +1,81 @@
+namespace prover
+
+priv fn display_setting(key: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("PROVER_${key.upper()}") is .Some(value) { return value.trim() }
+    if key == "thinking" && enabled("PROVER_DISABLE_THINKING") { return "off" }
+    for item in setting_layers(key) {
+        if item.as_str() is .Some(value) && !value.is_empty() { return value.trim() }
+    }
+    fallback.clone()
+}
+
+priv fn thinking_level(raw: str) -> str fails { Problem } {
+    let level = raw.trim().lower()
+    match level {
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" => level,
+        _ => fail problem("choose off, minimal, low, medium, high or xhigh"),
+    }
+}
+
+priv fn output_field(r: Route) -> str {
+    if wire_name(r) == "responses" { return "max_output_tokens" }
+    if origin_of(r.base).lower() == "https://api.openai.com" {
+        for prefix in ["gpt-5", "o1", "o3", "o4"] { if r.model.starts_with(prefix) { return "max_completion_tokens" } }
+    }
+    "max_tokens"
+}
+
+priv fn request_options(r: Route, level: str, max_tokens: u64, ceiling: Option<u64>) -> std.json.Value {
+    let config = std.json.object()
+    let active = level != "off"
+    let cap = max_tokens
+    let compat = field(r.custom, "compat")
+    if wire_name(r) == "responses" {
+        if active { config.push("reasoning", object([("effort", string(level))])) }
+    } else if wire_name(r) == "anthropic" {
+        let modern = r.model.contains("claude-") && (r.model.contains("-5-") || r.model.ends_with("-5") ||
+                     r.model.contains("-4-6") || r.model.contains("-4-7"))
+        if modern && active {
+            let effort = if level == "minimal" { "low" }
+                         else if level == "xhigh" && r.model.contains("-4-6") { "max" } else { level.clone() }
+            config.push("thinking", object([("type", string("adaptive"))]))
+            config.push("output_config", object([("effort", string(effort))]))
+        } else if active {
+            let tokens: u64 = match level { "minimal" => 1024, "low" => 2048, "medium" => 4096, "high" => 8192, _ => 16384 }
+            if cap <= tokens { cap += tokens }
+            if (ceiling ?? cap) > tokens {
+                config.push("thinking", object([("type", string("enabled")), ("budget_tokens", number(tokens))]))
+            }
+        }
+    } else {
+        if r.name == "qwen-local" || text(compat, "thinking_format") == "qwen" {
+            config.push("chat_template_kwargs", object([("enable_thinking", boolean(active))]))
+        } else if active && (flag(compat, "reasoning_effort") || r.name == "openai" || r.name == "openrouter" || r.name == "particle") {
+            config.push("reasoning_effort", string(level))
+        }
+        if flag(compat, "content_response_format") {
+            config.push("response_format", object([("type", string("text"))]))
+        }
+    }
+    if r.temperature is .Some(temp) && !(wire_name(r) == "anthropic" && active) {
+        config.push("temperature", std.json.Value.from_f64(temp))
+    }
+    config.push(output_field(r), number(std.num.min(cap, ceiling ?? cap)))
+    config.finish()
+}
+
+test "thinking options follow the API format and respect caller ceilings" {
+    let r = Route { name: "qwen-local", model: "m", base: "http://localhost:8000/v1", prefix: "", local: true }
+    assert !flag(field(request_options(r, "off", 4096, .None), "chat_template_kwargs"), "enable_thinking")
+    r.wire = "anthropic"
+    assert count(field(request_options(r, "high", 4096, .None), "thinking"), "budget_tokens") == 8192
+    assert !has_key(request_options(r, "low", 4096, .Some(1000)), "thinking")
+    r.wire = "responses"
+    let options = request_options(r, "medium", 4096, .Some(1500))
+    assert count(options, "max_output_tokens") == 1500 && text(field(options, "reasoning"), "effort") == "medium"
+    r.wire = "openai"
+    r.base = "https://api.openai.com/v1"
+    r.model = "gpt-5"
+    assert output_field(r) == "max_completion_tokens"
+    assert (try thinking_level("invalid")).is_err()
+}
