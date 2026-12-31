@@ -154,8 +154,9 @@ jobs:
           make -C blood verifier-lean-test lean-test integration-test
       - name: Compare with the Python CLI
         run: |
-          python3 -m pip install --disable-pip-version-check -e '.[tui]'
-          make -C blood compat-test
+          python3 -m venv "$RUNNER_TEMP/compat-env"
+          "$RUNNER_TEMP/compat-env/bin/pip" install --disable-pip-version-check -e '.[tui]'
+          PROVER_PYTHON_CLI="$RUNNER_TEMP/compat-env/bin/prover" make -C blood compat-test
 
   summary:
     name: CI summary
